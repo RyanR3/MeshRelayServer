@@ -129,7 +129,11 @@ func isGuestAccount(u *UserAccount, agencyID string) bool {
 func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 	s.mu.RLock()
 	bridged, guestsOK, kind := s.bridgeOnChannelLocked(client.AgencyID, client.Channel)
-	if !bridged || s.ownLMRBridge(client) != nil {
+	// Only on its OWN bridge's channel is a gateway login exempt (its audio
+	// there is what the radio received). Anywhere else it is a sender like
+	// any other: before, it skipped the policy and guest rule on any bridged
+	// channel it tuned to, another bridge's included.
+	if !bridged || s.isOwnBridgeChannelLocked(client) {
 		s.mu.RUnlock()
 		return true
 	}
@@ -202,6 +206,11 @@ type noteGate struct {
 
 // note returns true the first time key is seen after a quiet second.
 func (g *noteGate) note(key string, now time.Time) bool {
+	return g.noteEvery(key, now, bridgeTxNewAfter)
+}
+
+// noteEvery returns true the first time key is seen after quiet gap.
+func (g *noteGate) noteEvery(key string, now time.Time, gap time.Duration) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.m == nil {
@@ -216,7 +225,7 @@ func (g *noteGate) note(key string, now time.Time) bool {
 			}
 		}
 	}
-	return !seen || now.Sub(last) > bridgeTxNewAfter
+	return !seen || now.Sub(last) > gap
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

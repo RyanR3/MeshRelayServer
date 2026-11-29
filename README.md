@@ -125,8 +125,14 @@ When a phone that may not transmit presses PTT, the server refuses it with the r
 ("Listen only" or "You can't transmit on this radio channel"; how it is shown is up to the
 app) and its audio does not reach the radio. The guest setting
 and the 60-second transmit limit still apply to everyone who may transmit. The gateway's own
-audio (what the radio receives) is never held back. An agency's emergency audio goes to its
+audio (what the radio receives) is never held back, but only on its own bridge's channel:
+tuned to any other bridged channel, the gateway account follows that channel's rules like any
+phone. An agency's emergency audio goes to its
 emergency LMR bridge only if that bridge lets the agency, or the unit's account, transmit.
+
+Channel text on a bridge channel follows the same choice: a phone that may not transmit
+there cannot send channel text there either (it is told "Your message was not sent", at
+most once a minute). A unit in emergency, and private messages, are not affected.
 
 **Share with every agency** (server admin only) gives a bridge to every agency on the
 server, including agencies added later, without listing them. Guest-event agencies still
@@ -155,7 +161,7 @@ still means "everyone it is shared with", as it always did.
 
 When a phone that may not transmit presses PTT on a Zello channel, the server refuses it
 ("Listen only" or "You can't transmit on this channel") and its audio goes nowhere, not
-even to other phones on that channel. The guest setting and the 60-second limit apply on
+even to other phones on that channel; the same goes for channel text. The guest setting and the 60-second limit apply on
 top, and only one phone or console at a time can transmit into one Zello channel, across
 agencies. "Share with every agency" works as for LMR bridges (server admin only, never
 together with "everyone").

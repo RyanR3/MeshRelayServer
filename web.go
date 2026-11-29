@@ -2086,24 +2086,9 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 	}
 
 	delete(s.agencies, id)
-	// A transmit grant to the deleted agency must not come back if an agency
-	// is later created under the same ID (lmr_tx_policy.go).
-	bridgesChanged := false
-	for _, b := range s.lmrBridges {
-		if containsString(b.TxAgencies, id) {
-			b.TxAgencies = filterStrings(b.TxAgencies, func(a string) bool { return a != id })
-			bridgesChanged = true
-		}
-	}
-	zelloChanged := false
-	for _, b := range s.zelloBridges {
-		for i := range b.Mappings {
-			if m := &b.Mappings[i]; containsString(m.TxAgencies, id) {
-				m.TxAgencies = filterStrings(m.TxAgencies, func(a string) bool { return a != id })
-				zelloChanged = true
-			}
-		}
-	}
+	// Nothing of the deleted agency may come back to an agency created later
+	// under the same ID: shares, transmit grants, ownership (agency_forget.go).
+	bridgesChanged, zelloChanged := s.forgetAgencyLocked(id)
 	s.mu.Unlock()
 
 	s.saveAgencies()
@@ -2117,6 +2102,9 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 		if err := s.saveZelloBridges(); err != nil {
 			log.Printf("Zello: failed to save bridges after deleting agency %s: %v", id, err)
 		}
+	}
+	if bridgesChanged || zelloChanged {
+		s.lmrMarkersChanged()
 	}
 
 	log.Printf("Deleted agency: %s", id)

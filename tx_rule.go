@@ -179,8 +179,8 @@ func (s *Server) txRefusalLocked(c *Client) (*txTarget, string) {
 		return nil, ""
 	}
 	t := s.txTargetLocked(c.AgencyID, c.Channel)
-	if t == nil || (t.lmr != nil && s.ownLMRBridge(c) != nil) {
-		return nil, ""
+	if t == nil || (t.lmr != nil && s.ownLMRBridge(c) == t.lmr) {
+		return nil, "" // the bridge's own gateway, on its own channel
 	}
 	if t.rule.allows(c.AgencyID, s.accountKeyLocked(c)) {
 		return t, ""
@@ -199,9 +199,9 @@ func (s *Server) bridgeTalkAllowed(client *Client, now time.Time) bool {
 	}
 	s.mu.RLock()
 	t := s.txTargetLocked(client.AgencyID, client.Channel)
-	if t == nil || (t.lmr != nil && s.ownLMRBridge(client) != nil) {
+	if t == nil || (t.lmr != nil && s.ownLMRBridge(client) == t.lmr) {
 		s.mu.RUnlock()
-		return true
+		return true // the bridge's own gateway, on its own channel
 	}
 	acct := s.accountKeyLocked(client)
 	agencyName := client.AgencyID

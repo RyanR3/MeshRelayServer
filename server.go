@@ -343,6 +343,7 @@ type Server struct {
 	lmrTxNote        noteGate         // "told once per burst" for policy refusals
 	lmrTalk          lmrTalkInterlock // current talker per bridge
 	lmrTalkNote      noteGate         // "told once per burst" for interlock refusals
+	bridgeTextNote   noteGate         // "told once a minute" for refused bridge-channel text
 	lmrEmergMu       sync.Mutex
 	lmrEmergWithheld map[string]time.Time // agency+unit -> emergency already logged as withheld
 	// Secure protocol (secure.go): the server's identity key, live sessions,
@@ -1618,6 +1619,21 @@ func (s *Server) handleTextPacket(packet *TextMessagePacket, addr *net.UDPAddr) 
 		return
 	}
 
+	// An LMR or Zello bridge channel: text follows who may transmit there,
+	// as audio does (tx_rule.go), so a listen-only phone cannot post to
+	// every agency the bridge reaches. Not the one-talker interlock, and not
+	// a unit in emergency. The sender is told, at most once a minute per
+	// channel.
+	if _, why := s.txRefusalLocked(client); why != "" && !s.emergencyActiveFor(agencyID, client.Username) {
+		s.mu.Unlock()
+		if s.bridgeTextNote.noteEvery(userKey(agencyID, client.Username)+"#"+itoa(chNum), time.Now(), time.Minute) {
+			log.Printf("Text from %q [%s] on bridge channel %d refused: %s", packet.Sender, agencyID, chNum, why)
+			s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: packet.Sender,
+				Content: "Your message was not sent: " + why + ".", Timestamp: time.Now().UnixMilli()}), addr)
+		}
+		return
+	}
+
 	channel := s.channels[channelKey(agencyID, chNum)]
 	if channel == nil {
 		s.mu.Unlock()
@@ -1727,8 +1743,11 @@ func (s *Server) handleHeartbeat(packet *HeartbeatPacket, addr *net.UDPAddr) {
 		}
 	}
 	channel.mu.RUnlock()
-	// Mutual aid partners — also relay heartbeat to partner agencies' same channel
-	for _, partnerAgency := range s.getMutualAidPartners(agencyID, chNum) {
+	// Mutual aid partners — also relay heartbeat to partner agencies' same
+	// channel. Presence crosses agencies only where they are linked on
+	// purpose (presencePartnersLocked): on an LMR bridge only between
+	// agencies on its explicit list.
+	for _, partnerAgency := range s.presencePartnersLocked(agencyID, chNum) {
 		if partnerChannel := s.channels[channelKey(partnerAgency, chNum)]; partnerChannel != nil {
 			partnerChannel.mu.RLock()
 			for _, otherClient := range partnerChannel.Clients {
@@ -3830,6 +3849,33 @@ func (s *Server) getMutualAidPartners(agencyID string, channel int) []string {
 	return nil
 }
 
+// presencePartnersLocked: the partner agencies a heartbeat (presence: it
+// names the phone) is relayed to. Audio goes to every getMutualAidPartners
+// agency; presence does not:
+//
+//   - an LMR bridge relays only among the agencies on its explicit list, and
+//     only when the sender's agency is on it; an agency reached only because
+//     the bridge is shared with every agency gets and gives no presence;
+//   - mutual-aid links keep today's behaviour (their agencies are linked on
+//     purpose and see each other's rosters anyway).
+//
+// Zello channels never had cross-agency partners. Caller holds s.mu.
+func (s *Server) presencePartnersLocked(agencyID string, channel int) []string {
+	if b := s.lmrBridgeForChannel(channel); b != nil {
+		if !b.listsAgency(agencyID) {
+			return nil
+		}
+		var out []string
+		for _, p := range s.getLMRPartners(agencyID, channel) {
+			if b.listsAgency(p) {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return s.getMutualAidPartners(agencyID, channel)
+}
+
 // hasMutualAidLink checks if two agencies share an active mutual aid link on any channel.
 // Caller holds s.mu (read is enough).
 func (s *Server) hasMutualAidLink(agencyA, agencyB string) bool {
@@ -4334,6 +4380,14 @@ func (s *Server) isGatewayLogin(c *Client) bool {
 	return s.ownLMRBridge(c) != nil
 }
 
+// isOwnBridgeChannelLocked: the client is an LMR bridge's own gateway login
+// AND is on that bridge's channel, the only place its audio is exempt from
+// transmit rules. Caller holds s.mu (read is enough).
+func (s *Server) isOwnBridgeChannelLocked(c *Client) bool {
+	own := s.ownLMRBridge(c)
+	return own != nil && own.Channel == c.Channel
+}
+
 func (s *Server) ownLMRBridge(c *Client) *LMRBridge {
 	for _, b := range s.lmrBridges {
 		if b.Username == c.Username && b.ownerAgency() == c.AgencyID {
@@ -4363,7 +4417,9 @@ func (s *Server) autoFloorForGateway(client *Client, fkey string) bool {
 	own := s.ownLMRBridge(client)
 	acct := s.accountFor(client)
 	s.mu.RUnlock()
-	if own == nil || s.floor == nil {
+	// Only for the radio's own channel: a gateway login tuned anywhere else
+	// asks for the floor like any phone (it used to be granted it anywhere).
+	if own == nil || own.Channel != client.Channel || s.floor == nil {
 		return false
 	}
 	s.autoFloorMu.Lock()
