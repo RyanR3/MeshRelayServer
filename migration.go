@@ -360,7 +360,7 @@ func checkImportAgency(a *Agency) (*Agency, error) {
 		return nil, errors.New("too many channel names")
 	}
 	for ch, name := range a.ChannelNames {
-		if ch < 0 || ch >= MaxAgencyTalkgroups {
+		if !isTalkgroupChannel(ch) {
 			return nil, fmt.Errorf("channel %d is not a talkgroup", ch)
 		}
 		if err := validateChannelName(ch, name); err != nil {

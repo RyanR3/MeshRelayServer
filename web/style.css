@@ -560,7 +560,7 @@ body {
     gap: 8px;
 }
 
-.data-table .btn-action {
+.btn-action {
     padding: 6px 14px;
     background: #1A2230;
     color: #8B949E;
@@ -572,37 +572,37 @@ body {
     white-space: nowrap;
 }
 
-.data-table .btn-action:hover {
+.btn-action:hover {
     background: #212D3B;
     color: #E6EDF3;
 }
 
-.data-table .btn-action.qr {
+.btn-action.qr {
     color: #2DD4BF;
     border-color: #14B8A6;
 }
 
-.data-table .btn-action.qr:hover {
+.btn-action.qr:hover {
     background: #14B8A6;
     color: white;
 }
 
-.data-table .btn-action.edit {
+.btn-action.edit {
     color: #60A5FA;
     border-color: #60A5FA;
 }
 
-.data-table .btn-action.edit:hover {
+.btn-action.edit:hover {
     background: #60A5FA;
     color: white;
 }
 
-.data-table .btn-action.delete {
+.btn-action.delete {
     color: #F87171;
     border-color: #F87171;
 }
 
-.data-table .btn-action.delete:hover {
+.btn-action.delete:hover {
     background: #F87171;
     color: white;
 }
@@ -2088,6 +2088,9 @@ body {
 }
 
 .zb-actions { display: flex; gap: 8px; flex-shrink: 0; }
+/* Card buttons sit next to the Enable/Disable button: same height and text size. */
+.zb-actions { align-items: center; }
+.zb-actions .btn-action { padding: 10px 16px; font-size: 14px; border-radius: 8px; }
 
 .zb-net { font-size: 11px; color: #6E7681; margin-left: auto; }
 
@@ -2785,6 +2788,69 @@ body {
     margin-top: 6px;
 }
 .lmr-atak-readonly .lmr-atak-state { margin-top: 0; }
+
+/* "Who can transmit" and "Share with every agency" on a bridge card. Shares
+   the ATAK section's look; the pickers are two short scrolling lists. */
+.lmr-tx {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid #30363D;
+}
+.lmr-tx-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+}
+.lmr-tx-row:first-child { margin-top: 0; }
+.lmr-tx-policy {
+    width: auto;
+    max-width: 100%;
+    margin-bottom: 0;
+    background: #0D1117;
+    border: 1px solid #30363D;
+    border-radius: 6px;
+    color: #E6EDF3;
+    font-size: 13px;
+    padding: 6px 10px;
+}
+.lmr-tx-policy:focus {
+    outline: none;
+    border-color: #388BFD;
+}
+.lmr-tx-pick {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 8px;
+}
+.lmr-tx-pick-col {
+    flex: 1 1 220px;
+    min-width: 0;
+}
+.lmr-tx-pick-head {
+    font-size: 12px;
+    color: #8B949E;
+    margin-bottom: 4px;
+}
+.lmr-tx-pick-list {
+    max-height: 180px;
+    overflow-y: auto;
+    border: 1px solid #30363D;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+.lmr-tx-pick-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: #E6EDF3;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+}
+.lmr-tx-pick-item input { width: auto; margin: 0; }
 
 /* Explanatory note under a modal field. */
 .modal-field-hint {

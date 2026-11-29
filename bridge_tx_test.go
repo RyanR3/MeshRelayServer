@@ -107,6 +107,9 @@ func TestGuestsCannotKeyBridgeUnlessAllowed(t *testing.T) {
 		t.Fatal("the guest was not told")
 	}
 	bridge.AllowGuests = true
+	// The member's frame a moment ago still holds the radio (one talker per
+	// radio, lmr_tx_policy.go); let that pass, as a real unkey would.
+	s.lmrTalk = lmrTalkInterlock{}
 	send("visitor", 3)
 	if gwGot() != 2 {
 		t.Fatal("guest still blocked after the bridge allowed guests")

@@ -7,8 +7,12 @@ package main
 //
 // Audio a phone sends on an LMR bridge channel keys a real radio on a
 // licensed frequency; audio on a Zello channel goes out to another network.
-// Two rules apply to phones on those channels (never to the gateway itself,
+// These rules apply to phones on those channels (never to the gateway itself,
 // whose audio is what the radio RECEIVED):
+//
+//   - On an LMR bridge or a Zello channel, only those its transmit policy
+//     allows may transmit at all (tx_rule.go; a Zello channel is listen only
+//     until an admin allows it); the rules below apply on top.
 //
 //   - Guests (accounts invited from the app, and guest-event accounts) may not
 //     transmit there unless the bridge's owner allows guests on that bridge.
@@ -130,9 +134,30 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 		return true
 	}
 	guest := isGuestAccount(s.accountFor(client), client.AgencyID)
+	// The LMR bridge's or Zello mapping's transmit policy: who may transmit
+	// at all (tx_rule.go). The guest rule and the time limit below still
+	// apply to those who may.
+	target, refused := s.txRefusalLocked(client)
 	s.mu.RUnlock()
 
 	key := userKey(client.AgencyID, client.Username) + "#" + itoa(client.Channel)
+	if refused != "" {
+		// Told once per transmission; one log line and one activity entry per
+		// burst, not per frame.
+		if s.lmrTxNote.note(key, now) {
+			what := "LMR bridge"
+			if !target.radio() {
+				what = "Zello channel"
+			}
+			log.Printf("%s ch %d [%s]: %q may not transmit here (who can transmit: %s)",
+				what, client.Channel, client.AgencyID, client.Username, txPolicyLabel(target.rule.policy))
+			s.addActivity("bridge_tx_refused", client.Username,
+				"Not allowed to transmit on "+what+" "+target.name+" (channel "+itoa(client.Channel)+")", client.AgencyID)
+			s.sendFloorToUserIn(channelKey(client.AgencyID, client.Channel), client.Username,
+				buildFloorDenied(client.Channel, FloorDenyNoPermission, 0, refused))
+		}
+		return false
+	}
 	if guest && !guestsOK {
 		// Told once per transmission, through the same gate bookkeeping.
 		if s.bridgeGuestGate.note(key, now) {
@@ -147,7 +172,7 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 	if first {
 		log.Printf("%s bridge ch %d [%s]: %q reached the %s transmit limit — dropped until it unkeys",
 			kind, client.Channel, client.AgencyID, client.Username, bridgeMaxTx)
-		s.activityLog.Add("bridge_tx_limit", client.Username,
+		s.addActivity("bridge_tx_limit", client.Username,
 			"Transmit limit reached on "+kind+" bridge channel "+itoa(client.Channel), client.AgencyID)
 		fkey := channelKey(client.AgencyID, client.Channel)
 		if s.floor != nil {

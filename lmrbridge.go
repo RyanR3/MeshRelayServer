@@ -13,9 +13,11 @@ package main
 //
 // Two things distinguish this from the Zello bridge:
 //
-//   - Channel numbers come from their own block (100-149). Every category has
-//     its own range now — talkgroups 0-49, mutual aid and ad-hoc groups 50-98,
-//     LMR 100-149, Zello 150-199 — so allocators cannot collide.
+//   - Channel numbers come from their own block (100-149, then 15000-19999
+//     with extended_channels on). Every category has its own range —
+//     talkgroups 0-49, mutual aid and ad-hoc groups 50-98, LMR 100-149, Zello
+//     150-199, and the extension blocks in channel_ranges.go — so allocators
+//     cannot collide.
 //   - The bridge owns its gateway login. One row is the whole configuration:
 //     credentials, channel, and the agency list.
 
@@ -30,8 +32,10 @@ import (
 	"time"
 )
 
-// LMR bridges get their own channel block, deliberately clear of the 10-19
-// range shared by ad-hoc groups, Zello mappings and mutual aid.
+// LMR bridges get their own channel block, clear of the shared block (50-98)
+// used by ad-hoc groups and mutual aid, and of Zello's (150-199). The
+// extension block is LMRExtChannelMin-Max (channel_ranges.go); test a number
+// with isLMRChannel, never against these two alone.
 const (
 	LMRChannelMin = 100
 	LMRChannelMax = 149
@@ -91,6 +95,22 @@ type LMRBridge struct {
 	ShowInATAK bool     `json:"show_in_atak,omitempty"`
 	Lat        *float64 `json:"lat,omitempty"`
 	Lon        *float64 `json:"lon,omitempty"`
+
+	// Who may KEY the radio (lmr_tx_policy.go). Listening is never affected.
+	// TxPolicy "" is everyone the bridge reaches (how every bridge worked
+	// before this field existed); "owner", "selected" or "none" narrow it.
+	// TxAgencies and TxUsers (login account keys, userKey form) are consulted
+	// only for "selected". All omitted when unset, so older files load
+	// unchanged.
+	TxPolicy   string   `json:"tx_policy,omitempty"`
+	TxAgencies []string `json:"tx_agencies,omitempty"`
+	TxUsers    []string `json:"tx_users,omitempty"`
+
+	// ShareAll makes the bridge reach every agency on the server, present and
+	// future, without listing them, except guest-event agencies, which still
+	// need an explicit share. Additive: Agencies stays the explicit list.
+	// Only the server admin may turn it on, and never with TxPolicy "".
+	ShareAll bool `json:"share_all,omitempty"`
 }
 
 // ownerAgency is the agency the gateway's own client record belongs to.
@@ -125,8 +145,20 @@ func (b *LMRBridge) visibleTo(agencyID string) bool {
 	return b.ownedBy(agencyID) || b.sharedWith(agencyID)
 }
 
-// servesAgency reports whether this bridge reaches the given agency.
+// servesAgency reports whether this bridge reaches the given agency: listed
+// explicitly, or covered by ShareAll. Callers pass agencies that exist (a
+// client's, a session's); the set form, which only lists agencies that exist,
+// is Server.lmrBridgeAgenciesLocked.
 func (b *LMRBridge) servesAgency(agencyID string) bool {
+	if b.listsAgency(agencyID) {
+		return true
+	}
+	return b.ShareAll && shareAllReaches(agencyID)
+}
+
+// listsAgency reports whether the agency is on the explicit list (the owner
+// and agencies it shared with), ignoring ShareAll.
+func (b *LMRBridge) listsAgency(agencyID string) bool {
 	for _, a := range b.Agencies {
 		if a == agencyID {
 			return true
@@ -174,7 +206,9 @@ func (s *Server) loadLMRBridges() {
 		if b.ID == "" {
 			continue
 		}
-		if b.Channel < LMRChannelMin || b.Channel > LMRChannelMax {
+		// Either LMR block, whatever extended_channels says: a stored bridge
+		// is never orphaned by turning the switch off.
+		if !isLMRChannel(b.Channel) {
 			log.Printf("LMR: bridge %s has out-of-range channel %d, skipping", b.ID, b.Channel)
 			continue
 		}
@@ -183,10 +217,11 @@ func (s *Server) loadLMRBridges() {
 		if b.OwnerAgencyID == "" && len(b.Agencies) > 0 {
 			b.OwnerAgencyID = b.Agencies[0]
 		}
+		normalizeLMRTxOnLoad(b)
 		s.lmrBridges[b.ID] = b
 		// The bridge's channel must exist in every agency it serves, or audio
 		// has nowhere to land.
-		for _, a := range b.Agencies {
+		for _, a := range s.lmrBridgeAgenciesLocked(b) {
 			s.ensureLMRChannel(a, b.Channel, b.displayName())
 		}
 	}
@@ -206,6 +241,15 @@ func (s *Server) saveLMRBridges() error {
 	return writeJSONFileAtomic(s.lmrBridgesFile(), list)
 }
 
+// saveLMRBridgesLocked is saveLMRBridges for callers already holding s.mu.
+func (s *Server) saveLMRBridgesLocked() error {
+	list := make([]*LMRBridge, 0, len(s.lmrBridges))
+	for _, b := range s.lmrBridges {
+		list = append(list, b)
+	}
+	return writeJSONFileAtomic(s.lmrBridgesFile(), list)
+}
+
 // --- channel allocation ----------------------------------------------------
 
 // usedLMRChannels returns the LMR-block channels already taken.
@@ -218,22 +262,23 @@ func (s *Server) usedLMRChannels() map[int]bool {
 	return used
 }
 
-// pickLMRChannel returns a free channel from the LMR block, or 0 if the block
-// is exhausted (callers must treat 0 as "no capacity" — unlike the Zello
-// allocator, this does not silently reuse the last slot).
+// pickLMRChannel returns a free channel from the LMR block (100-149 first,
+// then 15000-19999 with extended_channels on), or 0 if none is free (callers
+// must treat 0 as "no capacity"; it never reuses a taken slot).
 // Caller must hold s.mu.
 func (s *Server) pickLMRChannel() int {
 	used := s.usedLMRChannels()
-	for ch := LMRChannelMin; ch <= LMRChannelMax; ch++ {
-		if !used[ch] {
-			return ch
-		}
-	}
-	return 0
+	ch, _ := s.pickChannel(lmrBlock, false, func(ch int) bool { return !used[ch] })
+	return ch
+}
+
+// lmrNoChannelError is the message when pickLMRChannel finds nothing free.
+func (s *Server) lmrNoChannelError() string {
+	return "no free LMR channel (" + s.blockFullText(lmrBlock) + ")"
 }
 
 // ensureLMRChannel creates the agency-scoped channel record for a bridge.
-// ensureAgencyChannels only builds 0-19, so the LMR block needs this.
+// ensureAgencyChannels only builds 0-99, so the LMR blocks need this.
 // Caller must hold s.mu.
 func (s *Server) ensureLMRChannel(agencyID string, channel int, name string) {
 	key := channelKey(agencyID, channel)
@@ -252,7 +297,7 @@ func (s *Server) ensureLMRChannel(agencyID string, channel int, name string) {
 // lmrBridgeForChannel returns the enabled bridge owning a channel, or nil.
 // Caller must hold s.mu (read is enough).
 func (s *Server) lmrBridgeForChannel(channel int) *LMRBridge {
-	if channel < LMRChannelMin || channel > LMRChannelMax {
+	if !isLMRChannel(channel) {
 		return nil
 	}
 	for _, b := range s.lmrBridges {
@@ -299,10 +344,20 @@ func (s *Server) getLMRPartners(agencyID string, channel int) []string {
 	if b == nil || !b.servesAgency(agencyID) {
 		return nil
 	}
+	// Read per audio frame: the listed agencies, then (share-all) every
+	// other agency, without the sorting lmrBridgeAgenciesLocked does for the
+	// dashboard. Same set.
 	var partners []string
 	for _, a := range b.Agencies {
-		if a != agencyID {
+		if a != agencyID && a != "" && !containsString(partners, a) {
 			partners = append(partners, a)
+		}
+	}
+	if b.ShareAll {
+		for a := range s.agencies {
+			if a != agencyID && shareAllReaches(a) && !b.listsAgency(a) {
+				partners = append(partners, a)
+			}
 		}
 	}
 	return partners
@@ -361,5 +416,8 @@ func nowRFC3339() string { return time.Now().Format(time.RFC3339) }
 
 // describeLMRBridge is used in logs and API responses.
 func describeLMRBridge(b *LMRBridge) string {
+	if b.ShareAll {
+		return fmt.Sprintf("%q (ch %d, every agency)", b.displayName(), b.Channel)
+	}
 	return fmt.Sprintf("%q (ch %d, %d agencies)", b.displayName(), b.Channel, len(b.Agencies))
 }

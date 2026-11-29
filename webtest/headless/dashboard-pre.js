@@ -33,15 +33,37 @@ window.__lmr = [
   { id: 'b1', name: 'County VHF', channel: 100, channel_name: 'VHF A', username: 'gw1', agencies: ['fire', 'ems'], agency_names: ['Fire Dept', 'EMS'],
     enabled: true, online: true, show_in_atak: true, lat: 41.1, lon: -74.1,
     atak_marker: [{ agency_id: 'fire', name: 'Fire Dept', tak: 'none', master: 'connected', sent: 'master' },
-                  { agency_id: 'ems', name: 'EMS', tak: 'connected', master: 'same_server', sent: 'own' }] },
+                  { agency_id: 'ems', name: 'EMS', tak: 'connected', master: 'same_server', sent: 'own' }],
+    owner_agency_id: 'fire', tx_policy: 'owner', reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }] },
   { id: 'b2', name: 'Fire UHF', channel: 101, channel_name: 'UHF B', username: 'gw2', agencies: ['fire'], agency_names: ['Fire Dept'],
-    enabled: true, online: false, show_in_atak: false }
+    enabled: true, online: false, show_in_atak: false, owner_agency_id: 'fire', reach: [{ id: 'fire', name: 'Fire Dept' }] }
 ];
 window.__myLmr = [
   { id: 'a1', name: 'County VHF', channel: 100, channel_name: 'VHF A', enabled: true, allow_guests: false, access: 'owner', username: 'gw1',
-    online: true, shared_with: [], show_in_atak: true, lat: 41.1, lon: -74.1, atak_tak: 'none', atak_master: 'connected', atak_sent: 'master' },
+    online: true, shared_with: [], show_in_atak: true, lat: 41.1, lon: -74.1, atak_tak: 'none', atak_master: 'connected', atak_sent: 'master',
+    tx_policy: 'selected', share_all: true, tx_summary: 'You can transmit', tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'E<b>MS</b>' }],
+    tx_agencies: [{ id: 'fire', name: 'Fire Dept' }], tx_users: [{ key: 'fire:bob', username: 'bob', agency_id: 'fire' }], tx_hidden: 2 },
   { id: 'a2', name: 'Bravo VHF', channel: 102, channel_name: 'VHF C', enabled: true, allow_guests: false, access: 'shared', owner_name: 'Bravo',
-    show_in_atak: false }
+    show_in_atak: false, tx_policy: 'owner', share_all: true, tx_summary: 'Listen only: only the owning agency can transmit' }
+];
+window.__txBodies = [];
+// Zello bridges: a super admin list and an agency admin's list. Mappings
+// carry no transmit choice, as on a server just upgraded: listen only.
+window.__zello = [
+  { id: 'zb1', name: 'County <b>Zello</b>', network: 'net', username: 'bot', agency_id: 'fire', owner_agency_id: 'fire',
+    enabled: true, status: 'disconnected', mappings: [{ zello_channel: 'Ops', mesh_channel: 150, agency_id: 'fire' }],
+    transmit: [{ zello_channel: 'Ops', mesh_channel: 150, tx_policy: 'none', share_all: false,
+                 tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }], tx_agencies: [], tx_users: [] }] }
+];
+window.__myZello = [
+  { id: 'zm1', name: 'Our Zello', enabled: true, status: 'connected', access: 'owner', network: 'net',
+    mappings: [{ zello_channel: 'Ops', mesh_channel: 150 }], shared_with: [],
+    transmit: [{ zello_channel: 'Ops', mesh_channel: 150, tx_policy: 'none', share_all: false, tx_summary: 'Listen only: nobody can transmit on this channel',
+                 tx_reach: [{ id: 'fire', name: 'Fire Dept' }], tx_agencies: [], tx_users: [] }] },
+  { id: 'zm2', name: 'Their Zello', enabled: true, status: 'connected', access: 'shared', owner_name: 'Bravo',
+    channels: [{ channel: 151, name: 'Dispatch', share_all: true }],
+    transmit: [{ zello_channel: 'Dispatch', mesh_channel: 151, tx_policy: 'owner', share_all: true,
+                 tx_summary: 'Listen only: only the owning agency can transmit' }] }
 ];
 async function listAnswer(v) {
   const body = snap(v);
@@ -64,6 +86,25 @@ window.fetch = async (url, opts) => {
     return json({ status: 'ok', show_in_atak: req.show_in_atak, lat: req.lat, lon: req.lon, enabled: b.enabled, atak_marker: [] });
   }
   if (url === '/api/my-agency/lmr-bridges' && method === 'GET') return listAnswer(window.__myLmr);
+  if (url === '/api/zello-bridges' && method === 'GET') return listAnswer(window.__zello);
+  if (url === '/api/my-agency/zello-bridges' && method === 'GET') return listAnswer(window.__myZello);
+  if ((m = url.match(/^\/api\/(?:my-agency\/)?zello-bridges\/([^/]+)\/transmit$/))) {
+    const req = JSON.parse(opts.body);
+    window.__txBodies.push(url + ' ' + opts.body);
+    const b = window.__zello.concat(window.__myZello).find(x => x.id === m[1]);
+    const t = b.transmit.find(x => x.zello_channel === req.zello_channel);
+    if (req.tx_policy !== undefined) t.tx_policy = req.tx_policy;
+    if (req.share_all !== undefined) t.share_all = req.share_all;
+    return json({ status: 'ok', transmit: t });
+  }
+  if ((m = url.match(/^\/api\/(?:my-agency\/)?lmr-bridges\/([^/]+)\/transmit$/))) {
+    const req = JSON.parse(opts.body);
+    window.__txBodies.push(url + ' ' + opts.body);
+    const b = window.__lmr.concat(window.__myLmr).find(x => x.id === m[1]);
+    if (req.tx_policy !== undefined) b.tx_policy = req.tx_policy;
+    if (req.share_all !== undefined) b.share_all = req.share_all;
+    return json({ status: 'ok', tx_policy: b.tx_policy, share_all: !!b.share_all });
+  }
   if ((m = url.match(/^\/api\/my-agency\/lmr-bridges\/([^/]+)\/(toggle|guests)$/))) {
     const b = window.__myLmr.find(x => x.id === m[1]);
     if (m[2] === 'toggle') b.enabled = !b.enabled; else b.allow_guests = !b.allow_guests;
@@ -110,7 +151,9 @@ window.fetch = async (url, opts) => {
     return json({ agency_id: 'fire', configured: true, host: 'tak.example.org', stream_port: 8089, enrolled: false, status: 'connected',
       share_master: false, master: { configured: true, status: 'connected', home_agency_name: 'EMS' }, same_server_as_master: true, master_home: false });
   }
-  if (url.startsWith('/api/users')) return json([]);
+  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user' },
+    { username: 'gw1', agency_id: 'fire', role: 'user' }, { username: '<i>x</i>', agency_id: 'ems', role: 'user' },
+    { username: 'desk', agency_id: 'fire', role: 'dispatch' }]);
   if (url.startsWith('/api/activity')) return json([]);
   return json({});
 };

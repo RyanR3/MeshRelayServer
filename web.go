@@ -232,6 +232,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/zello-bridges/{id}", s.requireAdmin(s.handleDeleteMyZelloBridge)).Methods("DELETE")
 	api.HandleFunc("/my-agency/zello-bridges/{id}/share", s.requireAdmin(s.handleShareZelloBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/zello-bridges/{id}/unshare", s.requireAdmin(s.handleUnshareZelloBridge)).Methods("POST")
+	api.HandleFunc("/my-agency/zello-bridges/{id}/transmit", s.requireAdmin(s.handleZelloMappingTransmit)).Methods("PUT")
 
 	// Agency-owned LMR bridges (agency_admin). Private to the owning agency;
 	// the owner may grant another agency USE of the bridged channel.
@@ -241,6 +242,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/toggle", s.requireAdmin(s.handleToggleMyLMRBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/guests", s.requireAdmin(s.handleGuestsMyLMRBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/atak", s.requireAdmin(s.handleLMRBridgeATAK)).Methods("PUT")
+	api.HandleFunc("/my-agency/lmr-bridges/{id}/transmit", s.requireAdmin(s.handleLMRBridgeTransmit)).Methods("PUT")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/share", s.requireAdmin(s.handleShareMyLMRBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/unshare", s.requireAdmin(s.handleUnshareMyLMRBridge)).Methods("POST")
 
@@ -251,6 +253,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/lmr-bridges/{id}", s.requireSuperAdmin(s.handleDeleteLMRBridge)).Methods("DELETE")
 	api.HandleFunc("/lmr-bridges/{id}/toggle", s.requireSuperAdmin(s.handleToggleLMRBridge)).Methods("POST")
 	api.HandleFunc("/lmr-bridges/{id}/atak", s.requireSuperAdmin(s.handleLMRBridgeATAK)).Methods("PUT")
+	api.HandleFunc("/lmr-bridges/{id}/transmit", s.requireSuperAdmin(s.handleLMRBridgeTransmit)).Methods("PUT")
 
 	// Zello Work channel bridges (super_admin)
 	api.HandleFunc("/zello-bridges", s.requireSuperAdmin(s.handleGetZelloBridges)).Methods("GET")
@@ -260,6 +263,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/zello-bridges/{id}/toggle", s.requireSuperAdmin(s.handleToggleZelloBridge)).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}/guests", s.requireSuperAdmin(s.handleGuestsZelloBridge)).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}/map", s.requireSuperAdmin(s.handleMapZelloBridge)).Methods("POST")
+	api.HandleFunc("/zello-bridges/{id}/transmit", s.requireSuperAdmin(s.handleZelloMappingTransmit)).Methods("PUT")
 	api.HandleFunc("/zello-bridges/{id}/channels", s.requireSuperAdmin(s.handleZelloBridgeChannels)).Methods("GET")
 	api.HandleFunc("/zello-channels", s.requireSuperAdmin(s.handleZelloChannels)).Methods("POST")
 
@@ -1485,6 +1489,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		user.AgencyID = newAgency
 		delete(s.users, oldKey)
 		s.users[newKey] = user
+		// A grant to key an LMR radio follows a rename within the agency; a
+		// move to another agency drops it (lmr_tx_policy.go).
+		s.renameLMRTxUserLocked(oldKey, newKey, newAgency == agencyID)
 
 		// Re-key web admin if exists
 		if admin, ok := s.webAdmins[oldKey]; ok {
@@ -1947,9 +1954,9 @@ func (s *Server) handleCreateAgency(w http.ResponseWriter, r *http.Request) {
 	if req.MaxUsers <= 0 {
 		req.MaxUsers = 100
 	}
-	// Talkgroups only. 10-19 is the pool the server allocates from for
-	// mutual-aid patches, Zello mappings and ad-hoc groups, and LMR bridges sit
-	// at 100+, so an agency does not own those.
+	// Talkgroups only (0-49). 50-98 is the pool the server allocates from for
+	// mutual-aid patches and ad-hoc groups, 99 is EMERGENCY, and the bridges
+	// sit at 100+ (channel_ranges.go), so an agency does not own those.
 	if req.MaxChannels <= 0 {
 		req.MaxChannels = MaxAgencyTalkgroups
 	}
@@ -2079,10 +2086,38 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 	}
 
 	delete(s.agencies, id)
+	// A transmit grant to the deleted agency must not come back if an agency
+	// is later created under the same ID (lmr_tx_policy.go).
+	bridgesChanged := false
+	for _, b := range s.lmrBridges {
+		if containsString(b.TxAgencies, id) {
+			b.TxAgencies = filterStrings(b.TxAgencies, func(a string) bool { return a != id })
+			bridgesChanged = true
+		}
+	}
+	zelloChanged := false
+	for _, b := range s.zelloBridges {
+		for i := range b.Mappings {
+			if m := &b.Mappings[i]; containsString(m.TxAgencies, id) {
+				m.TxAgencies = filterStrings(m.TxAgencies, func(a string) bool { return a != id })
+				zelloChanged = true
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	s.saveAgencies()
 	s.saveWebAdmins()
+	if bridgesChanged {
+		if err := s.saveLMRBridges(); err != nil {
+			log.Printf("LMR: failed to save bridges after deleting agency %s: %v", id, err)
+		}
+	}
+	if zelloChanged {
+		if err := s.saveZelloBridges(); err != nil {
+			log.Printf("Zello: failed to save bridges after deleting agency %s: %v", id, err)
+		}
+	}
 
 	log.Printf("Deleted agency: %s", id)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
@@ -2246,12 +2281,16 @@ func (s *Server) handleCreateMutualAid(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Auto-assign channel number from the shared 10-19 block.
+	// Auto-assign channel number from the shared block (50-98, then the
+	// extension with extended_channels on).
 	channel := s.pickMutualAidChannel()
 	if channel == 0 {
 		s.mu.Unlock()
-		w.WriteHeader(http.StatusConflict)
-		w.Write([]byte(`{"error":"no free channel — the 10-19 block is full (remove a patch, Zello mapping, or ad-hoc group)"}`))
+		// Names the real range(s): "block 50-98 is full", or both blocks with
+		// extended_channels on (this used to say "10-19", from before the
+		// shared block moved).
+		writeJSONError(w, http.StatusConflict, "no free channel — the shared "+s.blockFullText(sharedBlock)+
+			" (remove a patch or ad-hoc group)")
 		return
 	}
 
@@ -2275,6 +2314,9 @@ func (s *Server) handleCreateMutualAid(w http.ResponseWriter, r *http.Request) {
 		Active:      true,
 	}
 	s.mutualAidLinks[linkID] = link
+	for _, a := range req.Agencies {
+		s.ensureSharedExtChannelLocked(a, channel)
+	}
 	s.mu.Unlock()
 
 	// Notify in background so the HTTP response returns immediately

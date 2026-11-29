@@ -86,6 +86,13 @@ type Config struct {
 	// channel they are not listening to, so with it off members get the
 	// frame untagged, as before.
 	AdhocGroupAudioTag bool `json:"adhoc_group_audio_tag,omitempty"`
+	// ExtendedChannels lets the server hand out channel numbers from the
+	// extension blocks (channel_ranges.go: shared 10000-14999, LMR
+	// 15000-19999, Zello 20000-24999) once a category's original block is
+	// full. Off by default: released phone apps, the ATAK plugins and the
+	// gateway app recognise bridge channels by the original ranges only.
+	// Channels already stored on extension numbers keep working either way.
+	ExtendedChannels bool `json:"extended_channels,omitempty"`
 }
 
 // SipGatewayConfig configures the MCX SIP gateway (Step 5 stub).

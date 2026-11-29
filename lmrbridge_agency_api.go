@@ -16,7 +16,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -53,6 +52,20 @@ type lmrAgencyView struct {
 	ATAKTAK    string   `json:"atak_tak,omitempty"`
 	ATAKMaster string   `json:"atak_master,omitempty"`
 	ATAKSent   string   `json:"atak_sent,omitempty"`
+
+	// Who can transmit (lmr_tx_policy.go). Every agency on the bridge sees
+	// the policy, whether it is shared with every agency, and what that means
+	// for itself (TxSummary); only the owner sees and edits the choices.
+	TxPolicy  string `json:"tx_policy"`
+	ShareAll  bool   `json:"share_all"`
+	TxSummary string `json:"tx_summary"`
+	// Owner-only: the chosen agencies and users this caller may see, the
+	// agencies it may choose from, and how many choices the server admin made
+	// that it cannot see (another agency's users, a hidden agency).
+	TxAgencies []map[string]string `json:"tx_agencies,omitempty"`
+	TxUsers    []map[string]string `json:"tx_users,omitempty"`
+	TxReach    []map[string]string `json:"tx_reach,omitempty"`
+	TxHidden   int                 `json:"tx_hidden,omitempty"`
 }
 
 // handleGetMyLMRBridges lists the bridges this agency owns or has been granted.
@@ -78,8 +91,13 @@ func (s *Server) handleGetMyLMRBridges(w http.ResponseWriter, r *http.Request) {
 			ID: b.ID, Name: b.Name, Channel: b.Channel,
 			ChannelName: b.displayName(), Enabled: b.Enabled, AllowGuests: b.AllowGuests,
 			ShowInATAK: b.ShowInATAK, Lat: copyFloat(b.Lat), Lon: copyFloat(b.Lon),
+			TxPolicy: b.TxPolicy, ShareAll: b.ShareAll,
+		}
+		if mine != "" {
+			v.TxSummary = lmrTxSummary(b, mine)
 		}
 		if owner || isSuper {
+			s.lmrOwnerTxViewLocked(b, mine, isSuper, &v, name)
 			v.Access = "owner"
 			v.Username = b.Username
 			if o := b.ownerAgency(); o != "" {
@@ -182,7 +200,7 @@ func (s *Server) handleCreateMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	if channel == 0 {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict,
-			fmt.Sprintf("no free LMR channel (block %d-%d is full)", LMRChannelMin, LMRChannelMax))
+			s.lmrNoChannelError())
 		return
 	}
 	b := &LMRBridge{
@@ -258,7 +276,9 @@ func (s *Server) handleShareMyLMRBridge(w http.ResponseWriter, r *http.Request) 
 		if !b.ownedBy(mine) && !isSuper {
 			return http.StatusForbidden, "only the owning agency can share this bridge"
 		}
-		if b.servesAgency(req.AgencyID) {
+		// The explicit list: an agency reached only through share-all may
+		// still be listed, so it keeps access if share-all is turned off.
+		if b.listsAgency(req.AgencyID) {
 			return http.StatusConflict, "that agency already has access"
 		}
 		target := s.agencies[req.AgencyID]
@@ -334,6 +354,15 @@ func (s *Server) handleUnshareMyLMRBridge(w http.ResponseWriter, r *http.Request
 
 	kept := make([]string, 0, len(b.Agencies))
 	removed := false
+	if !b.listsAgency(target) && b.servesAgency(target) {
+		// Reached only because the bridge is shared with every agency: there
+		// is no entry to remove, and leaving would need an exclusion the
+		// server does not have.
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict,
+			"this bridge is shared with every agency by the server admin, so an agency cannot leave it; ask the server admin")
+		return
+	}
 	for _, ag := range b.Agencies {
 		if ag == target {
 			removed = true
@@ -347,14 +376,22 @@ func (s *Server) handleUnshareMyLMRBridge(w http.ResponseWriter, r *http.Request
 		return
 	}
 	b.Agencies = kept
-	delete(s.channels, channelKey(target, b.Channel))
+	// Still reached through share-all: the agency keeps the channel; only
+	// the explicit share is gone.
+	stillReached := b.servesAgency(target)
+	if !stillReached {
+		delete(s.channels, channelKey(target, b.Channel))
+	}
+	s.pruneLMRTxLocked(b) // its transmit grants go with it
 	channel, chName := b.Channel, b.displayName()
 	s.mu.Unlock()
 
-	go func() {
-		s.announceChannelRemoval(target, channel, chName)
-		s.broadcastRoster(target)
-	}()
+	if !stillReached {
+		go func() {
+			s.announceChannelRemoval(target, channel, chName)
+			s.broadcastRoster(target)
+		}()
+	}
 	s.lmrMarkersChanged() // ATAK marker follows the bridge (lmr_atak.go)
 
 	if err := s.saveLMRBridges(); err != nil {
@@ -387,7 +424,7 @@ func (s *Server) handleDeleteMyLMRBridge(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	agencies := append([]string(nil), b.Agencies...)
+	agencies := s.lmrBridgeAgenciesLocked(b)
 	channel, chName := b.Channel, b.displayName()
 	username, owner := b.Username, b.ownerAgency()
 	delete(s.lmrBridges, id)
@@ -497,7 +534,7 @@ func (s *Server) handleToggleMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	}
 	b.Enabled = !b.Enabled
 	enabled := b.Enabled
-	agencies := append([]string(nil), b.Agencies...)
+	agencies := s.lmrBridgeAgenciesLocked(b)
 	channel, name := b.Channel, b.displayName()
 	s.refreshPausedGateways()
 	s.mu.Unlock()
@@ -510,4 +547,46 @@ func (s *Server) handleToggleMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	}
 	log.Printf("LMR: bridge %s %s by agency %s", id, map[bool]string{true: "resumed", false: "PAUSED"}[enabled], mine)
 	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "enabled": enabled})
+}
+
+// lmrOwnerTxViewLocked fills the owner's transmit choices. An agency admin
+// sees, and may choose from, only agencies on the bridge's list or
+// discoverable ones, and only its own users: the same rule the write path
+// applies (handleLMRBridgeTransmit), so a share-all bridge does not reveal
+// hidden agencies or another agency's accounts. Caller holds s.mu.
+func (s *Server) lmrOwnerTxViewLocked(b *LMRBridge, mine string, isSuper bool, v *lmrAgencyView, name func(string) string) {
+	visibleAgency := func(a string) bool {
+		if isSuper || b.listsAgency(a) {
+			return true
+		}
+		ag := s.agencies[a]
+		return ag != nil && ag.Discoverable
+	}
+	v.TxAgencies = make([]map[string]string, 0)
+	v.TxUsers = make([]map[string]string, 0)
+	v.TxReach = make([]map[string]string, 0)
+	for _, a := range s.lmrBridgeAgenciesLocked(b) {
+		if visibleAgency(a) {
+			v.TxReach = append(v.TxReach, map[string]string{"id": a, "name": name(a)})
+		}
+	}
+	for _, a := range b.TxAgencies {
+		if visibleAgency(a) {
+			v.TxAgencies = append(v.TxAgencies, map[string]string{"id": a, "name": name(a)})
+		} else {
+			v.TxHidden++
+		}
+	}
+	for _, k := range b.TxUsers {
+		u := s.users[k]
+		if u == nil {
+			continue
+		}
+		if isSuper || u.AgencyID == mine {
+			v.TxUsers = append(v.TxUsers, map[string]string{
+				"key": k, "username": u.Username, "name": u.Name, "agency_id": u.AgencyID, "agency_name": name(u.AgencyID)})
+		} else {
+			v.TxHidden++
+		}
+	}
 }

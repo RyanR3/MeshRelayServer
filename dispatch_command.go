@@ -174,13 +174,13 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 			}
 		}
 		for _, b := range s.lmrBridges {
-			if b.Enabled && containsString(b.Agencies, id) {
+			if b.Enabled && b.servesAgency(id) { // listed, or shared with every agency
 				add(b.Channel, nonEmpty(b.ChannelName, nonEmpty(b.Name, "LMR bridge")), "lmr")
 			}
 		}
 		for _, b := range s.zelloBridges {
 			for _, m := range b.effectiveMappings() {
-				if containsString(m.targetAgencies(), id) {
+				if m.servesAgency(id) { // listed, or shared with every agency
 					add(m.MeshChannel, "Zello: "+m.ZelloChannel, "zello")
 				}
 			}

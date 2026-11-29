@@ -2622,8 +2622,12 @@ let zelloRenderKey = ''; // signature of the last full render (to avoid clobberi
 
 function fetchZelloBridges() {
     const latest = latestLoad('zello-bridges');
-    fetch('/api/zello-bridges').then(r => r.json()).then(bridges => {
+    Promise.all([
+        fetch('/api/zello-bridges').then(r => r.json()),
+        fetch('/api/users').then(r => r.json()).catch(() => [])
+    ]).then(([bridges, users]) => {
         if (!latest()) return;
+        lmrUsers = Array.isArray(users) ? users : [];
         renderZelloBridges(bridges);
     }).catch(err => console.error('Failed to fetch zello bridges:', err));
 
@@ -2679,6 +2683,7 @@ function renderZelloBridges(bridges) {
     const empty = document.getElementById('zello-bridges-empty');
     if (!list) return;
     if (!Array.isArray(bridges)) bridges = []; // guard against error objects / non-arrays
+    zelloSuperList = bridges;
     if (!bridges.length) {
         list.innerHTML = '';
         if (empty) empty.style.display = 'block';
@@ -2714,6 +2719,7 @@ function renderZelloBridges(bridges) {
                     <span class="zb-net">${escapeHtml(b.network)} &middot; ${escapeHtml(b.agency_id)}</span>
                 </div>
                 ${mapRow}
+                ${zelloTxSections(b, '/api/zello-bridges/', true)}
                 ${err}
             </div>
             <div class="zb-actions">
@@ -2731,6 +2737,24 @@ function renderZelloBridges(bridges) {
     // After rendering, load the live Zello channel list into each connected card's
     // mapping dropdowns.
     bridges.filter(b => b.status === 'connected').forEach(b => loadCardZelloChannels(b.id));
+}
+
+// "Who can transmit" for every mapped Zello channel of a bridge (owner or
+// server admin). Each channel is listen only until someone chooses otherwise.
+function zelloTxSections(b, base, isSuper) {
+    return (b.transmit || []).filter(t => t.zello_channel).map(t =>
+        lmrTxSection(Object.assign({}, t, { id: b.id }), base, isSuper, t.zello_channel)).join('');
+}
+
+// Read-only lines for an agency a Zello bridge is merely shared with: what it
+// may do on each of its channels.
+function zelloTxRecipientLines(b) {
+    return (b.transmit || []).map(t => {
+        const parts = [(t.zello_channel || 'channel') + ': ' + (t.tx_summary || 'Listen only')];
+        if (t.share_all) parts.push('shared with every agency by the server admin');
+        const ok = (t.tx_summary || '').indexOf('You can transmit') === 0;
+        return `<div class="lmr-atak lmr-atak-readonly">${lmrAtakStateLine(ok ? true : null, parts.join(' · '))}</div>`;
+    }).join('');
 }
 
 // Agency <option>s for a mapping row (from the cached agenciesList).
@@ -2863,13 +2887,35 @@ function addMappingRow(id) {
 
 // MeshRelay channel <option>s for a Zello mapping. Zello has its own block in
 // the server's channel map (0-49 talkgroups, 50-98 mutual aid and ad-hoc
-// groups, 100-149 LMR bridges, 150-199 Zello), so a bridged channel arrives as
-// a NEW named channel on clients and cannot collide with a talkgroup.
+// groups, 99 EMERGENCY, 100-149 LMR bridges, 150-199 Zello), so a bridged
+// channel arrives as a NEW named channel on clients and cannot collide with a
+// talkgroup. Each server-allocated kind also has an extension block, handed out
+// by the server only with extended_channels on (channel_ranges.go).
 const ZELLO_CHANNEL_MIN = 150;
 const ZELLO_CHANNEL_MAX = 199;
+const CHANNEL_BLOCKS = {
+    mutual_aid: [[50, 98], [10000, 14999]],
+    lmr: [[100, 149], [15000, 19999]],
+    zello: [[ZELLO_CHANNEL_MIN, ZELLO_CHANNEL_MAX], [20000, 24999]]
+};
+// channelKindOf: 'talkgroup', 'emergency', 'mutual_aid', 'lmr', 'zello', or ''
+// (unassigned), from the number alone, both blocks of each kind.
+function channelKindOf(ch) {
+    if (ch >= 0 && ch < 50) return 'talkgroup';
+    if (ch === 99) return 'emergency';
+    for (const kind of Object.keys(CHANNEL_BLOCKS)) {
+        if (CHANNEL_BLOCKS[kind].some(([lo, hi]) => ch >= lo && ch <= hi)) return kind;
+    }
+    return '';
+}
 
 function meshChannelOptions(sel) {
     let o = '';
+    // A mapping the server put in the extension block keeps its number: list
+    // it, or the select would show (and save) another channel.
+    if (typeof sel === 'number' && channelKindOf(sel) === 'zello' && (sel < ZELLO_CHANNEL_MIN || sel > ZELLO_CHANNEL_MAX)) {
+        o += `<option value="${sel}" selected>Bridge channel ${sel}</option>`;
+    }
     for (let i = ZELLO_CHANNEL_MIN; i <= ZELLO_CHANNEL_MAX; i++) {
         o += `<option value="${i}" ${i === sel ? 'selected' : ''}>Bridge channel ${i}</option>`;
     }
@@ -3936,7 +3982,8 @@ document.addEventListener('DOMContentLoaded', () => {
 //
 // Same interaction as Mutual Aid: drag agencies from the left pool onto a
 // bridge. The difference is what a bridge IS — a radio gateway with its own
-// login, on a channel from the dedicated LMR block (100-119), shared by every
+// login, on a channel from the dedicated LMR block (100-149, or 15000-19999 with
+// extended_channels on), shared by every
 // agency dropped onto it. Agencies see it as a named channel ("LMR Bridge")
 // pushed the same way a mutual-aid patch is.
 //
@@ -3951,10 +3998,12 @@ function fetchLmrBridges() {
     const latest = latestLoad('lmr-bridges');
     Promise.all([
         fetch('/api/agencies').then(r => r.json()).catch(() => []),
-        fetch('/api/lmr-bridges').then(r => r.json()).catch(() => [])
-    ]).then(([agencies, bridges]) => {
+        fetch('/api/lmr-bridges').then(r => r.json()).catch(() => []),
+        fetch('/api/users').then(r => r.json()).catch(() => [])
+    ]).then(([agencies, bridges, users]) => {
         if (!latest()) return;
         agenciesList = agencies || [];
+        lmrUsers = Array.isArray(users) ? users : [];
         renderLmrAgencyPool(agenciesList);
         renderLmrBridges(bridges || []);
     }).catch(err => console.error('Failed to load LMR bridges:', err));
@@ -3981,6 +4030,7 @@ function renderLmrAgencyPool(agencies) {
 function renderLmrBridges(bridges) {
     const wrap = document.getElementById('lmr-bridges-list');
     if (!wrap) return;
+    lmrSuperBridges = bridges;
 
     let existingHtml = '';
     if (bridges.length) {
@@ -4011,7 +4061,7 @@ function renderLmrBridges(bridges) {
                 </div>
                 <div class="ma-patch-meta">
                     Channel ${b.channel} &middot; gateway login <code>${escapeHtml(b.username || '')}</code>
-                    &middot; ${(b.agencies || []).length} agencies
+                    &middot; ${b.share_all ? 'every agency' : (b.agencies || []).length + ' agencies'}
                     &middot; <a href="#" onclick="toggleLmrBridge(${jsArg(b.id)});return false;">${state}</a>
                 </div>
                 <div class="lmr-actions">
@@ -4021,6 +4071,7 @@ function renderLmrBridges(bridges) {
                     </button>
                 </div>
                 ${lmrAtakSection(b, '/api/lmr-bridges/', lmrAtakSuperState(b))}
+                ${lmrTxSection(b, '/api/lmr-bridges/', true)}
             </div>`;
         }).join('');
     }
@@ -4654,9 +4705,11 @@ function fetchAgencyZelloBridges() {
         fetch('/api/agencies/discoverable').then(r => r.json()).catch(() => []),
         // The session carries only the agency ID; this is where the NAME comes
         // from, for the locked Agency field in the create modal.
-        fetch('/api/my-agency/discovery').then(r => r.json()).catch(() => null)
-    ]).then(([bridges, directory, discovery]) => {
+        fetch('/api/my-agency/discovery').then(r => r.json()).catch(() => null),
+        fetch('/api/users').then(r => r.json()).catch(() => [])
+    ]).then(([bridges, directory, discovery, users]) => {
         if (!latest()) return;
+        lmrUsers = arr(users);
         zbDiscovery = discovery;
         zbBridges = arr(bridges);
         zbDirectory = arr(directory);
@@ -4740,18 +4793,22 @@ function zbRenderBridges() {
             const chans = (b.channels || []).map(c =>
                 `<span class="ma-chip">${escapeHtml(c.name || 'channel')} &middot; ch ${c.channel}</span>`
             ).join('') || '<span class="zb-map-empty">no channels</span>';
+            // Reached only because every channel is shared with every agency:
+            // there is nothing to leave (the server refuses it too).
+            const allShareAll = (b.channels || []).length > 0 && (b.channels || []).every(c => c.share_all);
             return `<div class="ma-patch-card ma-patch-existing">
                 <div class="ma-patch-card-head">
                     <span class="ma-patch-title">
                         <span class="zb-dot" style="background:${dot}"></span>
                         ${escapeHtml(b.name)}
                     </span>
-                    <button class="ma-patch-remove" onclick="zbLeave(${jsArg(b.id)})"
-                            title="Leave this bridge">&times;</button>
+                    ${allShareAll ? '' : `<button class="ma-patch-remove" onclick="zbLeave(${jsArg(b.id)})"
+                            title="Leave this bridge">&times;</button>`}
                 </div>
                 <div class="ma-patch-chips">${chans}</div>
                 <div class="ma-patch-meta">Shared by ${escapeHtml(b.owner_name || 'another agency')}
                     &middot; ${escapeHtml(b.status || 'unknown')}</div>
+                ${zelloTxRecipientLines(b)}
             </div>`;
         }
 
@@ -4785,6 +4842,7 @@ function zbRenderBridges() {
                 <div class="ma-patch-chips">${shared}</div>
                 <div class="ma-dropzone-hint ma-edit-hint">Drag an agency here to share this bridge</div>
             </div>
+            ${zelloTxSections(b, '/api/my-agency/zello-bridges/', false)}
         </div>`;
     }).join('');
 }
@@ -5074,6 +5132,271 @@ function lmrAtakSave(el) {
     .catch(e => { showStatus('lmr-status', 'Failed to save ATAK marker: ' + e.message, 'error'); refresh(); });
 }
 
+// ===== LMR bridges: who can transmit, share with every agency =====
+//
+// Who may key the bridge's radio (listening is never affected): everyone it
+// is shared with (the default), only the owning agency, only chosen agencies
+// and users, or nobody. "Share with every agency" is the server admin's
+// switch; the owner can turn it off. Both are saved with
+// PUT <base><id>/transmit, base being '/api/my-agency/lmr-bridges/' or
+// '/api/lmr-bridges/'.
+//
+// The same control serves each Zello channel mapping (data-zch on the box,
+// base '/api/my-agency/zello-bridges/' or '/api/zello-bridges/', the Zello
+// channel name in the body). One difference: a Zello channel is listen only
+// until someone chooses otherwise, and "everyone" is the stored word
+// 'everyone' (an LMR bridge stores '' for everyone).
+
+let lmrUsers = [];          // PTT accounts this caller may choose from (/api/users)
+let lmrSuperBridges = [];   // last super admin list, for re-rendering a draft
+const lmrTxDrafts = {};     // bridgeId (+ "\u0000" + Zello channel) -> {policy, agencies: [], users: []} while choosing
+let zelloSuperList = [];    // last super admin Zello list, for re-rendering a draft
+
+const LMR_SHARE_ALL_NOTE = 'Every agency on this server, including agencies added later, gets this channel '
+    + '(guest events still need a direct share). Who can transmit still applies.';
+const LMR_SHARE_ALL_NEEDS_POLICY = 'Choose who can transmit first: a bridge shared with every agency '
+    + 'cannot let every agency transmit.';
+
+function lmrTxOptions(isSuper, zello) {
+    return [
+        [zello ? 'everyone' : '', 'Everyone it is shared with'],
+        ['owner', isSuper ? 'Only the owning agency' : 'Only my agency'],
+        ['selected', 'Only the agencies and users I choose'],
+        ['none', 'Nobody — listen only']
+    ];
+}
+
+// The chosen agency ids and user keys, as stored, for either view.
+function lmrTxChosen(b, isSuper) {
+    const agencies = (b.tx_agencies || []).map(a => (typeof a === 'string' ? a : a.id));
+    const users = (b.tx_users || []).map(u => (typeof u === 'string' ? u : u.key));
+    return { agencies, users };
+}
+
+// Agencies the bridge reaches, as {id, name}, that the caller may choose.
+// A Zello mapping's view always carries tx_reach.
+function lmrTxReach(b, isSuper) {
+    return (isSuper && b.reach ? b.reach : b.tx_reach) || [];
+}
+
+function lmrTxKey(id, zch) { return zch === undefined || zch === null ? id : id + '\u0000' + zch; }
+
+// b: an LMR bridge, or (zch given) a Zello mapping's transmit view with the
+// bridge's id as b.id.
+function lmrTxSection(b, base, isSuper, zch) {
+    const zello = zch !== undefined && zch !== null;
+    const dkey = lmrTxKey(b.id, zch);
+    const draft = lmrTxDrafts[dkey];
+    const policy = draft ? draft.policy : (b.tx_policy || (zello ? 'none' : ''));
+    const chosen = draft ? draft : lmrTxChosen(b, isSuper);
+    const opts = lmrTxOptions(isSuper, zello).map(([v, label]) =>
+        `<option value="${escapeAttr(v)}" ${v === policy ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('');
+
+    let picker = '';
+    if (policy === 'selected') {
+        const reach = lmrTxReach(b, isSuper);
+        const reachIds = new Set(reach.map(a => a.id));
+        const agencyBoxes = reach.map(a => `
+            <label class="lmr-tx-pick-item">
+                <input type="checkbox" class="lmr-tx-agency" value="${escapeAttr(a.id)}"
+                       ${chosen.agencies.indexOf(a.id) >= 0 ? 'checked' : ''} onchange="lmrTxDraftPick(this)">
+                ${escapeHtml(a.name || a.id)}
+            </label>`).join('') || '<div class="lmr-atak-state">No agencies to choose from.</div>';
+        // Radio gateways are accounts too; they are never chosen. An agency
+        // admin chooses only its own users (the server refuses others).
+        const gateways = new Set((zello ? [] : (isSuper ? lmrSuperBridges : lmrMyBridges))
+            .filter(x => x.username && (isSuper || x.access === 'owner'))
+            .map(x => (isSuper ? x.owner_agency_id : '') + ':' + x.username));
+        const users = lmrUsers.filter(u => reachIds.has(u.agency_id) && u.role !== 'dispatch'
+            && (isSuper || !currentAgencyId || u.agency_id === currentAgencyId)
+            && !gateways.has((isSuper ? u.agency_id : '') + ':' + u.username));
+        const userBoxes = users.map(u => {
+            const k = u.agency_id + ':' + u.username;
+            const agencyName = (reach.find(a => a.id === u.agency_id) || {}).name || u.agency_id;
+            const label = (u.name && u.name !== u.username ? u.name + ' (' + u.username + ')' : u.username)
+                + (isSuper ? ' — ' + agencyName : '');
+            return `<label class="lmr-tx-pick-item">
+                <input type="checkbox" class="lmr-tx-user" value="${escapeAttr(k)}"
+                       ${chosen.users.indexOf(k) >= 0 ? 'checked' : ''} onchange="lmrTxDraftPick(this)">
+                ${escapeHtml(label)}
+            </label>`;
+        }).join('') || '<div class="lmr-atak-state">No user accounts to choose from.</div>';
+        const hidden = !isSuper && b.tx_hidden
+            ? `<div class="lmr-atak-note">${escapeHtml(b.tx_hidden + ' more chosen by the server admin (not shown here) stay as they are.')}</div>`
+            : '';
+        picker = `<div class="lmr-tx-pick">
+            <div class="lmr-tx-pick-col"><div class="lmr-tx-pick-head">Agencies (all their users)</div>${agencyBoxes}</div>
+            <div class="lmr-tx-pick-col"><div class="lmr-tx-pick-head">Users</div><div class="lmr-tx-pick-list">${userBoxes}</div></div>
+        </div>
+        ${hidden}
+        <div class="lmr-tx-row">
+            <button class="btn-secondary lmr-atak-save" onclick="lmrTxSaveChosen(this)">Save choices</button>
+            ${draft ? '<button class="btn-secondary lmr-atak-save" onclick="lmrTxCancel(this)">Cancel</button>' : ''}
+        </div>`;
+    }
+
+    // Share with every agency: the server admin turns it on, the owner may
+    // turn it off.
+    const canToggle = isSuper || b.share_all;
+    const shareTitle = isSuper ? '' : (b.share_all ? 'Turn off: only the agencies on the list keep the channel'
+        : 'Only the server admin can turn this on');
+    const zAttr = zello ? ` data-zch="${escapeAttr(zch)}"` : '';
+    const shareRow = `<div class="lmr-tx-row">
+            <span class="lmr-atak-label">Share with every agency</span>
+            <label class="toggle-switch lmr-atak-switch" title="${escapeAttr(shareTitle)}">
+                <input type="checkbox" class="lmr-tx-share-all" ${b.share_all ? 'checked' : ''}
+                       ${canToggle ? '' : 'disabled'} onchange="lmrTxShareAll(this)">
+                <span class="toggle-slider"></span>
+            </label>
+        </div>
+        <div class="lmr-atak-note">${escapeHtml(LMR_SHARE_ALL_NOTE)}${!isSuper && !b.share_all ? ' ' + escapeHtml('Only the server admin can turn this on.') : ''}</div>`;
+
+    return `<div class="lmr-tx" data-bridge="${escapeAttr(b.id)}" data-base="${escapeAttr(base)}" data-super="${isSuper ? '1' : ''}"${zAttr}>
+        <div class="lmr-tx-row">
+            <span class="lmr-atak-label">${zello ? 'Who can transmit into ' + escapeHtml(zch) : 'Who can transmit'}</span>
+            <select class="lmr-tx-policy" onchange="lmrTxPolicyChanged(this)">${opts}</select>
+        </div>
+        ${picker}
+        <div class="lmr-atak-note">Listening is never affected. Guests also need “Guests: can transmit”.</div>
+        ${shareRow}
+    </div>`;
+}
+
+// Read-only line for an agency the bridge is merely shared with.
+function lmrTxRecipientLine(b) {
+    const parts = [];
+    if (b.tx_summary) parts.push(b.tx_summary);
+    if (b.share_all) parts.push('Shared with every agency by the server admin');
+    if (!parts.length) return '';
+    const ok = (b.tx_summary || '').indexOf('You can transmit') === 0;
+    return `<div class="lmr-atak lmr-atak-readonly">${lmrAtakStateLine(ok ? true : null, parts.join(' · '))}</div>`;
+}
+
+function lmrTxBox(el) { return el.closest('.lmr-tx'); }
+function lmrTxIsZello(box) { return box.dataset.zch !== undefined; }
+function lmrTxDraftKey(box) { return lmrTxKey(box.dataset.bridge, lmrTxIsZello(box) ? box.dataset.zch : undefined); }
+function lmrTxStatusId(box) { return lmrTxIsZello(box) ? 'zello-bridges-status' : 'lmr-status'; }
+
+function lmrTxRefresh(box) {
+    if (lmrTxIsZello(box)) { if (box.dataset.super) fetchZelloBridges(); else fetchAgencyZelloBridges(); return; }
+    if (box.dataset.super) fetchLmrBridges(); else fetchAgencyLmrBridges();
+}
+
+function lmrTxRerender(box) {
+    if (lmrTxIsZello(box)) { if (box.dataset.super) renderZelloBridges(zelloSuperList); else zbRenderBridges(); return; }
+    if (box.dataset.super) renderLmrBridges(lmrSuperBridges); else lmrRenderAgencyBridges();
+}
+
+// The bridge, or for a Zello box the mapping's transmit view (with the
+// bridge id as .id).
+function lmrTxBridge(box) {
+    if (lmrTxIsZello(box)) {
+        const zb = (box.dataset.super ? zelloSuperList : zbBridges).find(b => b.id === box.dataset.bridge);
+        const v = zb && (zb.transmit || []).find(t => t.zello_channel === box.dataset.zch);
+        return v ? Object.assign({}, v, { id: zb.id }) : undefined;
+    }
+    const list = box.dataset.super ? lmrSuperBridges : lmrMyBridges;
+    return list.find(b => b.id === box.dataset.bridge);
+}
+
+function lmrTxPut(box, body, okMsg) {
+    const id = box.dataset.bridge;
+    const status = lmrTxStatusId(box);
+    if (lmrTxIsZello(box)) body = Object.assign({ zello_channel: box.dataset.zch }, body);
+    return fetch(box.dataset.base + encodeURIComponent(id) + '/transmit', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    })
+    .then(r => r.json())
+    .then(d => {
+        if (d.error) { showStatus(status, d.error, 'error'); lmrTxRefresh(box); return; }
+        delete lmrTxDrafts[lmrTxDraftKey(box)];
+        showStatus(status, okMsg, 'success');
+        lmrTxRefresh(box);
+    })
+    .catch(e => { showStatus(status, 'Failed to save: ' + e.message, 'error'); lmrTxRefresh(box); });
+}
+
+function lmrTxPolicyChanged(sel) {
+    const box = lmrTxBox(sel);
+    const b = lmrTxBridge(box);
+    if (!b) return;
+    const v = sel.value;
+    const zello = lmrTxIsZello(box);
+    if (v === 'selected') {
+        // Choose first, then save.
+        const chosen = lmrTxChosen(b, !!box.dataset.super);
+        lmrTxDrafts[lmrTxDraftKey(box)] = { policy: 'selected', agencies: chosen.agencies, users: chosen.users };
+        lmrTxRerender(box);
+        return;
+    }
+    if (v === (zello ? 'everyone' : '') && b.share_all) {
+        showStatus(lmrTxStatusId(box), 'This ' + (zello ? 'channel' : 'bridge') + ' is shared with every agency, so it cannot let everyone transmit. Turn off "Share with every agency" first.', 'warning');
+        lmrTxRerender(box);
+        return;
+    }
+    if (v === 'none' && !confirm(zello
+            ? 'Make this channel listen only? No phone or console will be able to transmit into Zello on it.'
+            : 'Make this bridge listen only? No phone or console will be able to key the radio.')) {
+        lmrTxRerender(box);
+        return;
+    }
+    if (zello && v === 'everyone' && !confirm('Let everyone this channel is shared with transmit into Zello?')) {
+        lmrTxRerender(box);
+        return;
+    }
+    const label = (lmrTxOptions(!!box.dataset.super, zello).find(o => o[0] === v) || ['', v])[1];
+    lmrTxPut(box, { tx_policy: v }, 'Who can transmit: ' + label);
+}
+
+function lmrTxDraftPick(el) {
+    const box = lmrTxBox(el);
+    const id = lmrTxDraftKey(box);
+    const d = lmrTxDrafts[id] || (lmrTxDrafts[id] = Object.assign({ policy: 'selected' }, lmrTxChosen(lmrTxBridge(box) || {}, !!box.dataset.super)));
+    d.agencies = Array.from(box.querySelectorAll('.lmr-tx-agency:checked')).map(x => x.value);
+    d.users = Array.from(box.querySelectorAll('.lmr-tx-user:checked')).map(x => x.value);
+}
+
+function lmrTxSaveChosen(el) {
+    const box = lmrTxBox(el);
+    const agencies = Array.from(box.querySelectorAll('.lmr-tx-agency:checked')).map(x => x.value);
+    const users = Array.from(box.querySelectorAll('.lmr-tx-user:checked')).map(x => x.value);
+    if (!agencies.length && !users.length && !(lmrTxBridge(box) || {}).tx_hidden) {
+        showStatus(lmrTxStatusId(box), 'Choose at least one agency or user, or choose "Nobody — listen only"', 'warning');
+        return;
+    }
+    lmrTxPut(box, { tx_policy: 'selected', tx_agencies: agencies, tx_users: users },
+        'Saved: only the chosen agencies and users can transmit');
+}
+
+function lmrTxCancel(el) {
+    const box = lmrTxBox(el);
+    delete lmrTxDrafts[lmrTxDraftKey(box)];
+    lmrTxRerender(box);
+}
+
+function lmrTxShareAll(el) {
+    const box = lmrTxBox(el);
+    const b = lmrTxBridge(box);
+    const zello = lmrTxIsZello(box);
+    if (el.checked && b && (zello ? b.tx_policy === 'everyone' : !(b.tx_policy || ''))) {
+        el.checked = false;
+        showStatus(lmrTxStatusId(box), LMR_SHARE_ALL_NEEDS_POLICY, 'warning');
+        return;
+    }
+    if (el.checked && !confirm('Share this ' + (zello ? 'channel' : 'bridge') + ' with every agency on the server, including agencies added later?')) {
+        el.checked = false;
+        return;
+    }
+    if (!el.checked && !confirm('Stop sharing with every agency? Agencies not on the list lose the channel.')) {
+        el.checked = true;
+        return;
+    }
+    lmrTxPut(box, { share_all: el.checked },
+        el.checked ? 'Shared with every agency' : 'No longer shared with every agency');
+}
+
 
 // ===== LMR Bridges — agency-admin view =====
 //
@@ -5121,10 +5444,12 @@ function fetchAgencyLmrBridges() {
     Promise.all([
         fetch('/api/my-agency/lmr-bridges').then(r => r.json()).catch(() => []),
         fetch('/api/agencies/discoverable').then(r => r.json()).catch(() => []),
-        fetch('/api/my-agency/discovery').then(r => r.json()).catch(() => null)
-    ]).then(([bridges, directory, discovery]) => {
+        fetch('/api/my-agency/discovery').then(r => r.json()).catch(() => null),
+        fetch('/api/users').then(r => r.json()).catch(() => [])
+    ]).then(([bridges, directory, discovery, users]) => {
         if (!latest()) return;
         lmrMyBridges = arr(bridges);
+        lmrUsers = arr(users);
         lmrDiscovery = discovery;
         lmrDirectory = arr(directory);
         const safe = (name, fn) => {
@@ -5198,11 +5523,12 @@ function lmrRenderAgencyBridges() {
             return `<div class="ma-patch-card ma-patch-existing">
                 <div class="ma-patch-card-head">
                     <span class="ma-patch-title">${escapeHtml(b.channel_name || 'LMR Bridge')}</span>
-                    <button class="ma-patch-remove" onclick="lmrLeave(${jsArg(b.id)})"
-                            title="Leave this bridge">&times;</button>
+                    ${b.share_all ? '' : `<button class="ma-patch-remove" onclick="lmrLeave(${jsArg(b.id)})"
+                            title="Leave this bridge">&times;</button>`}
                 </div>
                 <div class="ma-patch-meta">Channel ${b.channel}
                     &middot; shared by ${escapeHtml(b.owner_name || 'another agency')}</div>
+                ${lmrTxRecipientLine(b)}
                 ${b.show_in_atak ? `<div class="lmr-atak lmr-atak-readonly">${lmrAtakAgencyState(b)}</div>` : ''}
             </div>`;
         }
@@ -5244,6 +5570,7 @@ function lmrRenderAgencyBridges() {
                 <div class="ma-dropzone-hint ma-edit-hint">Drag an agency here to share this bridge</div>
             </div>
             ${lmrAtakSection(b, '/api/my-agency/lmr-bridges/', lmrAtakAgencyState(b))}
+            ${lmrTxSection(b, '/api/my-agency/lmr-bridges/', false)}
         </div>`;
     }).join('');
     if (keep) wrap.insertAdjacentHTML('afterbegin', keep);

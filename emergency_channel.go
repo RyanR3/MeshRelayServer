@@ -325,16 +325,25 @@ func (s *Server) relayEmergencyAudio(agencyID, user string, addr *net.UDPAddr, p
 	s.ensureEmergencyChannel(agencyID)
 	src := &Client{Username: user, AgencyID: agencyID, Channel: EmergencyChannel, Addr: addr}
 	s.relayAudioData(src, packet, audioData)
-	s.forwardEmergencyToLMR(agencyID, audioData)
+	s.forwardEmergencyToLMR(agencyID, user, audioData)
 }
 
 // forwardEmergencyToLMR sends EMERGENCY channel audio out over the LMR bridge
 // the agency admin picked (if any): straight to the bridge's gateway, which
 // keys its radio. One-way.
-func (s *Server) forwardEmergencyToLMR(agencyID string, audioData []byte) {
+//
+// The bridge's transmit policy still applies (lmr_tx_policy.go): the unit's
+// agency must be allowed to transmit, or its account chosen by name. An
+// emergency never gets past "listen only" or a deny; it is logged once per
+// emergency instead. Within the policy it takes the radio over from a
+// non-emergency talker (the one-talker interlock).
+func (s *Server) forwardEmergencyToLMR(agencyID, user string, audioData []byte) {
 	s.mu.RLock()
 	var addr *net.UDPAddr
 	var gw *Client
+	var bridge *LMRBridge
+	permitted := false
+	var acct, agencyName string
 	if a := s.agencies[agencyID]; a != nil && a.EmergencyLMRBridge != "" {
 		if b := s.lmrBridges[a.EmergencyLMRBridge]; b != nil && b.Enabled && b.servesAgency(agencyID) {
 			// Only the bridge's own gateway account, never a client that
@@ -342,15 +351,36 @@ func (s *Server) forwardEmergencyToLMR(agencyID string, audioData []byte) {
 			if c := s.clients[userKey(b.ownerAgency(), b.Username)]; c != nil && c.Addr != nil && s.ownLMRBridge(c) != nil {
 				gw, addr = c, c.Addr
 			}
+			bridge = b
+			// The unit's login account: its live record, else the account
+			// named like it in its own agency (a replay after it left).
+			unit := s.clientInAgency(agencyID, user)
+			if unit == nil {
+				unit = &Client{Username: user, AgencyID: agencyID}
+			}
+			acct = s.accountKeyLocked(unit)
+			permitted = b.mayTransmit(agencyID, acct)
+			agencyName = nonEmpty(a.Name, agencyID)
 		}
 	}
 	paused := gw != nil && s.gatewayPaused(gw)
 	s.mu.RUnlock()
+	if bridge != nil && !permitted {
+		s.noteEmergencyWithheld(agencyID, user, bridge)
+		return
+	}
 	if addr == nil || paused {
 		return
 	}
 	// Segmented: the radio is never keyed without a break (bridge_tx.go).
-	if !s.emergencyLMRAllowed(agencyID, time.Now()) {
+	now := time.Now()
+	if !s.emergencyLMRAllowed(agencyID, now) {
+		return
+	}
+	// The emergency holds the radio; a second emergency from someone else
+	// waits for it like anyone else.
+	if ok, _ := s.lmrTalk.take(bridge.ID, lmrTalkSlot{id: lmrTalkerID(agencyID, acct, user), callsign: user,
+		agency: agencyID, agencyName: agencyName, emergency: true}, now); !ok {
 		return
 	}
 	s.sendPacket(audioData, addr)

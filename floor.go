@@ -792,6 +792,20 @@ func (s *Server) handleFloorRequest(req *FloorRequest, addr *net.UDPAddr) {
 		}
 		return
 	}
+	// An LMR bridge or Zello channel this user may not transmit on
+	// (tx_rule.go): refuse the PTT up front, whether floor control is on or
+	// off, so the phone shows it at once instead of being granted and then
+	// having its audio dropped. Releases still pass.
+	if req.Priority != 0 && isBridgeChannel(client.Channel) {
+		s.mu.RLock()
+		_, refused := s.txRefusalLocked(client)
+		s.mu.RUnlock()
+		if refused != "" {
+			s.sendFloorToUserIn(channelKey(client.AgencyID, client.Channel), req.User,
+				buildFloorDenied(req.Channel, FloorDenyNoPermission, 0, refused))
+			return
+		}
+	}
 	if !s.floorEnabledForAgency(client.AgencyID) {
 		// Floor control off for this agency: auto-grant so clients that gate on
 		// grant still work (open-PTT semantics preserved).

@@ -108,6 +108,65 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   to TAK is listed once. Texts to them go to the MeshRelay app, or as ATAK chat for users of
   the MeshRelay ATAK plugin.
 
+## Radio (LMR) bridges: who can transmit
+
+An LMR bridge puts a radio channel on the phones of every agency it is shared with.
+Everyone it reaches can always **listen**. Who may **key the radio** is set per bridge on
+the LMR Bridges page ("Who can transmit"):
+
+- **Everyone it is shared with**: the default, and how bridges worked before this setting.
+- **Only my agency**: only users of the agency that owns the bridge.
+- **Only the agencies and users I choose**: whole agencies, and/or single user accounts.
+  The owning agency is not included unless it is chosen. A grant to a user does not let
+  that agency's dispatch console transmit; a grant to the agency does.
+- **Nobody (listen only)**: no phone, console or emergency keys the radio.
+
+When a phone that may not transmit presses PTT, the server refuses it with the reason
+("Listen only" or "You can't transmit on this radio channel"; how it is shown is up to the
+app) and its audio does not reach the radio. The guest setting
+and the 60-second transmit limit still apply to everyone who may transmit. The gateway's own
+audio (what the radio receives) is never held back. An agency's emergency audio goes to its
+emergency LMR bridge only if that bridge lets the agency, or the unit's account, transmit.
+
+**Share with every agency** (server admin only) gives a bridge to every agency on the
+server, including agencies added later, without listing them. Guest-event agencies still
+need a direct share. It can only be turned on once a transmit choice other than "Everyone"
+is set, so a radio shared with everyone is never open to everyone by accident. The owning
+agency sees the switch and can turn it off. Sharing a bridge does not put other agencies'
+users in an agency's contact list; only mutual aid does that.
+
+**One talker per radio:** whatever floor control says (it works per agency), only one phone
+or console at a time keys a bridge's radio. While someone is talking, a second talker, from
+the same or another agency, is held off and sent "busy" with the talker's name; the radio is free again
+half a second after they stop. Emergency audio takes the radio over from a normal talker.
+
+## Zello channels: listen only until you allow transmit
+
+A Zello bridge maps Zello Work channels onto MeshRelay channels (150-199). Every agency a
+mapping is shared with can always **listen**. Transmitting **into Zello** is set per Zello
+channel on the Zello Bridges page ("Who can transmit into ..."), with the same choices as an
+LMR bridge: everyone it is shared with, only the owning agency, only the agencies and users
+you choose, or nobody.
+
+The difference from LMR bridges: **a Zello channel is listen only until someone chooses
+otherwise.** A mapping with no choice saved (every mapping that existed before this
+setting, and every new one) is "Nobody (listen only)". An LMR bridge with no choice saved
+still means "everyone it is shared with", as it always did.
+
+When a phone that may not transmit presses PTT on a Zello channel, the server refuses it
+("Listen only" or "You can't transmit on this channel") and its audio goes nowhere, not
+even to other phones on that channel. The guest setting and the 60-second limit apply on
+top, and only one phone or console at a time can transmit into one Zello channel, across
+agencies. "Share with every agency" works as for LMR bridges (server admin only, never
+together with "everyone").
+
+**Upgrading:** phones tuned to a Zello channel now hear it without turning on always-listen
+(the channel was missing on the server before). Transmitting into Zello is off until you
+allow it per channel: nothing a phone, console or emergency sends reaches Zello after the
+upgrade until an admin picks who can transmit. A mapping left on an old channel number
+outside 150-199 (from before Zello had its own block) is never used to send audio to Zello;
+re-apply the bridge's channels to move it.
+
 ## Architecture
 
 - **UDP Server** (Port 5000): Handles PTT client communication
@@ -231,6 +290,14 @@ move the rest:
 Each can also come from a `MESHRELAY_*` environment variable (see `infratak.go`).
 
 `adhoc_group_audio_tag` (default `false`): send ad-hoc group audio channel-tagged to members who are on another channel; leave it off until the phone apps play tagged audio for groups they have not selected.
+
+`extended_channels` (default `false`): let the server hand out channel numbers from the
+extension blocks once a block is full: mutual aid and ad-hoc groups 10000-14999 (after
+50-98), LMR bridges 15000-19999 (after 100-149), Zello 20000-24999 (after 150-199). The
+original blocks are always used first and nothing in them moves. Leave it off until every
+phone app, ATAK plugin and gateway app in use is a version that knows the extension blocks;
+released versions recognise bridge channels by the original ranges only. A bridge, patch or
+mapping already stored on an extension number keeps working when the switch is turned off.
 
 ## MCX SIP Gateway (optional, off by default)
 

@@ -263,7 +263,7 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 		agency = agencyFromKey(channel)
 		_, chNum := splitChannelKey(channel)
 		label = fmt.Sprintf("Channel %d", chNum+1)
-		if a := s.agencies[agency]; a != nil && chNum < MaxAgencyTalkgroups {
+		if a := s.agencies[agency]; a != nil && isTalkgroupChannel(chNum) {
 			label = a.talkgroupName(chNum)
 		}
 		for k, c := range s.clients {

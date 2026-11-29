@@ -50,6 +50,11 @@ type zelloAgencyView struct {
 	// Recipient-facing: which channels they actually get, and from whom.
 	Channels  []map[string]interface{} `json:"channels,omitempty"`
 	OwnerName string                   `json:"owner_name,omitempty"`
+
+	// Who can transmit into each channel (zello_tx_policy.go): for the owner
+	// every mapping with its choices; for a recipient its own channels, read
+	// only, with what that agency may do.
+	Transmit []zelloTxView `json:"transmit"`
 }
 
 // handleGetMyZelloBridges lists the bridges this agency owns or has been
@@ -87,7 +92,7 @@ func (s *Server) handleGetMyZelloBridges(w http.ResponseWriter, r *http.Request)
 			v.Access = "owner"
 			v.Network, v.Username = b.Network, b.Username
 			v.HasAuth = b.AuthToken != "" || b.Password != ""
-			v.Mappings = b.effectiveMappings()
+			v.Mappings = mappingsForView(b)
 			// Who this bridge has been granted to (excluding the owner).
 			seen := map[string]bool{}
 			v.SharedWith = make([]map[string]string, 0)
@@ -111,9 +116,17 @@ func (s *Server) handleGetMyZelloBridges(w http.ResponseWriter, r *http.Request)
 					continue
 				}
 				v.Channels = append(v.Channels, map[string]interface{}{
-					"channel": m.MeshChannel,
-					"name":    m.ZelloChannel,
+					"channel":   m.MeshChannel,
+					"name":      m.ZelloChannel,
+					"share_all": m.ShareAll,
 				})
+			}
+		}
+		v.Transmit = make([]zelloTxView, 0)
+		maps := b.effectiveMappings()
+		for i := range maps {
+			if owner || maps[i].servesAgency(mine) {
+				v.Transmit = append(v.Transmit, s.zelloTxViewLocked(b, &maps[i], mine, isSuper, owner))
 			}
 		}
 		out = append(out, v)
@@ -174,7 +187,9 @@ func (s *Server) handleShareZelloBridge(w http.ResponseWriter, r *http.Request) 
 		}
 		added := false
 		for i := range b.Mappings {
-			if b.Mappings[i].servesAgency(req.AgencyID) {
+			// The explicit list: an agency reached only through share-all
+			// may still be listed, so it keeps access if that is turned off.
+			if b.Mappings[i].listsAgency(req.AgencyID) {
 				continue
 			}
 			b.Mappings[i].ExtraAgencies = append(b.Mappings[i].ExtraAgencies, req.AgencyID)
@@ -183,6 +198,7 @@ func (s *Server) handleShareZelloBridge(w http.ResponseWriter, r *http.Request) 
 		if !added {
 			return nil, false, http.StatusConflict, "that agency already has access"
 		}
+		s.syncZelloChannelsLocked() // the channel records for the new agency
 		return b, b.Enabled, 0, ""
 	}()
 	if code != 0 {
@@ -240,6 +256,13 @@ func (s *Server) handleUnshareZelloBridge(w http.ResponseWriter, r *http.Request
 	}
 	var revoked []chan1
 	removed := false
+	reachedOnlyByShareAll := false
+	for i := range b.Mappings {
+		m := &b.Mappings[i]
+		if !m.listsAgency(target) && m.servesAgency(target) {
+			reachedOnlyByShareAll = true
+		}
+	}
 	for i := range b.Mappings {
 		// Track per-mapping: a single `removed` flag would mark every mapping
 		// after the first match as revoked, withdrawing channels the agency
@@ -256,14 +279,25 @@ func (s *Server) handleUnshareZelloBridge(w http.ResponseWriter, r *http.Request
 		b.Mappings[i].ExtraAgencies = kept
 		if hit {
 			removed = true
-			revoked = append(revoked, chan1{b.Mappings[i].MeshChannel, b.Mappings[i].ZelloChannel})
+			s.pruneZelloTxLocked(&b.Mappings[i]) // its transmit grants go with it
+			// Still reached through share-all: the channel stays; only the
+			// explicit share is gone.
+			if !b.Mappings[i].servesAgency(target) {
+				revoked = append(revoked, chan1{b.Mappings[i].MeshChannel, b.Mappings[i].ZelloChannel})
+			}
 		}
 	}
 	if !removed {
 		s.mu.Unlock()
+		if reachedOnlyByShareAll {
+			writeJSONError(w, http.StatusConflict,
+				"this channel is shared with every agency by the server admin, so an agency cannot leave it; ask the server admin")
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "that agency does not have access")
 		return
 	}
+	s.syncZelloChannelsLocked() // records it no longer needs go
 	s.mu.Unlock()
 
 	// Withdraw the channel from the agency that lost access, so it disappears
@@ -381,12 +415,14 @@ func (s *Server) handleDeleteMyZelloBridge(w http.ResponseWriter, r *http.Reques
 		name   string
 	}
 	var toWithdraw []withdrawal
-	for _, m := range b.effectiveMappings() {
-		for _, ag := range m.targetAgencies() {
-			toWithdraw = append(toWithdraw, withdrawal{ag, m.MeshChannel, m.ZelloChannel})
+	maps := b.effectiveMappings()
+	for i := range maps {
+		for _, ag := range s.zelloMappingAgenciesLocked(&maps[i]) {
+			toWithdraw = append(toWithdraw, withdrawal{ag, maps[i].MeshChannel, maps[i].ZelloChannel})
 		}
 	}
 	delete(s.zelloBridges, id)
+	s.syncZelloChannelsLocked() // its records go, unless another mapping still needs one
 	s.mu.Unlock()
 
 	s.stopZelloBridge(b)

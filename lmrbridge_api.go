@@ -22,6 +22,9 @@ type lmrBridgeView struct {
 	*LMRBridge
 	AgencyNames []string `json:"agency_names"`
 	Online      bool     `json:"online"`
+	// Reach is every agency the bridge reaches (the explicit list, plus every
+	// agency when shared with all), for the transmit pickers.
+	Reach []map[string]string `json:"reach"`
 	// Where the ATAK marker goes, per agency: its own TAK link and the
 	// master TAK connection (lmr_atak.go).
 	ATAKMarker []lmrAtakAgencyState `json:"atak_marker,omitempty"`
@@ -49,10 +52,21 @@ func (s *Server) handleGetLMRBridges(w http.ResponseWriter, r *http.Request) {
 				online = true
 			}
 		}
-		v := lmrBridgeView{LMRBridge: b, AgencyNames: names, Online: online}
+		name := func(id string) string {
+			if a, ok := s.agencies[id]; ok && a.Name != "" {
+				return a.Name
+			}
+			return id
+		}
+		v := lmrBridgeView{LMRBridge: b, AgencyNames: names, Online: online, Reach: []map[string]string{}}
+		reach := s.lmrBridgeAgenciesLocked(b)
+		for _, a := range reach {
+			v.Reach = append(v.Reach, map[string]string{"id": a, "name": name(a)})
+		}
 		if b.ShowInATAK {
-			for j, a := range b.Agencies {
-				v.ATAKMarker = append(v.ATAKMarker, lmrAtakAgencyState{AgencyID: a, Name: names[j]})
+			// Every agency the marker goes to: listed, or all (share-all).
+			for _, a := range reach {
+				v.ATAKMarker = append(v.ATAKMarker, lmrAtakAgencyState{AgencyID: a, Name: name(a)})
 			}
 		}
 		out = append(out, v)
@@ -152,7 +166,7 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 	if channel == 0 {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict,
-			fmt.Sprintf("no free LMR channel (block %d-%d is full)", LMRChannelMin, LMRChannelMax))
+			s.lmrNoChannelError())
 		return
 	}
 
@@ -229,7 +243,8 @@ func (s *Server) handleUpdateLMRBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	oldAgencies := append([]string(nil), b.Agencies...)
+	// Reach, not just the list: a share-all bridge reaches more than it lists.
+	oldAgencies := s.lmrBridgeAgenciesLocked(b)
 	oldName := b.displayName()
 
 	if req.Name != nil {
@@ -264,7 +279,15 @@ func (s *Server) handleUpdateLMRBridge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	newAgencies := append([]string(nil), b.Agencies...)
+	newAgencies := s.lmrBridgeAgenciesLocked(b)
+	// An agency taken off the bridge loses its transmit grants with it, and
+	// its channel record, as an unshare does.
+	s.pruneLMRTxLocked(b)
+	for _, a := range diffStrings(oldAgencies, newAgencies) {
+		if a != b.ownerAgency() { // the gateway's own channel record stays
+			delete(s.channels, channelKey(a, b.Channel))
+		}
+	}
 	channel := b.Channel
 	newName := b.displayName()
 	enabled := b.Enabled
@@ -311,7 +334,7 @@ func (s *Server) handleToggleLMRBridge(w http.ResponseWriter, r *http.Request) {
 	}
 	b.Enabled = !b.Enabled
 	enabled := b.Enabled
-	agencies := append([]string(nil), b.Agencies...)
+	agencies := s.lmrBridgeAgenciesLocked(b)
 	channel, name := b.Channel, b.displayName()
 	s.refreshPausedGateways()
 	s.mu.Unlock()
@@ -340,7 +363,7 @@ func (s *Server) handleDeleteLMRBridge(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bridge not found")
 		return
 	}
-	agencies := append([]string(nil), b.Agencies...)
+	agencies := s.lmrBridgeAgenciesLocked(b)
 	channel, name := b.Channel, b.displayName()
 	username, owner := b.Username, b.ownerAgency()
 	delete(s.lmrBridges, id)

@@ -72,11 +72,16 @@ type Channel struct {
 //
 //	  0 -  49  agency talkgroups (the only ones an agency configures)
 //	 50 -  98  mutual-aid patches and ad-hoc groups
+//	 99        EMERGENCY (emergency_channel.go)
 //	100 - 149  LMR bridges
 //	150 - 199  Zello bridges
 //
-// The gap at 99 is deliberate padding between the shared block and the bridge
-// blocks. These are wire values; the UI shows talkgroups 1-based.
+// 99 sits between the shared block and the bridge blocks. Mutual aid, LMR
+// and Zello each also have an extension block (10000-14999, 15000-19999,
+// 20000-24999), used only with extended_channels on; see channel_ranges.go,
+// whose classifiers (isSharedChannel, isLMRChannel, isZelloChannel) are the
+// one place that says what a number is. These are wire values; the UI shows
+// talkgroups 1-based.
 const (
 	// MaxAgencyTalkgroups is how many ordinary channels an agency owns.
 	MaxAgencyTalkgroups = 50
@@ -334,6 +339,12 @@ type Server struct {
 	authSessions           map[string]authSession // addr string -> how it signed in (account_security.go)
 	bridgeTx               bridgeTxGate           // transmit limits on bridged channels (bridge_tx.go)
 	bridgeGuestGate        noteGate
+	// LMR transmit policy and one talker per radio (lmr_tx_policy.go).
+	lmrTxNote        noteGate         // "told once per burst" for policy refusals
+	lmrTalk          lmrTalkInterlock // current talker per bridge
+	lmrTalkNote      noteGate         // "told once per burst" for interlock refusals
+	lmrEmergMu       sync.Mutex
+	lmrEmergWithheld map[string]time.Time // agency+unit -> emergency already logged as withheld
 	// Secure protocol (secure.go): the server's identity key, live sessions,
 	// and remembered password verifiers.
 	identity          *ecdh.PrivateKey // read through identityKey(); replaced only by setIdentity
@@ -363,6 +374,7 @@ type Server struct {
 	testFloorSink     func(*net.UDPAddr, []byte)                                   // test-only: capture floor packets
 	testRelaySink     func(key string, channel int, user string, audioData []byte) // test-only: capture replayed audio
 	testFloorUserSink func(user string, data []byte)                               // test-only: capture per-user floor packets
+	testZelloSendSink func(b *ZelloBridge, idx int, src *Client, opus []byte)      // test-only: what would be sent to Zello (zellobridge.go)
 	autoFloorMu       sync.Mutex
 	autoFloorLast     map[string]time.Time // gateway username -> last automatic floor request
 	pausedGateways    sync.Map             // userKey of a disabled LMR bridge\'s gateway: relay nothing to it (lock-free, read per packet)
@@ -737,7 +749,7 @@ func userKey(agencyID, username string) string {
 	return agencyID + ":" + username
 }
 
-// ensureAgencyChannels creates channels 0-19 for an agency if they don't exist.
+// ensureAgencyChannels creates channels 0-99 for an agency if they don't exist.
 func (s *Server) ensureAgencyChannels(agencyID string) {
 	// Talkgroups plus the shared mutual-aid/ad-hoc block. Bridge channels
 	// (LMR, Zello) are created on demand by their own code, since a bridge
@@ -752,6 +764,15 @@ func (s *Server) ensureAgencyChannels(agencyID string) {
 			}
 		}
 	}
+	// A bridge shared with every agency reaches this one too, including an
+	// agency created after the bridge was shared (lmr_tx_policy.go).
+	s.ensureShareAllLMRChannelsLocked(agencyID)
+	// Mutual-aid links on extension-block numbers (channel_ranges.go) have
+	// no pre-made record; make the ones this agency is in.
+	s.ensureLinkExtChannelsLocked(agencyID)
+	// Zello mappings that reach this agency (share-all ones, for an agency
+	// created later): their channel records (zello_tx_policy.go).
+	s.ensureZelloChannelsForAgencyLocked(agencyID)
 }
 
 func NewServer(config *Config, configFile string) *Server {
@@ -881,8 +902,19 @@ func (s *Server) DeliverAudio(channelKey string, rtpPacket []byte) error {
 	if len(pkt) == 0 || pkt[0] != PacketTypeAudioRtp {
 		pkt = append([]byte{PacketTypeAudioRtp}, rtpPacket...)
 	}
+	// Bound to an LMR bridge channel, this would key the radio: the bridge's
+	// transmit policy applies at agency level (lmr_tx_policy.go).
+	s.mu.RLock()
+	b := s.lmrBridgeForChannel(channelNumFromKey(channelKey))
+	refused := b != nil && b.servesAgency(agencyID) && !b.mayTransmitAgency(agencyID)
+	s.mu.RUnlock()
+	if refused {
+		if s.lmrTxNote.note("sip#"+channelKey, time.Now()) {
+			log.Printf("[SIP-GW] audio for %s dropped — that LMR bridge does not allow agency %s to transmit", channelKey, agencyID)
+		}
+		return nil
+	}
 	s.broadcastFloorToChannel(channelKey, pkt)
-	_ = agencyID
 	return nil
 }
 
@@ -1194,6 +1226,14 @@ func (s *Server) handleAudioPacket(packet *AudioPacket, addr *net.UDPAddr) {
 		s.floor.NoteAudio(fkey, packet.Username)
 	}
 
+	// One talker per LMR radio and per Zello channel, across agencies
+	// (tx_rule.go). After floor control, so only a frame that is really going
+	// out takes the slot: a queued talker's recording must not hold it off
+	// from the floor holder.
+	if !s.bridgeTalkAllowed(client, time.Now()) {
+		return
+	}
+
 	// MCX Step 1: remember which user an RTP SSRC belongs to, so a future gateway
 	// (and diagnostics) can map RTP streams back to a MeshRelay identity without
 	// re-parsing the audio body.
@@ -1233,6 +1273,32 @@ func (s *Server) relayDeferred(key string, channelNum int, user string, packet *
 	if client == nil {
 		client = &Client{Username: user, AgencyID: agency, Channel: channelNum}
 	}
+	// The replay is when a queued frame really keys an LMR radio or goes
+	// into Zello, so the transmit policy (it may have changed since the frame
+	// was recorded) and the one-talker interlock apply now (tx_rule.go). Both
+	// the recorded channel and the channel the relay will use are checked.
+	for _, ch := range []int{channelNum, client.Channel} {
+		if !isBridgeChannel(ch) {
+			continue
+		}
+		cl := *client
+		cl.Channel = ch
+		s.mu.RLock()
+		_, refused := s.txRefusalLocked(&cl)
+		s.mu.RUnlock()
+		if refused != "" {
+			if s.lmrTxNote.note("replay#"+key+"#"+user, time.Now()) {
+				log.Printf("Bridged ch %d [%s]: queued audio from %q not replayed — not allowed to transmit there", ch, agency, user)
+			}
+			return
+		}
+		if !s.bridgeTalkAllowed(&cl, time.Now()) {
+			return
+		}
+		if ch == client.Channel {
+			break // the same channel: checked once
+		}
+	}
 	s.relayAudioData(client, packet, audioData)
 }
 
@@ -1252,6 +1318,11 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 		pk := channelKey(p, client.Channel)
 		partnerChannels[pk] = s.channels[pk]
 	}
+	// Radio gateways whose bridge this sender may not key are treated as
+	// already served, so neither the channel itself nor a side path
+	// (always-listen, an ad-hoc group, a partner's monitor) reaches them
+	// (lmr_tx_policy.go). Empty unless some bridge narrows its transmit policy.
+	blockedGateways := s.lmrBlockedGatewaysLocked(client.AgencyID, s.accountKeyLocked(client))
 	s.mu.RUnlock()
 	if channel == nil {
 		return
@@ -1278,10 +1349,18 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 	// Broadcast audio to all clients in the same channel (except sender).
 	// Track who already received it so monitors aren't double-sent.
 	sentTo := make(map[string]bool)
+	var blocked map[string]bool // nil (reads as false) in the usual case
+	if len(blockedGateways) > 0 {
+		blocked = make(map[string]bool, len(blockedGateways))
+	}
+	for _, a := range blockedGateways {
+		sentTo[a] = true
+		blocked[a] = true
+	}
 	channel.mu.RLock()
 	relayCount := 0
 	for _, otherClient := range channel.Clients {
-		if otherClient.Username != client.Username && !s.gatewayPaused(otherClient) {
+		if otherClient.Username != client.Username && !s.gatewayPaused(otherClient) && !blocked[otherClient.Addr.String()] {
 			s.sendPacket(audioData, otherClient.Addr)
 			sentTo[otherClient.Addr.String()] = true
 			relayCount++
@@ -1424,7 +1503,7 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 		packet.Username, client.AgencyID, relayCount, client.Channel, len(packet.AudioData))
 
 	// Forward to a Zello bridge on this channel (Opus passthrough).
-	s.forwardMeshAudioToZello(client.AgencyID, client.Channel, packet.Username, packet.Codec, packet.AudioData)
+	s.forwardMeshAudioToZello(client, packet.Username, packet.Codec, packet.AudioData)
 
 	// MCX Step 5: forward to the SIP gateway if this is the bridged channel
 	// (RTP passthrough to the external MCX media plane).
@@ -1460,6 +1539,16 @@ func (s *Server) handleDirectAudioPacket(packet *DirectAudioPacket, addr *net.UD
 		if recipient != nil {
 			recipientAgency = recipient.AgencyID
 			recipientAddr = recipient.Addr
+			// A one-to-one call to a radio gateway would key its radio: the
+			// bridge's transmit policy applies to it (lmr_tx_policy.go).
+			if b := s.ownLMRBridge(recipient); b != nil && !b.mayTransmit(sender.AgencyID, s.accountKeyLocked(sender)) {
+				s.mu.Unlock()
+				if s.lmrTxNote.note("direct#"+userKey(senderAgency, packet.Sender), time.Now()) {
+					log.Printf("Direct audio from %q [%s] to radio gateway %q dropped — not allowed to transmit on that bridge",
+						packet.Sender, senderAgency, packet.Recipient)
+				}
+				return
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -1800,6 +1889,14 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	// Add client to agency-scoped channel
 	key := channelKey(agencyID, packet.Channel)
 	channel := s.channels[key]
+	if channel == nil && sharedBlock.extension(packet.Channel) && s.usedHighChannels()[packet.Channel] {
+		// A shared channel in the extension block that a link or group is
+		// using: every agency has a record for each of 50-98, so make this
+		// one the same way (an ad-hoc group's invitee from a partner agency
+		// joins it under its own agency, channel_ranges.go).
+		s.ensureSharedExtChannelLocked(agencyID, packet.Channel)
+		channel = s.channels[key]
+	}
 	if channel != nil {
 		channel.mu.Lock()
 		channel.Clients[ck] = client
@@ -2362,7 +2459,7 @@ func (s *Server) GetChannels(agencyFilter string) []map[string]interface{} {
 			continue
 		}
 		label := channel.Name
-		if channel.ID >= 0 && channel.ID < MaxAgencyTalkgroups {
+		if isTalkgroupChannel(channel.ID) {
 			label = s.agencies[chAgencyID].talkgroupName(channel.ID) // nil-safe
 		}
 		channel.mu.RLock()
@@ -3212,6 +3309,9 @@ func (s *Server) removeUserLocked(agencyID, username string) ([]expiredGuestKick
 	}
 
 	delete(s.users, key)
+	// A new account later made under this name must not inherit a grant to
+	// key an LMR radio (lmr_tx_policy.go).
+	s.dropLMRTxUserLocked(key)
 
 	kicks := s.takeAccountSessionsLocked(key)
 
@@ -3691,7 +3791,7 @@ func (s *Server) saveMutualAid() error {
 // getMutualAidPartners returns the other agencies that share a channel with
 // this one, so audio/text/heartbeat fan out across the patch.
 //
-// LMR bridge channels (the 100-119 block) answer here too: a bridge patches
+// LMR bridge channels (100-149, and 15000-19999 with extended_channels) answer here too: a bridge patches
 // several agencies onto one radio channel, which is the same relationship a
 // mutual-aid link describes. Routing both through this one function means the
 // three relay sites that call it need no LMR-specific branch.
@@ -3800,24 +3900,21 @@ func (s *Server) notifyMutualAidChannel(agencies []string, channel int, channelN
 	log.Printf("Mutual aid channel %s: notified %d clients in %v about channel %d (%q)", action, len(targets), agencies, channel, channelName)
 }
 
-// pickMutualAidChannel picks the highest free channel in the shared 10-19 block,
-// or 0 when the block is full. Caller must hold s.mu.
+// pickMutualAidChannel picks the highest free channel in the shared block
+// (50-98, then 10000-14999 with extended_channels on), or 0 when none is free.
+// Caller must hold s.mu.
 func (s *Server) pickMutualAidChannel() int {
 	// Two things this must respect, and originally didn't:
 	//
-	//   - The 10-19 block is SHARED with ad-hoc groups and Zello mappings, so
-	//     the free-channel test has to be usedHighChannels(), not just the
-	//     mutual-aid links. Looking at links alone handed out numbers already
-	//     serving a Zello bridge or an ad-hoc group.
-	//   - Channels 0-9 are ordinary agency talkgroups. Scanning down to 0 could
-	//     put a patch on someone's Channel 1.
+	//   - The shared block is SHARED with ad-hoc groups (and, before Zello got
+	//     its own block, Zello mappings), so the free-channel test has to be
+	//     usedHighChannels(), not just the mutual-aid links. Looking at links
+	//     alone handed out numbers already serving an ad-hoc group.
+	//   - Channels below it are ordinary agency talkgroups. Scanning down past
+	//     the block could put a patch on someone's own talkgroup.
 	used := s.usedHighChannels()
-	for ch := SharedChannelMax; ch >= SharedChannelMin; ch-- {
-		if !used[ch] {
-			return ch
-		}
-	}
-	return 0 // block full — caller must treat 0 as "no capacity"
+	ch, _ := s.pickChannel(sharedBlock, true, func(ch int) bool { return !used[ch] })
+	return ch // 0 when full — caller must treat 0 as "no capacity"
 }
 
 // --- Guest Events ---
@@ -3896,13 +3993,14 @@ func (s *Server) CreateGuestEvent(name, ownerAgencyID string, channel int, expir
 		patched = patched || a != ""
 	}
 	if patched {
-		if channel < SharedChannelMin || channel > SharedChannelMax || s.usedHighChannels()[channel] {
+		if !s.channelChoiceOK(sharedBlock, channel) || s.usedHighChannels()[channel] {
 			channel = s.pickMutualAidChannel()
 			if channel == 0 {
 				return nil, fmt.Errorf("no free shared channel for the event")
 			}
 		}
-	} else if channel < 0 || channel > SharedChannelMax {
+	} else if !isTalkgroupChannel(channel) && !s.channelChoiceOK(sharedBlock, channel) {
+		// An event of its own: its agency's talkgroups or a shared number.
 		return nil, fmt.Errorf("invalid event channel")
 	}
 
@@ -3925,6 +4023,7 @@ func (s *Server) CreateGuestEvent(name, ownerAgencyID string, channel int, expir
 		MaxChannels: MaxAgencyTalkgroups,
 	}
 	s.ensureAgencyChannels(eventAgencyID)
+	s.ensureSharedExtChannelLocked(eventAgencyID, channel) // an extension-block number has no pre-made record
 	if err := s.saveAgencies(); err != nil {
 		delete(s.agencies, eventAgencyID)
 		return nil, fmt.Errorf("failed to save agency: %w", err)
@@ -4007,6 +4106,9 @@ func (s *Server) CreateGuestEvent(name, ownerAgencyID string, channel int, expir
 			}
 			ev.MutualAidLinkID = linkID
 			ev.IncludedAgencies = linkAgencies[1:] // exclude the event's own temp agency
+			for _, a := range linkAgencies {
+				s.ensureSharedExtChannelLocked(a, channel)
+			}
 			if err := s.saveMutualAid(); err != nil {
 				log.Printf("Warning: failed to save guest-event mutual aid link: %v", err)
 			}
@@ -4197,12 +4299,16 @@ func (s *Server) joinAnnouncements(agencyID, username string, joinedChannel int)
 		}
 	}
 
-	// All mapped channels of any active Zello bridge for this agency, so
-	// bridged channels appear as selectable named channels.
+	// Every mapped channel of an active Zello bridge that reaches this
+	// agency (its own, shared with it, or shared with every agency), so
+	// bridged channels appear as selectable named channels. This used to be
+	// keyed on the bridge's default agency: that agency was told about
+	// mappings aimed at other agencies, and agencies a channel was shared
+	// with were told only when it was first announced.
 	for _, b := range s.zelloBridges {
-		if b.Enabled && b.AgencyID == agencyID && b.announced {
+		if b.Enabled && b.announced {
 			for _, m := range b.effectiveMappings() {
-				if m.ZelloChannel == "" {
+				if m.ZelloChannel == "" || !m.servesAgency(agencyID) {
 					continue
 				}
 				out = append(out, channelAnnouncement{m.MeshChannel, m.ZelloChannel, "Zello bridge"})

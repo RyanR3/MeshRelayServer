@@ -100,6 +100,75 @@
     ok(/Fire Dept: sent through the master TAK server\./.test(b1State) && /EMS: sent to its own TAK server\. Same server as the master, sent once\./.test(b1State)
        && !/no TAK connection/.test(b1State), 'super admin ATAK state: ' + b1State.replace(/\s+/g, ' '));
 
+    // Who can transmit / share with every agency, super admin.
+    const txBox = (id) => document.querySelector('#lmr-bridges-list .lmr-tx[data-bridge="' + id + '"]');
+    ok(txBox('b1') && txBox('b1').querySelector('.lmr-tx-policy').value === 'owner'
+       && /Only the owning agency/.test(txBox('b1').textContent), 'super transmit control shows the policy');
+    const b2Share = txBox('b2').querySelector('.lmr-tx-share-all');
+    ok(!b2Share.disabled, 'super admin can switch share-all');
+    window.__txBodies = [];
+    b2Share.checked = true; lmrTxShareAll(b2Share); await wait(100);
+    ok(window.__txBodies.length === 0 && /Choose who can transmit first/.test(document.getElementById('lmr-status').textContent),
+       'share-all refused while everyone may transmit: ' + document.getElementById('lmr-status').textContent);
+    const b1Sel = txBox('b1').querySelector('.lmr-tx-policy');
+    b1Sel.value = 'none'; lmrTxPolicyChanged(b1Sel); await wait(300);
+    ok(window.__txBodies.length === 1 && /\/api\/lmr-bridges\/b1\/transmit \{"tx_policy":"none"\}/.test(window.__txBodies[0]),
+       'policy PUT: ' + window.__txBodies.join(' | '));
+    const b2Sel = txBox('b2').querySelector('.lmr-tx-policy');
+    b2Sel.value = 'selected'; lmrTxPolicyChanged(b2Sel); await wait(50);
+    ok(txBox('b2').querySelectorAll('.lmr-tx-user').length === 1, 'super picker lists users of reached agencies, not the gateway or dispatch: '
+       + txBox('b2').querySelectorAll('.lmr-tx-user').length);
+    txBox('b2').querySelector('.lmr-tx-user').checked = true; lmrTxDraftPick(txBox('b2').querySelector('.lmr-tx-user'));
+    renderLmrBridges(lmrSuperBridges);
+    ok(txBox('b2').querySelector('.lmr-tx-user').checked, 'a choice survives a re-render');
+    lmrTxSaveChosen(txBox('b2').querySelector('.lmr-tx-user')); await wait(300);
+    ok(/b2\/transmit \{"tx_policy":"selected","tx_agencies":\[\],"tx_users":\["fire:bob"\]\}/.test(window.__txBodies.join(' ')),
+       'chosen users PUT: ' + window.__txBodies.join(' | '));
+
+    const snapZello = (v) => JSON.parse(JSON.stringify(v));
+    // Channel kinds by number, both blocks; a Zello mapping stored on an
+    // extension number keeps it in the select.
+    ok(channelKindOf(49) === 'talkgroup' && channelKindOf(99) === 'emergency' && channelKindOf(10000) === 'mutual_aid'
+       && channelKindOf(15000) === 'lmr' && channelKindOf(149) === 'lmr' && channelKindOf(24999) === 'zello'
+       && channelKindOf(200) === '' && channelKindOf(25000) === '', 'channel kinds by number');
+    const zsel = document.createElement('select'); zsel.innerHTML = meshChannelOptions(20005);
+    ok(zsel.value === '20005' && zsel.options.length === 51, 'Zello select keeps an extension number: ' + zsel.value);
+    zsel.innerHTML = meshChannelOptions(160);
+    ok(zsel.value === '160' && zsel.options.length === 50, 'Zello select unchanged for 150-199');
+
+    // Zello, super admin: every existing mapping shows "Nobody (listen only)".
+    renderZelloBridges(snapZello(window.__zello));
+    const zBox = () => document.querySelector('#zello-bridges-list .lmr-tx[data-bridge="zb1"][data-zch="Ops"]');
+    ok(zBox() && zBox().querySelector('.lmr-tx-policy').value === 'none'
+       && /Who can transmit into Ops/.test(zBox().textContent), 'Zello mapping shows Nobody (listen only)');
+    ok(document.querySelector('#zello-bridges-list').innerHTML.indexOf('<b>Zello</b>') < 0, 'Zello bridge name escaped');
+    const zShare = zBox().querySelector('.lmr-tx-share-all');
+    window.__txBodies = [];
+    zShare.checked = true; lmrTxShareAll(zShare); await wait(300);
+    ok(/zello-bridges\/zb1\/transmit \{"zello_channel":"Ops","share_all":true\}/.test(window.__txBodies.join(' ')),
+       'Zello share-all PUT (allowed with listen only): ' + window.__txBodies.join(' | '));
+    window.__txBodies = [];
+    renderZelloBridges(snapZello(window.__zello));
+    const zSel = zBox().querySelector('.lmr-tx-policy');
+    zSel.value = 'everyone'; lmrTxPolicyChanged(zSel); await wait(300);
+    ok(window.__txBodies.length === 0, 'Zello: everyone refused locally while shared with every agency');
+    window.__zello[0].transmit[0].share_all = false;
+    renderZelloBridges(snapZello(window.__zello));
+    const zSel2 = zBox().querySelector('.lmr-tx-policy');
+    zSel2.value = 'everyone'; lmrTxPolicyChanged(zSel2); await wait(300);
+    ok(/zb1\/transmit \{"zello_channel":"Ops","tx_policy":"everyone"\}/.test(window.__txBodies.join(' ')),
+       'Zello policy PUT names the channel: ' + window.__txBodies.join(' | '));
+
+    // Zello, agency admin: owner picker per channel; a recipient reads what it may do.
+    zbBridges = snapZello(window.__myZello); zbRenderBridges();
+    const zOwn = document.querySelector('#zb-agency-list .lmr-tx[data-bridge="zm1"][data-zch="Ops"]');
+    ok(zOwn && zOwn.querySelector('.lmr-tx-policy').value === 'none' && /Only my agency/.test(zOwn.textContent)
+       && zOwn.querySelector('.lmr-tx-share-all').disabled, 'Zello owner control: listen only, share-all locked');
+    const zCards = document.querySelectorAll('#zb-agency-list .ma-patch-card');
+    ok(zCards.length === 2 && !zCards[1].querySelector('.ma-patch-remove')
+       && /Dispatch: Listen only: only the owning agency can transmit/.test(zCards[1].textContent)
+       && !zCards[1].querySelector('.lmr-tx'), 'Zello recipient: read-only line, no leave on share-all');
+
     // Mutual aid, super admin: the same list pattern.
     navigateTo('mutual-aid'); await wait(200);
     const maCards = () => document.querySelectorAll('#ma-patches .ma-patch-existing').length;
@@ -116,6 +185,22 @@
     ok(agencyCards() === 2 && !document.querySelector('#lmr-agency-list .lmr-paused'), 'agency list after pause+resume: ' + agencyCards() + ' cards, not paused');
     lmrGuests('a1', false); lmrGuests('a1', true); await wait(200);
     ok(agencyCards() === 2, 'agency list after two guest switches: ' + agencyCards());
+    // Who can transmit, agency admin: owner card with the picker; a recipient
+    // sees the policy read-only and cannot leave a share-all bridge. (The
+    // harness is signed in as super admin; the agency view is shown as fire's.)
+    currentAgencyId = 'fire'; lmrRenderAgencyBridges();
+    const a1Tx = document.querySelector('#lmr-agency-list .lmr-tx[data-bridge="a1"]');
+    ok(a1Tx && a1Tx.querySelector('.lmr-tx-policy').value === 'selected' && a1Tx.querySelectorAll('.lmr-tx-agency').length === 2
+       && a1Tx.querySelector('.lmr-tx-agency[value="fire"]').checked && /Only my agency/.test(a1Tx.textContent)
+       && /2 more chosen by the server admin/.test(a1Tx.textContent), 'owner transmit picker');
+    ok(a1Tx.innerHTML.indexOf('<b>MS</b>') < 0, 'agency names escaped in the picker');
+    ok(a1Tx.querySelectorAll('.lmr-tx-user').length === 1 && a1Tx.querySelector('.lmr-tx-user').checked,
+       'owner picker: own users, gateway left out, chosen user ticked');
+    currentAgencyId = '';
+    ok(!a1Tx.querySelector('.lmr-tx-share-all').disabled, 'owner can turn share-all off');
+    const a2Card = document.querySelectorAll('#lmr-agency-list .ma-patch-card')[1];
+    ok(!a2Card.querySelector('.ma-patch-remove') && /Listen only: only the owning agency can transmit/.test(a2Card.textContent)
+       && /Shared with every agency/.test(a2Card.textContent), 'recipient sees the policy, no leave on a share-all bridge');
     const a1State = document.querySelector('#lmr-agency-list .lmr-atak[data-bridge="a1"] .lmr-atak-state').textContent;
     ok(a1State === 'Marker is being sent through the master TAK server.', 'agency ATAK state (master only): ' + a1State);
 

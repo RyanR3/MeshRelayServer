@@ -158,6 +158,17 @@ func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
 		}
 		return
 	}
+	// An LMR bridge or Zello channel the console's agency may not transmit
+	// on (who can transmit, tx_rule.go): refused the way a phone's PTT is.
+	if down && !c.DispatchAllCall {
+		s.mu.RLock()
+		t, ok := s.consoleTxTargetLocked(c)
+		s.mu.RUnlock()
+		if t != nil && len(ok) == 0 {
+			deliverToDispatch(buildFloorDenied(channel, FloorDenyNoPermission, 0, t.rule.refusalText(t.radio())), c.Addr)
+			return
+		}
+	}
 	floorOn := agency != "" && s.floor != nil && s.floorEnabledForAgency(agency) && !c.DispatchAllCall
 	if !floorOn {
 		if down {
@@ -203,14 +214,46 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 	var channel int
 	var agencies []string
 	var allCall [][2]interface{}
+	var target *txTarget // the LMR bridge or Zello mapping this channel reaches
+	var targetAgencyName string
+	multiAgency := false
 	if c != nil {
 		username, channel = c.Username, c.Channel
 		agencies = s.consoleTxAgencies(c)
 		if c.DispatchAllCall {
 			allCall = s.allCallChannels(agencies)
+		} else if t, ok := s.consoleTxTargetLocked(c); t != nil {
+			// An LMR bridge or Zello channel: only agencies the policy lets
+			// transmit, and the frame goes out ONCE, through one of them —
+			// an LMR bridge's fan-out reaches every other agency on it, so
+			// one relay per agency put several copies on the radio, and two
+			// relays into one Zello channel would be two talkers.
+			target = t
+			// Floor control stays as it was: only for a console that
+			// transmits in a single agency (dispatchPTT asks for no floor
+			// otherwise).
+			multiAgency = len(agencies) > 1
+			agencies = nil
+			if len(ok) > 0 {
+				agencies = ok[:1]
+				target = s.txTargetLocked(ok[0], channel) // that agency's mapping (Zello can differ per agency)
+				if a := s.agencies[ok[0]]; a != nil && a.Name != "" {
+					targetAgencyName = a.Name
+				} else {
+					targetAgencyName = ok[0]
+				}
+			}
 		}
 	}
 	s.mu.RUnlock()
+	if target != nil && len(agencies) == 0 {
+		if s.lmrTxNote.note("console#"+key, time.Now()) {
+			log.Printf("Dispatch %q: may not transmit on %s ch %d (who can transmit: %s)",
+				username, target.kind, channel, txPolicyLabel(target.rule.policy))
+			deliverToDispatch(buildFloorDenied(channel, FloorDenyNoPermission, 0, target.rule.refusalText(target.radio())), c.Addr)
+		}
+		return
+	}
 	if c == nil || (channel == EmergencyChannel && allCall == nil) {
 		return
 	}
@@ -229,13 +272,25 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 
 	for _, a := range agencies {
 		src := &Client{Username: username, AgencyID: a, Channel: channel, Addr: c.Addr}
-		if len(agencies) == 1 && s.floor != nil && s.floorEnabledForAgency(a) {
+		if len(agencies) == 1 && !multiAgency && s.floor != nil && s.floorEnabledForAgency(a) {
 			fkey := channelKey(a, channel)
 			if !s.floor.HasFloor(fkey, username) {
 				s.floor.RecordDeferred(fkey, username, pkt, audioData)
 				continue
 			}
 			s.floor.NoteAudio(fkey, username)
+		}
+		if target != nil {
+			// One talker per radio / Zello channel across agencies (tx_rule.go).
+			id := lmrTalkerID(a, "", username) + "\x00console"
+			ok, holder := s.lmrTalk.take(target.slot, lmrTalkSlot{id: id, callsign: username, agency: a, agencyName: targetAgencyName}, time.Now())
+			if !ok {
+				if s.lmrTalkNote.note(id+"#"+target.slot, time.Now()) {
+					log.Printf("Dispatch %q [%s] held off %s ch %d — %q is transmitting there", username, a, target.kind, channel, holder)
+					deliverToDispatch(buildFloorDenied(channel, FloorDenyBusy, 0, holder), c.Addr)
+				}
+				continue
+			}
 		}
 		s.relayAudioData(src, pkt, audioData)
 	}

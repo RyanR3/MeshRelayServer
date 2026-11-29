@@ -117,6 +117,18 @@ type ZelloMapping struct {
 	// same audio and get the same channel announced to them.
 	ExtraAgencies []string `json:"extra_agencies,omitempty"`
 
+	// Who may transmit INTO this Zello channel (zello_tx_policy.go):
+	// "everyone", "owner" (the bridge's OwnerAgencyID), "selected"
+	// (TxAgencies and the accounts in TxUsers) or "none". Missing, empty or
+	// unknown is "none": listen only. That is the opposite of an LMR bridge,
+	// where "" means everyone (tx_rule.go says why). ShareAll reaches every
+	// agency except guest events, as for LMR. Only the transmit API writes
+	// these; the mapping editor carries them over unchanged.
+	TxPolicy   string   `json:"tx_policy,omitempty"`
+	TxAgencies []string `json:"tx_agencies,omitempty"`
+	TxUsers    []string `json:"tx_users,omitempty"`
+	ShareAll   bool     `json:"share_all,omitempty"`
+
 	// per-mapping outbound stream state (Mesh -> Zello for THIS zello channel)
 	outStreamID int64 `json:"-"`
 	outPacketID int64 `json:"-"`
@@ -187,6 +199,14 @@ func (b *ZelloBridge) visibleTo(agencyID string) bool {
 }
 
 func (m ZelloMapping) servesAgency(agencyID string) bool {
+	if m.listsAgency(agencyID) {
+		return true
+	}
+	return m.ShareAll && shareAllReaches(agencyID)
+}
+
+// listsAgency: the primary or one of the explicit extras, ignoring ShareAll.
+func (m ZelloMapping) listsAgency(agencyID string) bool {
 	if m.AgencyID == agencyID {
 		return true
 	}
@@ -214,6 +234,9 @@ type zelloBridgePublic struct {
 	LastError   string         `json:"last_error,omitempty"`
 	CreatedAt   string         `json:"created_at"`
 	CreatedBy   string         `json:"created_by"`
+	// Who can transmit into each mapped channel (zello_tx_policy.go).
+	OwnerAgencyID string        `json:"owner_agency_id,omitempty"`
+	Transmit      []zelloTxView `json:"transmit"`
 }
 
 func (b *ZelloBridge) public() zelloBridgePublic {
@@ -269,8 +292,13 @@ func (s *Server) loadZelloBridges() {
 		if b.OwnerAgencyID == "" && b.AgencyID != "" {
 			b.OwnerAgencyID = b.AgencyID
 		}
+		b.effectiveMappings() // migrate a legacy single mapping before checking it
+		normalizeZelloTxOnLoad(b)
 		s.zelloBridges[b.ID] = b
 	}
+	// Every mapping's channel record, in every agency it reaches, so a phone
+	// tuned to it hears it (zello_tx_policy.go).
+	s.syncZelloChannelsLocked()
 	s.mu.Unlock()
 	log.Printf("Loaded %d Zello bridge(s)", len(bridges))
 }
@@ -289,6 +317,19 @@ func (s *Server) saveZelloBridges() error {
 	s.mu.RUnlock()
 
 	// Holds Zello Work passwords: owner-only, written atomically.
+	return writeJSONFileAtomic(path, bridges)
+}
+
+// saveZelloBridgesLocked is saveZelloBridges for callers already holding s.mu.
+func (s *Server) saveZelloBridgesLocked() error {
+	path := s.config.ZelloBridgesFile
+	if path == "" {
+		path = "zello_bridges.json"
+	}
+	bridges := make([]*ZelloBridge, 0, len(s.zelloBridges))
+	for _, b := range s.zelloBridges {
+		bridges = append(bridges, b)
+	}
 	return writeJSONFileAtomic(path, bridges)
 }
 
@@ -698,13 +739,17 @@ func (s *Server) handleZelloBinaryAudio(b *ZelloBridge, frame []byte) {
 	}
 	meshCh := -1
 	var meshAgencies []string
-	for _, m := range b.effectiveMappings() {
-		if m.ZelloChannel == zch {
-			meshCh = m.MeshChannel
-			meshAgencies = m.targetAgencies() // primary + any shared agencies
+	s.mu.RLock()
+	maps := b.effectiveMappings()
+	for i := range maps {
+		if maps[i].ZelloChannel == zch {
+			meshCh = maps[i].MeshChannel
+			// Primary, shared extras, and every agency when shared with all.
+			meshAgencies = s.zelloMappingAgenciesLocked(&maps[i])
 			break
 		}
 	}
+	s.mu.RUnlock()
 	if meshCh < 0 || len(meshAgencies) == 0 {
 		b.logDrop("no mapping for Zello channel %q (mapped=%d)", zch, len(b.effectiveMappings()))
 		return
@@ -725,6 +770,16 @@ func (s *Server) handleZelloBinaryAudio(b *ZelloBridge, frame []byte) {
 	// shared across all of them so a client reachable two ways (e.g. via its own
 	// agency and a mutual-aid partner) still receives exactly one copy.
 	sentTo := make(map[string]bool)
+	// Radio gateways whose LMR bridge does not let this mapping's agency
+	// transmit (lmr_tx_policy.go) count as already served: Zello audio never
+	// keys a radio its policy forbids, whichever channel or monitor would have
+	// carried it there.
+	s.mu.RLock()
+	for _, a := range s.lmrBlockedGatewaysLocked(meshAgencies[0], "") {
+		sentTo[a] = true
+	}
+	s.mu.RUnlock()
+	withheld := len(sentTo)
 	for _, meshAgency := range meshAgencies {
 		s.mu.RLock()
 		ch := s.channels[channelKey(meshAgency, meshCh)]
@@ -788,10 +843,10 @@ func (s *Server) handleZelloBinaryAudio(b *ZelloBridge, frame []byte) {
 	// Zero recipients means the audio arrived and was mapped, but no client is
 	// on (or monitoring) the channel — a different problem from not receiving.
 	agencyLabel := strings.Join(meshAgencies, "+")
-	if len(sentTo) == 0 {
+	if listeners := len(sentTo) - withheld; listeners == 0 {
 		b.logDrop("%q -> ch %d [%s]: no listeners", zch, meshCh, agencyLabel)
 	} else {
-		b.logRelay(zch, meshCh, agencyLabel, len(sentTo))
+		b.logRelay(zch, meshCh, agencyLabel, listeners)
 	}
 }
 
@@ -832,14 +887,22 @@ func (b *ZelloBridge) logRelay(zch string, meshCh int, agency string, listeners 
 
 // ===== Outbound: MeshRelay -> Zello =====
 //
-// Called from handleAudioPacket for every Opus frame on a bridged channel. We
-// manage a Zello stream lifecycle: start_stream on the first frame, binary Opus
-// frames while audio flows, and stop_stream after a short gap. Opus passthrough
-// (both sides 16kHz), so the frame bytes are forwarded unchanged.
-func (s *Server) forwardMeshAudioToZello(agencyID string, channel int, sender string, codec int, opus []byte) {
-	if len(opus) == 0 {
+// Called from relayAudioData for every Opus frame. We manage a Zello stream
+// lifecycle: start_stream on the first frame, binary Opus frames while audio
+// flows, and stop_stream after a short gap. Opus passthrough (both sides
+// 16kHz), so the frame bytes are forwarded unchanged.
+//
+// This is the ONLY way audio reaches Zello, and it is the last gate: the
+// mapping's transmit policy, the guest rule and the one-talker interlock are
+// checked here for every frame (zello_tx_policy.go), whatever the caller
+// already checked, so no path present or future gets into a Zello channel
+// with a sender its policy does not allow. src is the sender as relayed
+// (agency, callsign, login account, address; a console's address marks it).
+func (s *Server) forwardMeshAudioToZello(src *Client, sender string, codec int, opus []byte) {
+	if len(opus) == 0 || src == nil {
 		return
 	}
+	agencyID, channel := src.AgencyID, src.Channel
 	if codec != CodecOpus {
 		// Diagnostic: a bridge exists but the audio isn't Opus — log once-ish.
 		s.mu.RLock()
@@ -865,18 +928,27 @@ func (s *Server) forwardMeshAudioToZello(agencyID string, channel int, sender st
 		}
 		return
 	}
-	// Find an enabled, connected bridge with a mapping to THIS agency+mesh
+	// Don't echo Zello-originated audio back to Zello.
+	if strings.HasPrefix(sender, "Zello:") {
+		return
+	}
+	// Find an enabled, running bridge with a mapping to THIS agency+mesh
 	// channel (a mapping's own agency, not the bridge default).
 	s.mu.RLock()
 	var target *ZelloBridge
 	mapIdx := -1
+	var allowed bool
+	var acct, why, slot, mapped, agencyName string
 	for _, b := range s.zelloBridges {
-		if b.Enabled && atomic.LoadInt32(&b.running) == 1 {
-			for i, m := range b.effectiveMappings() {
+		if b.Enabled && (atomic.LoadInt32(&b.running) == 1 || s.testZelloSendSink != nil) {
+			maps := b.effectiveMappings()
+			for i := range maps {
 				// A shared mapping forwards from ANY of its agencies, so a
 				// client in an extra agency can talk to Zello too.
-				if m.servesAgency(agencyID) && m.MeshChannel == channel {
+				if maps[i].servesAgency(agencyID) && maps[i].MeshChannel == channel {
 					target, mapIdx = b, i
+					allowed, acct, why = s.zelloSendAllowedLocked(b, &maps[i], src)
+					slot, mapped = zelloSlot(b, &maps[i]), maps[i].ZelloChannel
 					break
 				}
 			}
@@ -885,12 +957,36 @@ func (s *Server) forwardMeshAudioToZello(agencyID string, channel int, sender st
 			break
 		}
 	}
+	if a := s.agencies[agencyID]; a != nil && a.Name != "" {
+		agencyName = a.Name
+	} else {
+		agencyName = agencyID
+	}
 	s.mu.RUnlock()
-	if target == nil || target.conn == nil {
+	if target == nil {
 		return
 	}
-	// Don't echo Zello-originated audio back to Zello.
-	if strings.HasPrefix(sender, "Zello:") {
+	if !allowed {
+		if s.lmrTxNote.note("zello-fwd#"+userKey(agencyID, sender)+"#"+slot, time.Now()) {
+			log.Printf("Zello bridge %q: audio from %q [%s] ch %d not sent to %q — %s",
+				target.Name, sender, agencyID, channel, mapped, why)
+		}
+		return
+	}
+	// One talker per Zello channel: the same slot the relay path took, so a
+	// frame from anyone but the current talker is refused here as well.
+	id := lmrTalkerID(agencyID, acct, sender)
+	if isConsoleAddr(src.Addr) {
+		id += "\x00console"
+	}
+	if ok, _ := s.lmrTalk.take(slot, lmrTalkSlot{id: id, callsign: sender, agency: agencyID, agencyName: agencyName}, time.Now()); !ok {
+		return
+	}
+	if s.testZelloSendSink != nil {
+		s.testZelloSendSink(target, mapIdx, src, opus)
+		return
+	}
+	if target.conn == nil {
 		return
 	}
 	target.sendAudioToZello(mapIdx, opus)
@@ -998,20 +1094,17 @@ func (b *ZelloBridge) stopOutboundStreamIfIdle() {
 
 func timeNowNano() int64 { return time.Now().UnixNano() }
 
-// pickZelloBridgeChannel returns a free high channel slot (10-19), avoiding
-// numbers already used by other bridges/mappings, ad-hoc groups, or active
-// mutual-aid links.
+// pickZelloBridgeChannel returns a free channel from the Zello block
+// (150-199, then 20000-24999 with extended_channels on), avoiding numbers
+// already used by other bridges/mappings, ad-hoc groups, or active mutual-aid
+// links.
 // Caller must hold s.mu.
 func (s *Server) pickZelloBridgeChannel() int {
 	// Zello has its own block now, but still check usedHighChannels so a number
 	// can never be double-booked if the blocks are ever widened.
 	used := s.usedHighChannels()
-	for ch := ZelloChannelMin; ch <= ZelloChannelMax; ch++ {
-		if !used[ch] {
-			return ch
-		}
-	}
-	return 0 // block full — caller must treat 0 as "no capacity"
+	ch, _ := s.pickChannel(zelloBlock, false, func(ch int) bool { return !used[ch] })
+	return ch // 0 when full — caller must treat 0 as "no capacity"
 }
 
 // announceChannelRemoval tells all clients in an agency to remove a specific
@@ -1041,18 +1134,27 @@ func (s *Server) announceChannelRemoval(agencyID string, meshChannel int, name s
 func (s *Server) notifyZelloBridgeChannels(b *ZelloBridge, active bool) {
 	// Snapshot mappings under lock; each mapping announces to ITS OWN agency's
 	// clients (a bridge can span multiple agencies).
+	type ann struct {
+		m        ZelloMapping
+		agencies []string
+	}
+	var anns []ann
 	s.mu.RLock()
 	maps := b.effectiveMappings()
+	for i := range maps {
+		anns = append(anns, ann{maps[i], s.zelloMappingAgenciesLocked(&maps[i])})
+	}
 	s.mu.RUnlock()
 
-	for _, m := range maps {
+	for _, an := range anns {
+		m := an.m
 		name := m.ZelloChannel
 		if name == "" {
 			continue
 		}
 		// Announce into every agency this mapping is shared with, so the bridged
 		// channel appears for all of them, not just the primary.
-		for _, agency := range m.targetAgencies() {
+		for _, agency := range an.agencies {
 			s.mu.RLock()
 			var addrs []*net.UDPAddr
 			for _, c := range s.clients {
@@ -1084,7 +1186,14 @@ func (s *Server) handleGetZelloBridges(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	out := make([]zelloBridgePublic, 0, len(s.zelloBridges))
 	for _, b := range s.zelloBridges {
-		out = append(out, b.public())
+		p := b.public()
+		p.OwnerAgencyID = b.OwnerAgencyID
+		p.Transmit = make([]zelloTxView, 0)
+		maps := b.effectiveMappings()
+		for i := range maps {
+			p.Transmit = append(p.Transmit, s.zelloTxViewLocked(b, &maps[i], "", true, true))
+		}
+		out = append(out, p)
 	}
 	s.mu.RUnlock()
 	json.NewEncoder(w).Encode(out)
@@ -1130,21 +1239,34 @@ func (s *Server) handleCreateZelloBridge(w http.ResponseWriter, r *http.Request)
 	idBytes := make([]byte, 8)
 	rand.Read(idBytes)
 	id := hex.EncodeToString(idBytes)
-	// Bridged channels must live in the high range (10-19) so they appear as NEW
-	// named channels on clients (like mutual aid), not collide with the client's
-	// normal 0-9 channels (which requires a re-login to pick up).
+	// Bridged channels must live in the Zello block (150-199, or the extension
+	// with extended_channels on) so they appear as NEW named channels on
+	// clients (like mutual aid), not collide with the agency's own talkgroups
+	// (which requires a re-login to pick up).
 	meshCh := req.MeshChannel
-	if meshCh < ZelloChannelMin || meshCh > ZelloChannelMax {
+	if !s.channelChoiceOK(zelloBlock, meshCh) || s.usedHighChannels()[meshCh] {
 		meshCh = s.pickZelloBridgeChannel()
+		if meshCh == 0 {
+			// Never channel 0 (an agency talkgroup), which is what a full
+			// block used to produce.
+			s.mu.Unlock()
+			zelloErr(w, http.StatusConflict, "no free Zello channel ("+s.blockFullText(zelloBlock)+")")
+			return
+		}
 	}
 	b := &ZelloBridge{
 		ID: id, Name: req.Name, Network: req.Network, ZelloChannel: req.ZelloChannel,
 		Username: req.Username, Password: req.Password, AuthToken: req.AuthToken,
 		AgencyID: req.AgencyID, MeshChannel: meshCh, Enabled: req.Enabled,
 		CreatedAt: time.Now().Format(time.RFC3339), CreatedBy: createdBy,
+		// Owned by the agency it is created for, as loading the file makes it
+		// anyway (loadZelloBridges): before, ownership appeared only after a
+		// restart.
+		OwnerAgencyID: req.AgencyID,
 	}
 	b.setStatus("disconnected", "")
 	s.zelloBridges[id] = b
+	s.syncZelloChannelsLocked()
 	s.mu.Unlock()
 
 	if err := s.saveZelloBridges(); err != nil {
@@ -1183,6 +1305,26 @@ func (s *Server) handleUpdateZelloBridge(w http.ResponseWriter, r *http.Request)
 		zelloErr(w, http.StatusNotFound, "bridge not found")
 		return
 	}
+	// The mesh channel follows the create rules: a Zello-block number (the
+	// extension only with extended_channels on), not used by anything else.
+	// Keeping its own current number is fine, as is a stored extension
+	// number kept with the switch off.
+	// 0 (the dashboard's edit form sends it: it does not show the number)
+	// keeps the current one.
+	own := map[int]bool{b.MeshChannel: true}
+	for _, m := range b.effectiveMappings() {
+		own[m.MeshChannel] = true
+	}
+	if req.MeshChannel == 0 {
+		req.MeshChannel = b.MeshChannel
+	} else if !own[req.MeshChannel] {
+		used := s.usedHighChannels()
+		if !s.channelChoiceOK(zelloBlock, req.MeshChannel) || used[req.MeshChannel] {
+			s.mu.Unlock()
+			zelloErr(w, http.StatusBadRequest, fmt.Sprintf("channel %d is not a free Zello channel (%s)", req.MeshChannel, zelloRangeText(s)))
+			return
+		}
+	}
 	wasEnabled := b.Enabled
 	b.Name = req.Name
 	b.Network = req.Network
@@ -1196,6 +1338,10 @@ func (s *Server) handleUpdateZelloBridge(w http.ResponseWriter, r *http.Request)
 	}
 	b.AgencyID = req.AgencyID
 	b.MeshChannel = req.MeshChannel
+	if len(b.Mappings) > 0 && b.ZelloChannel == b.Mappings[0].ZelloChannel {
+		b.Mappings[0].MeshChannel, b.Mappings[0].AgencyID = req.MeshChannel, req.AgencyID // the legacy mirror of Mappings[0]
+	}
+	s.syncZelloChannelsLocked()
 	s.mu.Unlock()
 
 	// Restart the runtime if it was live, to pick up new settings. Same as the
@@ -1216,7 +1362,7 @@ func (s *Server) handleUpdateZelloBridge(w http.ResponseWriter, r *http.Request)
 // (network/user/pass/apikey) are untouched.
 // handleMapZelloBridge replaces the bridge's full mapping list (the GUI sends
 // the complete set each Apply). Zello channels with no valid mesh channel get a
-// free high slot auto-assigned. Restarts the bridge to apply.
+// free slot in the Zello block auto-assigned. Restarts the bridge to apply.
 func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	id := mux.Vars(r)["id"]
@@ -1237,6 +1383,14 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 	// Remember the OLD mappings so we can tell clients to remove any channel
 	// that's no longer mapped (otherwise a deleted channel lingers on the client).
 	oldMappings := append([]ZelloMapping(nil), b.effectiveMappings()...)
+	oldReach := make([][]string, len(oldMappings))
+	for i := range oldMappings {
+		oldReach[i] = s.zelloMappingAgenciesLocked(&oldMappings[i])
+	}
+	storedMesh := map[string]int{} // agency + Zello channel -> mesh number it has now
+	for _, m := range oldMappings {
+		storedMesh[m.AgencyID+"\x00"+m.ZelloChannel] = m.MeshChannel
+	}
 
 	// Build a clean mapping list: dedupe Zello channels, assign high mesh slots.
 	// Mesh channel numbers are namespaced PER AGENCY (agency A ch10 and agency B
@@ -1252,14 +1406,34 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 	isUsed := func(agency string, ch int) bool {
 		return usedMesh[agency] != nil && usedMesh[agency][ch]
 	}
-	// mesh numbers already used by OTHER bridges (per their mapping agencies).
+	// mesh numbers already used by OTHER bridges, in every agency each
+	// mapping reaches (its extras, and all of them when shared with every
+	// agency: such a number is taken everywhere).
 	for _, ob := range s.zelloBridges {
 		if ob.ID == id {
 			continue
 		}
-		for _, m := range ob.effectiveMappings() {
-			markUsed(m.AgencyID, m.MeshChannel)
+		om := ob.effectiveMappings()
+		for i := range om {
+			for _, a := range s.zelloMappingAgenciesLocked(&om[i]) {
+				markUsed(a, om[i].MeshChannel)
+			}
 		}
+	}
+	usedAnywhere := func(ch int) bool {
+		for _, set := range usedMesh {
+			if set[ch] {
+				return true
+			}
+		}
+		return false
+	}
+	// Transmit settings belong to the Zello channel and carry over a remap
+	// unchanged; only the transmit API changes them (zello_tx_policy.go). A
+	// new mapping starts listen only.
+	prevByName := map[string]ZelloMapping{}
+	for _, om := range oldMappings {
+		prevByName[om.ZelloChannel] = om
 	}
 	// mutual-aid links occupy a channel number within their agency.
 	for _, l := range s.mutualAidLinks {
@@ -1267,15 +1441,6 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 			markUsed(l.AgencyA, l.Channel)
 			markUsed(l.AgencyB, l.Channel)
 		}
-	}
-	pickHigh := func(agency string) int {
-		for ch := ZelloChannelMin; ch <= ZelloChannelMax; ch++ {
-			if !isUsed(agency, ch) {
-				markUsed(agency, ch)
-				return ch
-			}
-		}
-		return ZelloChannelMax
 	}
 	clean := make([]ZelloMapping, 0, len(req.Mappings))
 	for _, m := range req.Mappings {
@@ -1306,11 +1471,14 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 			extras = append(extras, ea)
 		}
 		seenZ[m.ZelloChannel] = true
+		prev, hadPrev := prevByName[m.ZelloChannel]
+		shareAll := hadPrev && prev.ShareAll
 		// The mesh channel number must be free in EVERY agency it will appear
-		// in, since a shared mapping claims the same number in all of them.
+		// in, since a shared mapping claims the same number in all of them
+		// (all agencies, when it is shared with every agency).
 		mesh := m.MeshChannel
-		freeEverywhere := func(ch int) bool {
-			if ch < ZelloChannelMin || ch > ZelloChannelMax {
+		freeIn := func(ch int) bool {
+			if shareAll && usedAnywhere(ch) {
 				return false
 			}
 			if isUsed(agency, ch) {
@@ -1323,33 +1491,54 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 			}
 			return true
 		}
-		if !freeEverywhere(mesh) {
-			mesh = -1
-			for ch := ZelloChannelMin; ch <= ZelloChannelMax; ch++ {
-				if freeEverywhere(ch) {
-					mesh = ch
-					break
-				}
+		freeEverywhere := func(ch int) bool {
+			return s.channelChoiceOK(zelloBlock, ch) && freeIn(ch)
+		}
+		// A mapping already stored on an extension number keeps it, whatever
+		// extended_channels says now (turning it off must not move a channel).
+		keepStored := zelloBlock.extension(mesh) && storedMesh[agency+"\x00"+m.ZelloChannel] == mesh && freeIn(mesh)
+		if !keepStored && !freeEverywhere(mesh) {
+			if ch, ok := s.pickChannel(zelloBlock, false, freeEverywhere); ok {
+				mesh = ch
+			} else {
+				mesh = -1
 			}
 			if mesh < 0 {
-				mesh = pickHigh(agency) // no slot free in all — fall back
+				// Nothing free: refuse, rather than put two mappings on one
+				// number (this used to fall back to 199 whether or not it
+				// was taken).
+				s.mu.Unlock()
+				zelloErr(w, http.StatusConflict, "no free Zello channel for \""+m.ZelloChannel+"\" ("+s.blockFullText(zelloBlock)+")")
+				return
 			}
 		}
 		markUsed(agency, mesh)
 		for _, ea := range extras {
 			markUsed(ea, mesh)
 		}
-		clean = append(clean, ZelloMapping{
+		nm := ZelloMapping{
 			ZelloChannel:  m.ZelloChannel,
 			MeshChannel:   mesh,
 			AgencyID:      agency,
 			ExtraAgencies: extras,
-		})
+		}
+		if hadPrev {
+			nm.TxPolicy, nm.TxAgencies, nm.TxUsers, nm.ShareAll = prev.TxPolicy, prev.TxAgencies, prev.TxUsers, prev.ShareAll
+		}
+		clean = append(clean, nm)
 	}
 	b.Mappings = clean
 	b.ZelloChannel = "" // clear legacy single fields; mappings are authoritative now
 	b.MeshChannel = 0
+	for i := range b.Mappings {
+		s.pruneZelloTxLocked(&b.Mappings[i]) // an agency taken off loses its grants
+	}
+	s.syncZelloChannelsLocked()
 	enabled := b.Enabled
+	newReach := make([][]string, len(b.Mappings))
+	for i := range b.Mappings {
+		newReach[i] = s.zelloMappingAgenciesLocked(&b.Mappings[i])
+	}
 	s.mu.Unlock()
 
 	// Tell clients to REMOVE any channel that was dropped from the mapping list.
@@ -1359,18 +1548,18 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 		mesh   int
 	}
 	newSet := map[amKey]bool{}
-	for _, m := range clean {
-		for _, a := range m.targetAgencies() {
+	for i, m := range clean {
+		for _, a := range newReach[i] {
 			newSet[amKey{a, m.MeshChannel}] = true
 		}
 	}
 	// Remove from every agency the old mapping reached — including shared ones
 	// that were just un-shared, which would otherwise keep a dead channel.
-	for _, om := range oldMappings {
+	for i, om := range oldMappings {
 		if om.ZelloChannel == "" {
 			continue
 		}
-		for _, a := range om.targetAgencies() {
+		for _, a := range oldReach[i] {
 			if !newSet[amKey{a, om.MeshChannel}] {
 				s.announceChannelRemoval(a, om.MeshChannel, om.ZelloChannel)
 			}
@@ -1469,6 +1658,7 @@ func (s *Server) handleDeleteZelloBridge(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	delete(s.zelloBridges, id)
+	s.syncZelloChannelsLocked() // its records go, unless another mapping still needs one
 	s.mu.Unlock()
 
 	s.stopZelloBridge(b)
@@ -1638,4 +1828,12 @@ func (s *Server) handleZelloChannels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "channels": channels})
+}
+
+// zelloRangeText names the Zello numbers a new mapping may use now.
+func zelloRangeText(s *Server) string {
+	if s.extendedChannels() {
+		return fmt.Sprintf("use %d-%d or %d-%d", ZelloChannelMin, ZelloChannelMax, ZelloExtChannelMin, ZelloExtChannelMax)
+	}
+	return fmt.Sprintf("use %d-%d", ZelloChannelMin, ZelloChannelMax)
 }

@@ -292,7 +292,7 @@ func (s *Server) handleCreateMutualAidRequest(w http.ResponseWriter, r *http.Req
 		if link == nil {
 			s.mu.Unlock()
 			writeJSONError(w, http.StatusConflict,
-				"no free mutual-aid channel — the shared block is full")
+				s.sharedFullError())
 			return
 		}
 		mar.Status = MARequestApproved
@@ -372,7 +372,7 @@ func (s *Server) handleApproveMutualAidRequest(w http.ResponseWriter, r *http.Re
 	if link == nil {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict,
-			"no free mutual-aid channel — the shared block is full")
+			s.sharedFullError())
 		return
 	}
 	mar.Status = MARequestApproved

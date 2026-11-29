@@ -585,10 +585,10 @@ func (s *Server) usedHighChannels() map[int]bool {
 // group, Zello bridge mapping, or mutual-aid link. Caller holds s.mu.
 func (s *Server) pickAdhocChannel(agencyID string) int {
 	used := s.usedHighChannels()
-	for ch := SharedChannelMin; ch <= SharedChannelMax; ch++ {
-		if !used[ch] {
-			return ch
-		}
+	// 50-98 first, then 10000-14999 with extended_channels on (channel_ranges.go).
+	if ch, ok := s.pickChannel(sharedBlock, false, func(ch int) bool { return !used[ch] }); ok {
+		s.ensureSharedExtChannelLocked(agencyID, ch) // the group lives under the creator's key
+		return ch
 	}
 	return -1
 }

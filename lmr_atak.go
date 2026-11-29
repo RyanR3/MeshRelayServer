@@ -258,7 +258,7 @@ func (s *Server) lmrDesiredMarkers() map[string]map[string]lmrMarker {
 			continue
 		}
 		m := lmrMarker{BridgeID: b.ID, Channel: b.Channel, Name: b.displayName(), Lat: *b.Lat, Lon: *b.Lon}
-		for _, a := range b.Agencies {
+		for _, a := range s.lmrBridgeAgenciesLocked(b) { // listed, or every agency (share-all)
 			if out[a] == nil {
 				out[a] = map[string]lmrMarker{}
 			}
@@ -504,7 +504,7 @@ func (s *Server) handleLMRBridgeATAK(w http.ResponseWriter, r *http.Request) {
 		lat, lon := *req.Lat, *req.Lon
 		b.Lat, b.Lon = &lat, &lon
 	}
-	agencies := append([]string(nil), b.Agencies...)
+	agencies := s.lmrBridgeAgenciesLocked(b)
 	name, enabled := b.displayName(), b.Enabled
 	s.mu.Unlock()
 

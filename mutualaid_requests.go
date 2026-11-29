@@ -168,6 +168,9 @@ func (s *Server) createMutualAidLinkLocked(agencies []string, channelName, creat
 		Active:      true,
 	}
 	s.mutualAidLinks[link.ID] = link
+	for _, a := range agencies {
+		s.ensureSharedExtChannelLocked(a, channel) // extension numbers have no pre-made record
+	}
 	return link
 }
 
@@ -252,6 +255,17 @@ func (s *Server) agencyRevision(agencyID string) uint64 {
 			for _, ag := range m.ExtraAgencies {
 				h ^= fnv64(ag)
 			}
+			// Who can transmit and share-all show on the card too.
+			h ^= fnv64("tx:" + m.ZelloChannel + ":" + m.TxPolicy)
+			if m.ShareAll {
+				h ^= fnv64("share_all:" + m.ZelloChannel)
+			}
+			for _, ag := range m.TxAgencies {
+				h ^= fnv64("txa:" + m.ZelloChannel + ":" + ag)
+			}
+			for _, k := range m.TxUsers {
+				h ^= fnv64("txu:" + m.ZelloChannel + ":" + k)
+			}
 		}
 		rev += h
 	}
@@ -271,6 +285,17 @@ func (s *Server) agencyRevision(agencyID string) uint64 {
 		}
 		for _, ag := range b.Agencies {
 			h ^= fnv64(ag)
+		}
+		// Who can transmit and share-all show on the card too.
+		h ^= fnv64("tx:" + b.TxPolicy)
+		if b.ShareAll {
+			h ^= fnv64("share_all")
+		}
+		for _, ag := range b.TxAgencies {
+			h ^= fnv64("txa:" + ag)
+		}
+		for _, k := range b.TxUsers {
+			h ^= fnv64("txu:" + k)
 		}
 		rev += h
 	}
