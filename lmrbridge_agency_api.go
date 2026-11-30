@@ -33,6 +33,7 @@ type lmrAgencyView struct {
 	Enabled     bool   `json:"enabled"`
 	AllowGuests bool   `json:"allow_guests"` // guests may transmit on this bridge
 	Access      string `json:"access"`       // "owner" | "shared"
+	ImageID     string `json:"image_id"`     // its own channel image (channel_images.go), "" = none
 
 	// Owner-only.
 	Username   string              `json:"username,omitempty"`
@@ -89,7 +90,7 @@ func (s *Server) handleGetMyLMRBridges(w http.ResponseWriter, r *http.Request) {
 		}
 		v := lmrAgencyView{
 			ID: b.ID, Name: b.Name, Channel: b.Channel,
-			ChannelName: b.displayName(), Enabled: b.Enabled, AllowGuests: b.AllowGuests,
+			ChannelName: b.displayName(), Enabled: b.Enabled, AllowGuests: b.AllowGuests, ImageID: imageIDHex(b.Image),
 			ShowInATAK: b.ShowInATAK, Lat: copyFloat(b.Lat), Lon: copyFloat(b.Lon),
 			TxPolicy: b.TxPolicy, ShareAll: b.ShareAll,
 		}
@@ -459,7 +460,7 @@ func (s *Server) handleDeleteMyLMRBridge(w http.ResponseWriter, r *http.Request)
 		})
 		s.sendPacket(resp, addr)
 		s.mu.Lock()
-		delete(s.clients, kickKeys[i])
+		s.dropClientLocked(kickKeys[i])
 		delete(s.authenticatedAddrs, addr.String())
 		delete(s.authAccounts, addr.String())
 		s.mu.Unlock()

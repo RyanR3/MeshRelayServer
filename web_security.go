@@ -108,6 +108,13 @@ func (s *Server) revokeWebSessionsLocked(adminKey, keep string) int {
 		if sess.adminKey == adminKey && t != keep {
 			delete(s.webSessions, t)
 			n++
+			// An open dispatch console on that session closes now, not at
+			// its next 30 s check.
+			for _, dc := range s.dispatchConns {
+				if dc.token == t {
+					dc.end("session")
+				}
+			}
 		}
 	}
 	return n
@@ -153,13 +160,17 @@ const (
 // the updater are closed to them.
 var apiRolePolicy = map[string]int{
 	// Every signed-in account.
-	"POST /api/logout":                allowAll,
-	"POST /api/admin/change-password": allowAll,
-	"GET /api/recordings":             allowAll,
-	"GET /api/recordings/{id}/audio":  allowAll,
-	"GET /api/dispatch/clients":       allowAll,
-	"GET /api/dispatch/maps":          allowAll,
-	"POST /api/dispatch/channel":      allowAll,
+	"POST /api/logout":                  allowAll,
+	"POST /api/admin/change-password":   allowAll,
+	"GET /api/recordings":               allowAll,
+	"GET /api/recordings/{id}/audio":    allowAll,
+	"GET /api/dispatch/clients":         allowAll,
+	"GET /api/dispatch/maps":            allowAll,
+	"POST /api/dispatch/channel":        allowAll,
+	"GET /api/dispatch/shared-channels": allowAll, // dispatch_shared.go: scoped to the caller's agency
+	"GET /api/channel-image/{id}":       allowAll, // channel_images.go: only images the caller's agency sees
+	"POST /api/channel-images":          allowAdmins,
+	"POST /api/channel-images/remove":   allowAdmins,
 
 	// Dashboard: super_admin and agency_admin (handlers scope by agency).
 	"GET /api/stats":                             allowAdmins,
@@ -215,6 +226,14 @@ var apiRolePolicy = map[string]int{
 	"POST /api/my-agency/zello-bridges/{id}/share":   allowAdmins,
 	"POST /api/my-agency/zello-bridges/{id}/unshare": allowAdmins,
 	"PUT /api/my-agency/zello-bridges/{id}/transmit": allowAdmins,
+	"GET /api/my-agency/dir-channels":                allowAdmins,
+	"POST /api/my-agency/dir-channels":               allowAdmins,
+	"POST /api/my-agency/dir-channels/bulk":          allowAdmins,
+	"PUT /api/my-agency/dir-channels/{id}":           allowAdmins,
+	"DELETE /api/my-agency/dir-channels/{id}":        allowAdmins,
+	"PUT /api/my-agency/dir-channels/{id}/transmit":  allowAdmins,
+	"POST /api/my-agency/dir-channels/{id}/share":    allowAdmins,
+	"POST /api/my-agency/dir-channels/{id}/unshare":  allowAdmins,
 	"GET /api/my-agency/lmr-bridges":                 allowAdmins,
 	"POST /api/my-agency/lmr-bridges":                allowAdmins,
 	"DELETE /api/my-agency/lmr-bridges/{id}":         allowAdmins,

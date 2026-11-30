@@ -103,6 +103,15 @@ func (s *Server) bridgeOnChannelLocked(agencyID string, channel int) (bridged, g
 	if b := s.lmrBridgeForChannel(channel); b != nil && b.servesAgency(agencyID) {
 		return true, b.AllowGuests, "LMR"
 	}
+	if isDirChannel(channel) {
+		// A shared channel: the same guest rule and time limit. A number
+		// the agency does not reach counts as bridged so bridgeTxAllowed
+		// refuses it (txRefusalLocked).
+		if d := s.dirChannelForNumberLocked(channel); d != nil && d.servesAgency(agencyID) {
+			return true, d.AllowGuests, "Shared"
+		}
+		return true, false, "Shared"
+	}
 	for _, b := range s.zelloBridges {
 		if !b.Enabled {
 			continue
@@ -149,10 +158,7 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 		// Told once per transmission; one log line and one activity entry per
 		// burst, not per frame.
 		if s.lmrTxNote.note(key, now) {
-			what := "LMR bridge"
-			if !target.radio() {
-				what = "Zello channel"
-			}
+			what := target.what()
 			log.Printf("%s ch %d [%s]: %q may not transmit here (who can transmit: %s)",
 				what, client.Channel, client.AgencyID, client.Username, txPolicyLabel(target.rule.policy))
 			s.addActivity("bridge_tx_refused", client.Username,

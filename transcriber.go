@@ -501,10 +501,19 @@ func (t *Transcriber) finish(job trJob, res *trResult) {
 		state = trStateEmpty
 	}
 	t.s.pushTranscriptToPhones(job.info, state, text)
-	t.s.sendToConsoles(job.info.Agency, map[string]interface{}{
-		"type": "transcript", "id": job.info.ID, "agency": job.info.Agency, "channel": job.info.Channel,
-		"user": job.info.User, "start": job.info.Start, "text": text,
-	})
+	if job.info.Dir != "" {
+		t.s.sendDirToConsoles(job.info.Agency, job.info.Channel, job.info.User, job.info.Start, func(row, label string) map[string]interface{} {
+			return map[string]interface{}{
+				"type": "transcript", "id": job.info.ID, "agency": row, "channel": job.info.Channel, "shared": true,
+				"user": label, "start": job.info.Start, "text": text,
+			}
+		})
+	} else {
+		t.s.sendToConsoles(job.info.Agency, map[string]interface{}{
+			"type": "transcript", "id": job.info.ID, "agency": job.info.Agency, "channel": job.info.Channel,
+			"user": job.info.User, "start": job.info.Start, "text": text,
+		})
+	}
 }
 
 // --- recorder side -----------------------------------------------------------------

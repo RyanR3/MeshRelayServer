@@ -49,6 +49,8 @@ const DefaultLMRChannelName = "LMR Bridge"
 type LMRBridge struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Image: its own channel image (stored hash, channel_images.go).
+	Image string `json:"image,omitempty"`
 
 	// Gateway login. The MeshRelay Gateway app authenticates with these. The
 	// account is a real UserAccount (created alongside the bridge) so the
@@ -194,12 +196,14 @@ func (s *Server) loadLMRBridges() {
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Printf("LMR: failed to read %s: %v", path, err)
+			s.noteLoadFailure("LMR bridges")
 		}
 		return
 	}
 	var list []*LMRBridge
 	if err := json.Unmarshal(data, &list); err != nil {
 		log.Printf("LMR: failed to parse %s: %v", path, err)
+		s.noteLoadFailure("LMR bridges")
 		return
 	}
 	for _, b := range list {
@@ -231,6 +235,7 @@ func (s *Server) loadLMRBridges() {
 
 // saveLMRBridges writes bridges to disk. Caller must NOT hold s.mu.
 func (s *Server) saveLMRBridges() error {
+	s.catalogChanged() // catalogs are built from this (catalog.go)
 	s.mu.RLock()
 	list := make([]*LMRBridge, 0, len(s.lmrBridges))
 	for _, b := range s.lmrBridges {
@@ -243,6 +248,7 @@ func (s *Server) saveLMRBridges() error {
 
 // saveLMRBridgesLocked is saveLMRBridges for callers already holding s.mu.
 func (s *Server) saveLMRBridgesLocked() error {
+	s.catalogChanged() // catalogs are built from this (catalog.go)
 	list := make([]*LMRBridge, 0, len(s.lmrBridges))
 	for _, b := range s.lmrBridges {
 		list = append(list, b)

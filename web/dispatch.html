@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay Command</title>
     <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
-    <link rel="stylesheet" href="dispatch.css?v=22">
+    <link rel="stylesheet" href="dispatch.css?v=24">
 </head>
 <body>
     <!-- Click-to-enable-audio banner (browsers block autoplay until a user gesture) -->
@@ -54,7 +54,7 @@
                     <input type="text" id="channel-search" placeholder="Filter channels…" oninput="renderChannels()">
                     <label class="chk" title="Only channels with units, talk, or that you transmit on / monitor"><input type="checkbox" id="channels-active-only" checked onchange="savePref('cmd.inUse', this.checked); renderChannels()"> In use</label>
                 </div>
-                <div class="list-hint">Click a channel to transmit on it. 🔈 = monitor (listen only).</div>
+                <div class="list-hint">Click a channel to transmit on it. 🔈 = monitor (listen only). Shared channels: Find adds them here.</div>
                 <div class="channel-tree" id="channel-tree"></div>
             </div>
             <div class="tab-body" id="tab-units" style="display:none;">
@@ -178,7 +178,23 @@
         </aside>
     </div>
 
+    <!-- Find shared channels (dispatch.js openSharedPicker; server dispatch_shared.go) -->
+    <div id="shared-picker" class="picker-backdrop" style="display:none;" onclick="if (event.target === this) closeSharedPicker()">
+        <div class="picker panel" role="dialog" aria-modal="true" aria-labelledby="shared-picker-title">
+            <div class="panel-title"><span id="shared-picker-title">Find shared channels</span>
+                <span class="picker-count" id="shared-kept-count"></span>
+                <button class="mini-btn" onclick="closeSharedPicker()">Close</button></div>
+            <div class="picker-tools">
+                <input type="search" id="shared-search" placeholder="Search name, area, service or owner…" maxlength="64"
+                       oninput="onSharedSearchInput()" onkeydown="if(event.key==='Escape')closeSharedPicker()">
+            </div>
+            <div class="list-hint">Add the shared channels you want on this console. Listen only: this console may hear but not talk there.</div>
+            <div class="picker-list" id="shared-results"></div>
+            <div class="picker-foot" id="shared-foot"></div>
+        </div>
+    </div>
+
     <script src="vendor/leaflet/leaflet.js"></script>
-    <script src="dispatch.js?v=32"></script>
+    <script src="dispatch.js?v=34"></script>
 </body>
 </html>

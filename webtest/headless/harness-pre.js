@@ -1,8 +1,22 @@
 // Fake server for webtest/headless/run.sh: a headless check of the console's emergency banner/alarm.
 window.__log = [];
 window.__server = { active: new Map(), sockets: [] };
+// Shared channels the fake server offers this console (dispatch_shared.go).
+// The second name is markup: it must show as text, never run.
+window.__shared = [
+  { id: 'sh1', number: 25000, name: 'County North', area: 'North', service: 'fire', owner: 'Example Fire', can_talk: false, image: '0123456789abcdef0123456789abcdef' },
+  { id: 'sh2', number: 25001, name: '<img src=x onerror="window.__xss=1">', area: 'South', service: '', owner: 'Example EMS', can_talk: true, image: '../x" onerror="window.__xss=1' },
+];
+window.__sharedQueries = [];
+window.__sent = [];
 window.fetch = async (url) => {
   if (String(url).startsWith('/api/session')) return new Response(JSON.stringify({ role: 'dispatch', agency_id: 'ag', username: 'disp' }), { status: 200 });
+  if (String(url).startsWith('/api/dispatch/shared-channels')) {
+    const q = new URLSearchParams(String(url).split('?')[1] || '');
+    window.__sharedQueries.push(q.get('q'));
+    const items = window.__shared.filter(e => !q.get('q') || (e.name + ' ' + e.area).toLowerCase().includes(q.get('q').toLowerCase()));
+    return new Response(JSON.stringify({ total: items.length, offset: 0, items, max_kept: 50 }), { status: 200 });
+  }
   return new Response('[]', { status: 200 });
 };
 try { navigator.mediaDevices.getUserMedia = () => Promise.reject(new Error('test')); } catch (_) {}
@@ -18,7 +32,7 @@ class FakeWS {
       for (const m of window.__server.active.values()) this.push(m);   // as web.go does on connect
     }, 20); }
   push(obj) { if (this.readyState === 1 && this.onmessage) this.onmessage({ data: JSON.stringify(obj) }); }
-  send() {}
+  send(d) { try { window.__sent.push(JSON.parse(d)); } catch (_) {} }
   close() { this.readyState = 3; }
   drop() { this.readyState = 3; this.onclose && this.onclose(); }
 }

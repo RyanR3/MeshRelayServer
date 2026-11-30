@@ -372,6 +372,7 @@ func (s *Server) handleCreateMyZelloBridge(w http.ResponseWriter, r *http.Reques
 		CreatedAt:     nowStamp(),
 		CreatedBy:     createdBy,
 	}
+	b.normalizeMappings()
 	s.zelloBridges[b.ID] = b
 	enabled := b.Enabled
 	s.mu.Unlock()

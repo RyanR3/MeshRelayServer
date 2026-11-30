@@ -119,8 +119,17 @@ type dispatchChannel struct {
 	AgencyName string `json:"agency_name"`
 	Channel    int    `json:"channel"`
 	Name       string `json:"name"`
-	Kind       string `json:"kind"` // talkgroup | mutual_aid | lmr | zello | adhoc
+	Kind       string `json:"kind"` // talkgroup | mutual_aid | lmr | zello | adhoc | shared
 	Units      int    `json:"units"`
+	// Shared channels only (dispatch_shared.go).
+	ID      string `json:"id,omitempty"`
+	Area    string `json:"area,omitempty"`
+	Service string `json:"service,omitempty"`
+	Owner   string `json:"owner,omitempty"`
+	CanTalk *bool  `json:"can_talk,omitempty"`
+	// Image: the effective channel image id (32 hex), for the row's icon
+	// (channel_images.go).
+	Image string `json:"image,omitempty"`
 }
 
 // dispatchDirectory lists the channels a console can see: every agency for a
@@ -156,32 +165,34 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 		agencies = append(agencies, map[string]string{"id": id, "name": a.Name})
 		n := a.talkgroupCount()
 		for ch := 0; ch < n; ch++ {
-			out = append(out, dispatchChannel{id, a.Name, ch, a.talkgroupName(ch), "talkgroup", units(id, ch)})
+			out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: a.talkgroupName(ch), Kind: "talkgroup", Units: units(id, ch),
+				Image: imageIDHex(s.effTalkgroupImageLocked(a, ch))})
 		}
 		// Listen-only, always heard (emergency_channel.go).
-		out = append(out, dispatchChannel{id, a.Name, EmergencyChannel, a.emergencyChannelName(), "emergency", 0})
+		out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: EmergencyChannel, Name: a.emergencyChannelName(), Kind: "emergency"})
 		seen := map[int]bool{EmergencyChannel: true}
-		add := func(ch int, name, kind string) {
+		add := func(ch int, name, kind, img string) {
 			if seen[ch] {
 				return
 			}
 			seen[ch] = true
-			out = append(out, dispatchChannel{id, a.Name, ch, name, kind, units(id, ch)})
+			out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: name, Kind: kind, Units: units(id, ch), Image: imageIDHex(img)})
 		}
 		for _, l := range s.mutualAidLinks {
 			if l.Active && containsString(l.Agencies, id) {
-				add(l.Channel, nonEmpty(l.ChannelName, "Mutual aid"), "mutual_aid")
+				add(l.Channel, nonEmpty(l.ChannelName, "Mutual aid"), "mutual_aid", "")
 			}
 		}
 		for _, b := range s.lmrBridges {
 			if b.Enabled && b.servesAgency(id) { // listed, or shared with every agency
-				add(b.Channel, nonEmpty(b.ChannelName, nonEmpty(b.Name, "LMR bridge")), "lmr")
+				add(b.Channel, nonEmpty(b.ChannelName, nonEmpty(b.Name, "LMR bridge")), "lmr", s.effLMRImageLocked(b))
 			}
 		}
 		for _, b := range s.zelloBridges {
-			for _, m := range b.effectiveMappings() {
-				if m.servesAgency(id) { // listed, or shared with every agency
-					add(m.MeshChannel, "Zello: "+m.ZelloChannel, "zello")
+			maps := b.effectiveMappings()
+			for i := range maps {
+				if maps[i].servesAgency(id) { // listed, or shared with every agency
+					add(maps[i].MeshChannel, "Zello: "+maps[i].ZelloChannel, "zello", s.effZelloImageLocked(b, &maps[i]))
 				}
 			}
 		}
@@ -189,7 +200,7 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 			s.groupMgr.mu.Lock()
 			for key, g := range s.groupMgr.adhoc {
 				if strings.HasPrefix(key, id+":") {
-					add(g.channel, nonEmpty(g.name, "Group"), "adhoc")
+					add(g.channel, nonEmpty(g.name, "Group"), "adhoc", "")
 				}
 			}
 			s.groupMgr.mu.Unlock()
@@ -273,6 +284,14 @@ func (s *Server) noteDispatchTalk(agencyID string, channel int, user string) {
 		}
 	}
 	talkNoteMu.Unlock()
+	if isDirChannel(channel) {
+		// Consoles of every agency that keep the shared channel, on their
+		// own row, the talker named as they name him (dispatch_shared.go).
+		s.sendDirToConsoles(agencyID, channel, user, 0, func(row, label string) map[string]interface{} {
+			return map[string]interface{}{"type": "talk", "agency": row, "channel": channel, "user": label, "shared": true}
+		})
+		return
+	}
 	s.sendToConsoles(agencyID, map[string]interface{}{
 		"type": "talk", "agency": agencyID, "channel": channel, "user": user,
 	})

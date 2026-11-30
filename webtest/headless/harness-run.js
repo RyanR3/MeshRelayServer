@@ -94,6 +94,47 @@
     $('msg-text').value = 'hello'; sendMessage();
     const sm = sentMsgs.find(m => m.type === 'message');
     ok(sm && sm.tak && sm.tak.uid === 'ANDROID-9' && sm.tak.source === 'master' && sm.tak.callsign === 'Echo-9', 'TAK message carries the shown callsign: ' + JSON.stringify(sm));
+
+    // Shared channels: find, add, the row, listen only, removal.
+    sock.send = (d) => window.__sent.push(JSON.parse(d));
+    ok(window.__sent.some(m => m.type === 'shared_keep'), 'console sends its kept list on (re)connect');
+    ok(/Shared channels/.test($('channel-tree').textContent) && $('channel-tree').querySelector('.shared-find'), 'channel list has a Shared channels group with Find');
+    $('channel-tree').querySelector('.shared-find').click();
+    await wait(200);
+    ok($('shared-picker').style.display !== 'none', 'Find opens the picker');
+    const items = () => [...document.querySelectorAll('#shared-results .shared-item')];
+    ok(items().length === 2, 'picker lists the shared channels the server returned');
+    ok(!items()[1].querySelector('img') && window.__xss === undefined && items()[1].textContent.includes('<img'), 'a channel name with markup is shown as text');
+    ok(/Shared · North/.test(items()[0].textContent) && /listen only/.test(items()[0].textContent), 'picker row: "Shared · area" and listen only');
+    const pimg = items()[0].querySelector('img.ch-icon');
+    ok(pimg && pimg.getAttribute('src') === '/api/channel-image/0123456789abcdef0123456789abcdef' && pimg.getAttribute('width') === '18' && pimg.getAttribute('loading') === 'lazy' && /image/.test(pimg.alt),
+       'picker row shows the channel image: ' + (pimg && pimg.outerHTML));
+    ok(!items()[1].querySelector('img'), 'a malformed image id shows no image');
+    $('shared-search').value = 'south'; onSharedSearchInput(); onSharedSearchInput();
+    await wait(500);
+    ok(items().length === 1 && window.__sharedQueries.filter(q => q === 'south').length === 1, 'search is debounced (one request) and filtered by the server');
+    $('shared-search').value = ''; searchShared(true);
+    await wait(100);
+    window.__sent.length = 0;
+    items()[0].querySelector('button').click();
+    const keep = window.__sent.find(m => m.type === 'shared_keep');
+    ok(keep && keep.ids.length === 1 && keep.ids[0] === 'sh1', 'Add sends the kept list: ' + JSON.stringify(keep));
+    __emit({ type: 'shared_kept', ids: ['sh1'], max: 50 });
+    const row = { agency: 'ag', agency_name: 'Test County', channel: 25000, name: 'County North', kind: 'shared', units: 3, id: 'sh1', area: 'North', owner: 'Example Fire', can_talk: false, image: '0123456789abcdef0123456789abcdef' };
+    __emit({ type: 'update', data: Object.assign({}, UPDATE.data, { channels: UPDATE.data.channels.concat([row]) }) });
+    await wait(100);
+    ok(items()[0].querySelector('button').textContent === 'Remove' && /1 of 50 kept/.test($('shared-kept-count').textContent), 'picker shows it kept');
+    closeSharedPicker();
+    if (!expandedAgencies.has('\u0000shared')) toggleAgency('\u0000shared');
+    const srow = $('channel-tree').querySelector('.ch-row.shared-ch');
+    ok(srow && /County North/.test(srow.textContent) && /Shared · North/.test(srow.textContent) && /listen only/.test(srow.textContent), 'kept shared channel row: name, "Shared · area", listen only: ' + (srow && srow.textContent.replace(/\s+/g, ' ').trim()));
+    ok(!$('channel-tree').querySelector('.agency-group:not(.shared-group) .shared-ch'), 'shared row not repeated in the agency group');
+    ok(srow.querySelector('img.ch-icon[src="/api/channel-image/0123456789abcdef0123456789abcdef"][width="18"]'), 'shared channel row shows its image');
+    srow.click();
+    ok(txKey === 'ag:25000' && /Listen only/.test($('tx-channel-meta').textContent), 'transmit panel says Listen only: ' + $('tx-channel-meta').textContent);
+    __emit({ type: 'shared_removed', id: 'sh1', channel: 25000, name: 'County North' });
+    await wait(50);
+    ok(!$('channel-tree').querySelector('.ch-row.shared-ch') && txKey === '' && !sharedKept.includes('sh1'), 'a withdrawn channel drops from the console at once');
   }
   run().catch(e => { out.push('FAIL exception ' + e.stack); fail++; }).finally(() => {
     const pre = document.createElement('pre'); pre.id = 'harness-result';

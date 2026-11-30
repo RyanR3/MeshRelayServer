@@ -146,6 +146,51 @@ or console at a time keys a bridge's radio. While someone is talking, a second t
 the same or another agency, is held off and sent "busy" with the talker's name; the radio is free again
 half a second after they stop. Emergency audio takes the radio over from a normal talker.
 
+## Shared channels (statewide directory)
+
+A **shared channel** belongs to the server's directory instead of to a list of agencies:
+for example one talk channel per county, open to every agency. Create them on the Shared
+Channels page, one at a time or many at once (one name per line, optionally followed by a
+comma and an area). Each has a name, an optional area and service, an owning agency, who
+can listen (the owner, agencies it is shared with, or, set by the server admin, every agency
+except guest events) and who can talk (everyone who can listen, only the owner, chosen
+agencies and users, or nobody). Unlike a bridge, a shared channel may be open to every agency
+**and** let everyone talk: there is no radio behind it. Guests talk only where allowed.
+
+Shared channels use numbers 25000-29999. A deleted channel's number is given out again only
+when no never-used number is left, and only 30 days or more after the delete, so a phone's
+saved channel does not land on a different one soon after. An agency admin's agency may own
+at most 100 shared channels (`dir_channels_per_agency` in `config.json`) and create at most
+100 at a time; the server admin is limited only by the block.
+They are not pushed to phones at sign-in: apps that support it find them in a searchable
+channel catalog and pick the ones they want (protocol: `docs/SHARED_CHANNELS.md`). Older apps
+see nothing new. Sharing a channel never puts another agency's users in an agency's contact
+list. Only one phone or console at a time can talk on a shared channel.
+
+On the dispatch console, **Find** (Channels, Shared channels) searches the shared channels
+the console's agency can see and adds up to 50 of them to the console. A kept shared channel
+is heard from every agency's talkers (shown as "callsign (Agency)"), shows "Shared · area",
+and "Listen only" where the console's agency may not talk. Its recordings and transcripts,
+from every agency's talkers, are in Recordings while the channel is shared with the agency.
+A channel that is disabled, deleted or no longer shared drops off open consoles at once.
+
+## Channel images
+
+Each channel can have a small image, a shield or an agency logo, shown in the apps and
+on the dispatch console (not in the ATAK plugins). Set them on the dashboard: on the
+Channels page next to each talkgroup, and the agency's **default logo** in each agency's
+header; on the Shared Channels page, the LMR bridge cards and the Zello channel sections.
+A channel without its own image shows the logo of the agency that owns it, so every agency
+that uses a county's shared channel sees the county's shield. Who may set an image is
+whoever may edit that channel.
+
+Upload a PNG or JPEG of up to 2 MB (at most 2048 pixels a side, 4 megapixels). The server never keeps
+the upload: it makes a 96 x 96 picture of it and stores only that, with nothing of the
+original file's metadata. Phones and consoles fetch an image only while their agency can
+see a channel that uses it. Images are kept in `channel_image_dir` (default
+`channel_images`, next to the other data files); a file nothing uses is removed. Protocol
+for app developers: `docs/CHANNEL_IMAGES.md`.
+
 ## Zello channels: listen only until you allow transmit
 
 A Zello bridge maps Zello Work channels onto MeshRelay channels (150-199). Every agency a

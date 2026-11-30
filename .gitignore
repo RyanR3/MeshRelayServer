@@ -57,3 +57,7 @@ settings.json
 *.crt
 *.log
 logs/
+
+# Shared channels and channel pictures (runtime data)
+dir_channels.json
+channel_images/

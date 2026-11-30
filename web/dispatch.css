@@ -376,3 +376,32 @@ kbd { background: var(--surface3); border: 1px solid var(--border2); border-radi
 .eb-ack { background: var(--accent); border-color: var(--accent); color: #fff; }
 .eb-ack:hover { background: #388BFD; }
 .eb-audio { padding: 8px 14px; font-size: 12px; color: #fff; background: var(--accent); border-radius: 0 0 9px 9px; text-align: center; }
+
+/* ── Shared channels (dispatch_shared.go) ──────────────────── */
+.shared-swatch { background: var(--accent2); }
+.shared-group .agency-head { gap: 6px; }
+.shared-find { margin-left: 6px; padding: 2px 8px; font-size: 10px; }
+.ch-kind.ch-listen { color: var(--accent2); background: rgba(88,166,255,0.12); }
+.picker-backdrop {
+    position: fixed; inset: 0; z-index: 5000; background: rgba(0,0,0,0.55);
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.picker { width: 520px; max-width: 100%; max-height: 80vh; display: flex; flex-direction: column; }
+.picker .panel-title { gap: 8px; }
+.picker-count { margin-left: auto; color: var(--text2); font-size: 11px; font-weight: 400; }
+.picker-tools { padding: 8px 12px; }
+.picker-tools input { width: 100%; }
+.picker-list { overflow-y: auto; flex: 1; min-height: 80px; padding: 0 8px; }
+.shared-item {
+    display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px;
+    border: 1px solid transparent; box-shadow: inset 3px 0 0 var(--border2);
+}
+.shared-item:hover { background: var(--surface2); }
+.shared-item.kept { box-shadow: inset 3px 0 0 var(--accent2); background: rgba(31,111,235,0.08); }
+.shared-item-main { flex: 1; min-width: 0; }
+.shared-item-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-item-sub { color: var(--text2); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-btn.shared-add { color: var(--accent2); border-color: rgba(88,166,255,0.45); }
+.mini-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.picker-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; color: var(--text2); font-size: 11px; }
+.ch-icon { width: 18px; height: 18px; border-radius: 4px; object-fit: contain; vertical-align: -4px; margin-right: 6px; flex-shrink: 0; }

@@ -3097,3 +3097,53 @@ body {
 .data-table td.mig-act-new, .data-table td.mig-act-create { color: #34D399; }
 .data-table td.mig-act-replace { color: #E3B341; }
 .data-table td.mig-act-skip, .data-table td.mig-act-exists { color: #8B949E; }
+
+/* Shared channels page: the create form, bulk create, and per-card edit and
+   share rows. Same palette as the bridge pages. */
+.dir-create { margin-bottom: 14px; }
+.dir-create-row, .dir-edit-row, .dir-share-row, .dir-filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+}
+.dir-create-row input[type="text"], .dir-edit-row input[type="text"] {
+    min-width: 0;
+    flex: 1 1 160px;
+    background: #0D1117;
+    border: 1px solid #30363D;
+    border-radius: 6px;
+    color: #E6EDF3;
+    font-size: 13px;
+    padding: 6px 10px;
+    margin-bottom: 0;
+}
+.dir-create-row input[type="text"]:focus, .dir-edit-row input[type="text"]:focus { outline: none; border-color: #388BFD; }
+.dir-check { font-size: 13px; color: #E6EDF3; display: flex; align-items: center; gap: 6px; }
+.dir-check input { width: auto; margin: 0; }
+.dir-bulk { margin-top: 10px; font-size: 13px; color: #8B949E; }
+.dir-bulk textarea {
+    width: 100%;
+    box-sizing: border-box;
+    margin: 8px 0;
+    background: #0D1117;
+    border: 1px solid #30363D;
+    border-radius: 6px;
+    color: #E6EDF3;
+    font-size: 13px;
+    padding: 8px 10px;
+}
+.dir-warn { background: rgba(227, 179, 65, 0.15); color: #E3B341; margin-left: 6px; }
+.dir-filter-row .ma-dir-search { flex: 1 1 200px; }
+
+/* Channel images (channel_images.go) */
+.chimg { display: inline-flex; align-items: center; gap: 6px; }
+.chimg-thumb { width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0; object-fit: contain; background: #131920; border: 1px solid #2A3441; }
+.chimg-thumb.chimg-fallback { opacity: 0.45; }
+.chimg-none { display: inline-block; }
+.chimg-row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+.chn-row .chimg { margin-left: 8px; }
+.chn-logo { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #8B949E; margin-left: auto; margin-right: 16px; }
+.chn-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); }
+.chn-row { flex-wrap: wrap; }

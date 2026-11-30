@@ -28,6 +28,7 @@ type lmrBridgeView struct {
 	// Where the ATAK marker goes, per agency: its own TAK link and the
 	// master TAK connection (lmr_atak.go).
 	ATAKMarker []lmrAtakAgencyState `json:"atak_marker,omitempty"`
+	ImageID    string               `json:"image_id"` // its own channel image (channel_images.go)
 }
 
 // handleGetLMRBridges returns every bridge, newest config first.
@@ -58,7 +59,7 @@ func (s *Server) handleGetLMRBridges(w http.ResponseWriter, r *http.Request) {
 			}
 			return id
 		}
-		v := lmrBridgeView{LMRBridge: b, AgencyNames: names, Online: online, Reach: []map[string]string{}}
+		v := lmrBridgeView{LMRBridge: b, AgencyNames: names, Online: online, Reach: []map[string]string{}, ImageID: imageIDHex(b.Image)}
 		reach := s.lmrBridgeAgenciesLocked(b)
 		for _, a := range reach {
 			v.Reach = append(v.Reach, map[string]string{"id": a, "name": name(a)})
@@ -401,7 +402,7 @@ func (s *Server) handleDeleteLMRBridge(w http.ResponseWriter, r *http.Request) {
 		})
 		s.sendPacket(resp, addr)
 		s.mu.Lock()
-		delete(s.clients, kickKeys[i])
+		s.dropClientLocked(kickKeys[i])
 		delete(s.authenticatedAddrs, addr.String())
 		delete(s.authAccounts, addr.String())
 		s.mu.Unlock()

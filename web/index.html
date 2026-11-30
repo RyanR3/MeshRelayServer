@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=25">
+    <link rel="stylesheet" href="style.css?v=27">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
@@ -79,6 +79,10 @@
                 <li class="nav-item admin-only" data-page="lmr-bridges">
                     <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 2v8"/><circle cx="12" cy="13" r="2"/><path d="M8.5 6.5a5 5 0 0 0 0 7"/><path d="M15.5 6.5a5 5 0 0 1 0 7"/><path d="M5.5 4a9 9 0 0 0 0 12"/><path d="M18.5 4a9 9 0 0 1 0 12"/><path d="M10 17l-2 5h8l-2-5"/></svg></span>
                     <span class="nav-label">LMR Bridges</span>
+                </li>
+                <li class="nav-item admin-only" data-page="shared-channels">
+                    <span class="nav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg></span>
+                    <span class="nav-label">Shared Channels</span>
                 </li>
                 <li class="nav-section-label">System</li>
                 <li class="nav-item" data-page="settings">
@@ -788,6 +792,44 @@
                 </div>
             </div>
 
+            <!-- Shared channels (dir_channels_api.go): channels in the server's
+                 directory, found by phones through the catalog. -->
+            <div class="page" id="page-shared-channels">
+                <div class="page-header">
+                    <h2>Shared Channels</h2>
+                    <span class="ma-hint">Channels any number of agencies can use, such as one talk channel per county. Phones find them in their channel list instead of having every one pushed to them.</span>
+                </div>
+                <div id="dir-status" class="status-message" style="display: none;"></div>
+
+                <div class="dir-create">
+                    <div class="dir-create-row">
+                        <input type="text" id="dir-new-name" placeholder="Channel name (e.g. County Mutual Aid)" maxlength="32">
+                        <input type="text" id="dir-new-area" placeholder="Area (optional, e.g. a county)" maxlength="64">
+                        <select id="dir-new-service" class="lmr-tx-policy"></select>
+                        <select id="dir-new-owner" class="lmr-tx-policy super-only-dir"></select>
+                        <select id="dir-new-talk" class="lmr-tx-policy">
+                            <option value="none">Nobody — listen only</option>
+                            <option value="owner">Only the owning agency</option>
+                            <option value="everyone">Everyone it is shared with</option>
+                        </select>
+                        <label class="dir-check super-only-dir"><input type="checkbox" id="dir-new-shareall"> Share with every agency</label>
+                        <button class="btn-primary" onclick="dirCreate(false)">Create</button>
+                    </div>
+                    <details class="dir-bulk">
+                        <summary>Create many at once</summary>
+                        <textarea id="dir-bulk-lines" rows="6" placeholder="One channel per line. Add the area after a comma:&#10;County Mutual Aid, Example County&#10;Fire Ground 1, Example County"></textarea>
+                        <button class="btn-secondary" onclick="dirCreate(true)">Create all</button>
+                        <div class="lmr-atak-note">All of them get the owner, service, talk and sharing settings above.</div>
+                    </details>
+                </div>
+
+                <div class="dir-filter-row">
+                    <input type="text" id="dir-search" class="ma-dir-search" placeholder="Search by name, area or owner" oninput="renderDirChannels()">
+                    <span class="ma-count" id="dir-count">0</span>
+                </div>
+                <div class="ma-patches" id="dir-list"></div>
+            </div>
+
             <div class="page" id="page-settings">
                 <div class="page-header">
                     <h2>Settings</h2>
@@ -1452,6 +1494,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=54"></script>
+    <script src="app.js?v=57"></script>
 </body>
 </html>

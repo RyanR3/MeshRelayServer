@@ -235,6 +235,12 @@ const HeartbeatFlagLowPower byte = 0x01
 // (0x37) and plays its channel-tagged audio (emergency_channel.go).
 const HeartbeatFlagEmergencyChannel byte = 0x02
 
+// HeartbeatFlagCatalog: the client asks for shared channels through the
+// catalog (0x38-0x3A, catalog.go, docs/SHARED_CHANNELS.md) and handles the
+// ChannelSwitch "remove" for one. Without it the server never sends a
+// catalog packet, never names a shared channel, and behaves as before.
+const HeartbeatFlagCatalog byte = 0x04
+
 // JoinPacket represents a channel join request
 type JoinPacket struct {
 	Username string
@@ -399,6 +405,24 @@ func ParsePacket(data []byte) (byte, interface{}, error) {
 		return packetType, payload, nil
 	case PacketTypeMonitorChannels:
 		pkt, err := ParseMonitorChannelsPacket(payload)
+		return packetType, pkt, err
+	case PacketTypeCatalogRequest:
+		pkt, err := ParseCatalogRequest(payload)
+		if pkt != nil {
+			pkt.WireLen = len(data)
+		}
+		return packetType, pkt, err
+	case PacketTypeImageTableRequest:
+		pkt, err := ParseImageTableRequest(payload)
+		if pkt != nil {
+			pkt.WireLen = len(data)
+		}
+		return packetType, pkt, err
+	case PacketTypeImageRequest:
+		pkt, err := ParseImageRequest(payload)
+		if pkt != nil {
+			pkt.WireLen = len(data)
+		}
 		return packetType, pkt, err
 	default:
 		return packetType, nil, errors.New("unknown packet type")

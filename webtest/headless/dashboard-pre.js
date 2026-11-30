@@ -47,6 +47,16 @@ window.__myLmr = [
     show_in_atak: false, tx_policy: 'owner', share_all: true, tx_summary: 'Listen only: only the owning agency can transmit' }
 ];
 window.__txBodies = [];
+// Shared channels (server admin list): one listen only, one open to everyone.
+window.__dir = [
+  { id: 'd1', number: 25000, name: 'County <b>1</b>', area: 'North', service: 'fire', enabled: true, owner_agency_id: 'fire', image_id: 'ffeeddccbbaa99887766554433221100',
+    owner_name: 'Fire Dept', access: 'owner', share_all: false, allow_guests: false, tx_policy: 'none', agencies: [],
+    tx_reach: [{ id: 'fire', name: 'Fire Dept' }], tx_agencies: [], tx_users: [] },
+  { id: 'd2', number: 25001, name: 'Open County', area: 'South', service: '', enabled: true, owner_agency_id: 'fire',
+    owner_name: 'Fire Dept', access: 'owner', share_all: true, allow_guests: false, tx_policy: 'everyone', agencies: [], duplicate: true,
+    tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }], tx_agencies: [], tx_users: [] }
+];
+window.__dirBodies = [];
 // Zello bridges: a super admin list and an agency admin's list. Mappings
 // carry no transmit choice, as on a server just upgraded: listen only.
 window.__zello = [
@@ -70,11 +80,23 @@ async function listAnswer(v) {
   await sleep(window.__listDelays.length ? window.__listDelays.shift() : 0);
   return json(body);
 }
+// Channel images (channel_images.go): the Channels page and uploads.
+window.__imgId = 'a1b2c3d4e5f60718a1b2c3d4e5f60718';
+window.__imgForms = [];
+window.__chans = [{ agency_id: 'fire', agency_name: 'Fire Dept', count: 3, limit: 50, default: 5, names: ['Ops', '', 'Tac'],
+  images: [window.__imgId, '', '"><img src=x onerror=window.__xss2=1>'], logo: window.__imgId }];
 window.fetch = async (url, opts) => {
   url = String(url);
   const method = (opts && opts.method) || 'GET';
   window.__calls.push(method + ' ' + url);
   let m;
+  if (url === '/api/my-agency/channels' && method === 'GET') return json(window.__chans);
+  if (url === '/api/channel-images' && method === 'POST') {
+    const f = {}; for (const [k, v] of opts.body.entries()) f[k] = typeof v === 'string' ? v : 'file:' + v.name;
+    window.__imgForms.push(f);
+    return json({ image: window.__imgId, type: 1, bytes: 900 });
+  }
+  if (url === '/api/channel-images/remove') { window.__imgForms.push(JSON.parse(opts.body)); return json({ status: 'ok' }); }
   if (url === '/api/lmr-bridges' && method === 'GET') return listAnswer(window.__lmr);
   if ((m = url.match(/^\/api\/lmr-bridges\/([^/]+)\/toggle$/))) {
     const b = window.__lmr.find(x => x.id === m[1]); b.enabled = !b.enabled; return json({ status: 'ok', enabled: b.enabled });
@@ -86,6 +108,18 @@ window.fetch = async (url, opts) => {
     return json({ status: 'ok', show_in_atak: req.show_in_atak, lat: req.lat, lon: req.lon, enabled: b.enabled, atak_marker: [] });
   }
   if (url === '/api/my-agency/lmr-bridges' && method === 'GET') return listAnswer(window.__myLmr);
+  if (url === '/api/dir-channels' && method === 'GET') return listAnswer(window.__dir);
+  if (url.startsWith('/api/dir-channels') && method !== 'GET') {
+    window.__dirBodies.push(method + ' ' + url + ' ' + (opts.body || ''));
+    if ((m = url.match(/^\/api\/dir-channels\/([^/]+)\/transmit$/))) {
+      const d = window.__dir.find(x => x.id === m[1]); const req = JSON.parse(opts.body);
+      if (req.tx_policy !== undefined) d.tx_policy = req.tx_policy;
+      if (req.share_all !== undefined) d.share_all = req.share_all;
+      return json({ status: 'ok', channel: d });
+    }
+    if (url === '/api/dir-channels' || url === '/api/dir-channels/bulk') return json({ status: 'ok', channels: [{ number: 25002 }], duplicates: 0 });
+    return json({ status: 'ok' });
+  }
   if (url === '/api/zello-bridges' && method === 'GET') return listAnswer(window.__zello);
   if (url === '/api/my-agency/zello-bridges' && method === 'GET') return listAnswer(window.__myZello);
   if ((m = url.match(/^\/api\/(?:my-agency\/)?zello-bridges\/([^/]+)\/transmit$/))) {

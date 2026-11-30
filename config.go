@@ -93,6 +93,16 @@ type Config struct {
 	// gateway app recognise bridge channels by the original ranges only.
 	// Channels already stored on extension numbers keep working either way.
 	ExtendedChannels bool `json:"extended_channels,omitempty"`
+	// DirChannelFile holds the shared ("directory") channels
+	// (dir_channels.go); default dir_channels.json.
+	DirChannelFile string `json:"dir_channel_file,omitempty"`
+	// ChannelImageDir holds the channel images (channel_images.go); default
+	// channel_images, created 0700, files 0600 named by their SHA-256.
+	ChannelImageDir string `json:"channel_image_dir,omitempty"`
+	// DirChannelsPerAgency caps how many shared channels an agency admin's
+	// agency may own (the server admin is not limited, up to the block).
+	// 0 = the default, 100.
+	DirChannelsPerAgency int `json:"dir_channels_per_agency,omitempty"`
 }
 
 // SipGatewayConfig configures the MCX SIP gateway (Step 5 stub).

@@ -117,6 +117,9 @@ function navigateTo(pageName) {
             document.getElementById('lmr-agency-view').style.display = '';
             fetchAgencyLmrBridges();
         }
+    } else if (pageName === 'shared-channels') {
+        dirInitForm();
+        fetchDirChannels();
     } else if (pageName === 'activity') {
         fetchActivityPage();
     } else if (pageName === 'settings') {
@@ -2743,6 +2746,7 @@ function renderZelloBridges(bridges) {
 // server admin). Each channel is listen only until someone chooses otherwise.
 function zelloTxSections(b, base, isSuper) {
     return (b.transmit || []).filter(t => t.zello_channel).map(t =>
+        `<div class="chimg-row"><span class="lmr-atak-label">Image: ${escapeHtml(t.zello_channel)}</span>${chImgControl({ kind: 'zello', id: b.id, zello_channel: t.zello_channel }, t.image_id, t.zello_channel)}</div>` +
         lmrTxSection(Object.assign({}, t, { id: b.id }), base, isSuper, t.zello_channel)).join('');
 }
 
@@ -4070,6 +4074,7 @@ function renderLmrBridges(bridges) {
                         Enrollment QR
                     </button>
                 </div>
+                <div class="chimg-row"><span class="lmr-atak-label">Image</span>${chImgControl({ kind: 'lmr', id: b.id }, b.image_id, b.channel_name || b.name || 'LMR bridge')}</div>
                 ${lmrAtakSection(b, '/api/lmr-bridges/', lmrAtakSuperState(b))}
                 ${lmrTxSection(b, '/api/lmr-bridges/', true)}
             </div>`;
@@ -5182,14 +5187,18 @@ function lmrTxReach(b, isSuper) {
 function lmrTxKey(id, zch) { return zch === undefined || zch === null ? id : id + '\u0000' + zch; }
 
 // b: an LMR bridge, or (zch given) a Zello mapping's transmit view with the
-// bridge's id as b.id.
+// bridge's id as b.id, or (zch === DIR_TX) a shared channel.
+const DIR_TX = { dir: true };
 function lmrTxSection(b, base, isSuper, zch) {
+    const dir = zch === DIR_TX;
+    if (dir) zch = undefined;
     const zello = zch !== undefined && zch !== null;
+    const explicit = zello || dir; // "everyone" is stored as 'everyone'; nothing set = listen only
     const dkey = lmrTxKey(b.id, zch);
     const draft = lmrTxDrafts[dkey];
-    const policy = draft ? draft.policy : (b.tx_policy || (zello ? 'none' : ''));
+    const policy = draft ? draft.policy : (b.tx_policy || (explicit ? 'none' : ''));
     const chosen = draft ? draft : lmrTxChosen(b, isSuper);
-    const opts = lmrTxOptions(isSuper, zello).map(([v, label]) =>
+    const opts = lmrTxOptions(isSuper, explicit).map(([v, label]) =>
         `<option value="${escapeAttr(v)}" ${v === policy ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('');
 
     let picker = '';
@@ -5204,7 +5213,7 @@ function lmrTxSection(b, base, isSuper, zch) {
             </label>`).join('') || '<div class="lmr-atak-state">No agencies to choose from.</div>';
         // Radio gateways are accounts too; they are never chosen. An agency
         // admin chooses only its own users (the server refuses others).
-        const gateways = new Set((zello ? [] : (isSuper ? lmrSuperBridges : lmrMyBridges))
+        const gateways = new Set((explicit ? [] : (isSuper ? lmrSuperBridges : lmrMyBridges))
             .filter(x => x.username && (isSuper || x.access === 'owner'))
             .map(x => (isSuper ? x.owner_agency_id : '') + ':' + x.username));
         const users = lmrUsers.filter(u => reachIds.has(u.agency_id) && u.role !== 'dispatch'
@@ -5240,7 +5249,7 @@ function lmrTxSection(b, base, isSuper, zch) {
     const canToggle = isSuper || b.share_all;
     const shareTitle = isSuper ? '' : (b.share_all ? 'Turn off: only the agencies on the list keep the channel'
         : 'Only the server admin can turn this on');
-    const zAttr = zello ? ` data-zch="${escapeAttr(zch)}"` : '';
+    const zAttr = zello ? ` data-zch="${escapeAttr(zch)}"` : (dir ? ' data-dir="1"' : '');
     const shareRow = `<div class="lmr-tx-row">
             <span class="lmr-atak-label">Share with every agency</span>
             <label class="toggle-switch lmr-atak-switch" title="${escapeAttr(shareTitle)}">
@@ -5253,7 +5262,7 @@ function lmrTxSection(b, base, isSuper, zch) {
 
     return `<div class="lmr-tx" data-bridge="${escapeAttr(b.id)}" data-base="${escapeAttr(base)}" data-super="${isSuper ? '1' : ''}"${zAttr}>
         <div class="lmr-tx-row">
-            <span class="lmr-atak-label">${zello ? 'Who can transmit into ' + escapeHtml(zch) : 'Who can transmit'}</span>
+            <span class="lmr-atak-label">${zello ? 'Who can transmit into ' + escapeHtml(zch) : (dir ? 'Who can talk' : 'Who can transmit')}</span>
             <select class="lmr-tx-policy" onchange="lmrTxPolicyChanged(this)">${opts}</select>
         </div>
         ${picker}
@@ -5274,22 +5283,28 @@ function lmrTxRecipientLine(b) {
 
 function lmrTxBox(el) { return el.closest('.lmr-tx'); }
 function lmrTxIsZello(box) { return box.dataset.zch !== undefined; }
+function lmrTxIsDir(box) { return box.dataset.dir !== undefined; }
+// Policies stored explicitly ('everyone' / nothing = listen only): Zello and shared channels.
+function lmrTxExplicit(box) { return lmrTxIsZello(box) || lmrTxIsDir(box); }
 function lmrTxDraftKey(box) { return lmrTxKey(box.dataset.bridge, lmrTxIsZello(box) ? box.dataset.zch : undefined); }
-function lmrTxStatusId(box) { return lmrTxIsZello(box) ? 'zello-bridges-status' : 'lmr-status'; }
+function lmrTxStatusId(box) { return lmrTxIsDir(box) ? 'dir-status' : (lmrTxIsZello(box) ? 'zello-bridges-status' : 'lmr-status'); }
 
 function lmrTxRefresh(box) {
+    if (lmrTxIsDir(box)) { fetchDirChannels(); return; }
     if (lmrTxIsZello(box)) { if (box.dataset.super) fetchZelloBridges(); else fetchAgencyZelloBridges(); return; }
     if (box.dataset.super) fetchLmrBridges(); else fetchAgencyLmrBridges();
 }
 
 function lmrTxRerender(box) {
+    if (lmrTxIsDir(box)) { renderDirChannels(); return; }
     if (lmrTxIsZello(box)) { if (box.dataset.super) renderZelloBridges(zelloSuperList); else zbRenderBridges(); return; }
     if (box.dataset.super) renderLmrBridges(lmrSuperBridges); else lmrRenderAgencyBridges();
 }
 
 // The bridge, or for a Zello box the mapping's transmit view (with the
-// bridge id as .id).
+// bridge id as .id), or a shared channel.
 function lmrTxBridge(box) {
+    if (lmrTxIsDir(box)) return dirChannels.find(d => d.id === box.dataset.bridge);
     if (lmrTxIsZello(box)) {
         const zb = (box.dataset.super ? zelloSuperList : zbBridges).find(b => b.id === box.dataset.bridge);
         const v = zb && (zb.transmit || []).find(t => t.zello_channel === box.dataset.zch);
@@ -5324,6 +5339,7 @@ function lmrTxPolicyChanged(sel) {
     if (!b) return;
     const v = sel.value;
     const zello = lmrTxIsZello(box);
+    const dir = lmrTxIsDir(box);
     if (v === 'selected') {
         // Choose first, then save.
         const chosen = lmrTxChosen(b, !!box.dataset.super);
@@ -5331,7 +5347,7 @@ function lmrTxPolicyChanged(sel) {
         lmrTxRerender(box);
         return;
     }
-    if (v === (zello ? 'everyone' : '') && b.share_all) {
+    if (!dir && v === (zello ? 'everyone' : '') && b.share_all) {
         showStatus(lmrTxStatusId(box), 'This ' + (zello ? 'channel' : 'bridge') + ' is shared with every agency, so it cannot let everyone transmit. Turn off "Share with every agency" first.', 'warning');
         lmrTxRerender(box);
         return;
@@ -5346,7 +5362,11 @@ function lmrTxPolicyChanged(sel) {
         lmrTxRerender(box);
         return;
     }
-    const label = (lmrTxOptions(!!box.dataset.super, zello).find(o => o[0] === v) || ['', v])[1];
+    if (dir && v === 'everyone' && b.share_all && !confirm('Let every agency on the server talk on this channel?')) {
+        lmrTxRerender(box);
+        return;
+    }
+    const label = (lmrTxOptions(!!box.dataset.super, zello || dir).find(o => o[0] === v) || ['', v])[1];
     lmrTxPut(box, { tx_policy: v }, 'Who can transmit: ' + label);
 }
 
@@ -5380,7 +5400,9 @@ function lmrTxShareAll(el) {
     const box = lmrTxBox(el);
     const b = lmrTxBridge(box);
     const zello = lmrTxIsZello(box);
-    if (el.checked && b && (zello ? b.tx_policy === 'everyone' : !(b.tx_policy || ''))) {
+    // A shared channel may be open to every agency AND let everyone talk
+    // (an open county channel); a bridge may not.
+    if (el.checked && b && !lmrTxIsDir(box) && (zello ? b.tx_policy === 'everyone' : !(b.tx_policy || ''))) {
         el.checked = false;
         showStatus(lmrTxStatusId(box), LMR_SHARE_ALL_NEEDS_POLICY, 'warning');
         return;
@@ -5569,6 +5591,7 @@ function lmrRenderAgencyBridges() {
                 <div class="ma-patch-chips">${shared}</div>
                 <div class="ma-dropzone-hint ma-edit-hint">Drag an agency here to share this bridge</div>
             </div>
+            <div class="chimg-row"><span class="lmr-atak-label">Image</span>${chImgControl({ kind: 'lmr', id: b.id }, b.image_id, b.channel_name || b.name || 'LMR bridge')}</div>
             ${lmrAtakSection(b, '/api/my-agency/lmr-bridges/', lmrAtakAgencyState(b))}
             ${lmrTxSection(b, '/api/my-agency/lmr-bridges/', false)}
         </div>`;
@@ -5779,11 +5802,14 @@ function renderAgencyChannels() {
                 <span class="chn-num">${ch + 1}</span>
                 <input type="text" maxlength="32" class="chn-input" data-agency="${i}" data-ch="${ch}"
                        value="${escapeHtml(n)}" placeholder="e.g. ${ch + 1}-TG${ch + 1}">
+                ${chImgControl({ kind: 'talkgroup', agency_id: a.agency_id, channel: ch }, (a.images || [])[ch], n || `Channel ${ch + 1}`, a.logo)}
             </div>`).join('');
         return `
             <div class="panel chn-panel" style="margin-bottom: 20px;">
                 <div class="chn-head">
                     <h3>${escapeHtml(a.agency_name)}${currentRole === 'super_admin' ? ` <span class="agency-badge">${escapeHtml(a.agency_id)}</span>` : ''}</h3>
+                    <span class="chn-logo" title="The default image of every channel of this agency without its own, and of its LMR, Zello and shared channels">Agency logo
+                        ${chImgControl({ kind: 'logo', agency_id: a.agency_id }, a.logo, (a.agency_name || 'Agency') + ' logo')}</span>
                     <label class="chn-count">Channels
                         <input type="number" min="1" max="${a.limit}" value="${a.count}" id="chn-count-${i}"
                                onchange="resizeAgencyChannels(${i}, this.value)">
@@ -6252,4 +6278,301 @@ function migApply() {
     }).catch(err => {
         showStatus('migration-status', 'Import failed: ' + err.message, 'error');
     }).finally(() => { migInputsChanged(); });
+}
+
+
+// ===== Shared channels (server directory) =====
+//
+// Channels in the server's directory rather than in a list of agencies: one
+// talk channel per county, open to every agency, for example. Phones find
+// them through the catalog (docs/SHARED_CHANNELS.md); nothing is pushed.
+// The server admin sees and manages every one; an agency admin creates and
+// manages its own and sees, read only, the ones that reach it.
+
+let dirChannels = [];
+let dirDirectory = []; // agencies an agency admin may share with (discoverable)
+const DIR_SERVICES = [['', 'Service (optional)'], ['law', 'Law enforcement'], ['fire', 'Fire'], ['ems', 'EMS'],
+    ['emergency-management', 'Emergency management'], ['public-works', 'Public works'], ['other', 'Other']];
+const DIR_RENDER_MAX = 300;
+
+function dirBase() { return currentRole === 'super_admin' ? '/api/dir-channels' : '/api/my-agency/dir-channels'; }
+
+function dirServiceLabel(v) { return (DIR_SERVICES.find(o => o[0] === v) || ['', v])[1]; }
+
+function dirInitForm() {
+    const isSuper = currentRole === 'super_admin';
+    const svc = document.getElementById('dir-new-service');
+    if (svc && !svc.options.length) {
+        svc.innerHTML = DIR_SERVICES.map(([v, l]) => `<option value="${escapeAttr(v)}">${escapeHtml(l)}</option>`).join('');
+    }
+    document.querySelectorAll('.super-only-dir').forEach(el => { el.style.display = isSuper ? '' : 'none'; });
+    const talk = document.getElementById('dir-new-talk');
+    if (talk && !isSuper && talk.options[1]) talk.options[1].textContent = 'Only my agency';
+}
+
+function fetchDirChannels() {
+    const isSuper = currentRole === 'super_admin';
+    const latest = latestLoad('dir-channels');
+    Promise.all([
+        fetch(dirBase()).then(r => r.json()).catch(() => []),
+        fetch(isSuper ? '/api/agencies' : '/api/agencies/discoverable').then(r => r.json()).catch(() => []),
+        fetch('/api/users').then(r => r.json()).catch(() => [])
+    ]).then(([list, agencies, users]) => {
+        if (!latest()) return;
+        dirChannels = Array.isArray(list) ? list : [];
+        dirDirectory = Array.isArray(agencies) ? agencies : [];
+        lmrUsers = Array.isArray(users) ? users : [];
+        if (isSuper) {
+            agenciesList = dirDirectory;
+            const own = document.getElementById('dir-new-owner');
+            if (own) {
+                const cur = own.value;
+                own.innerHTML = '<option value="">Owning agency</option>' + dirDirectory
+                    .filter(a => !String(a.id).startsWith('event-'))
+                    .map(a => `<option value="${escapeAttr(a.id)}" ${a.id === cur ? 'selected' : ''}>${escapeHtml(a.name || a.id)}</option>`).join('');
+            }
+        }
+        renderDirChannels();
+    });
+}
+
+function renderDirChannels() {
+    const wrap = document.getElementById('dir-list');
+    if (!wrap) return;
+    const isSuper = currentRole === 'super_admin';
+    const box = document.getElementById('dir-search');
+    const q = (box ? box.value : '').trim().toLowerCase();
+    const shown = q ? dirChannels.filter(d => [d.name, d.area, d.owner_name, d.service].some(v => (v || '').toLowerCase().includes(q)))
+                    : dirChannels;
+    const count = document.getElementById('dir-count');
+    if (count) count.textContent = shown.length;
+    if (!shown.length) {
+        wrap.innerHTML = `<div class="ma-empty">${q ? 'No shared channel matches.' : 'No shared channels yet.'}</div>`;
+        return;
+    }
+    const base = dirBase() + '/';
+    let html = shown.slice(0, DIR_RENDER_MAX).map(d => {
+        const ownerText = d.owner_agency_id ? 'owned by ' + (d.owner_name || d.owner_agency_id)
+            : 'no owner' + (d.former_owner ? ' (agency ' + d.former_owner + ' was deleted): give it an owner to enable it' : '');
+        const meta = [`Channel ${d.number}`, d.area, dirServiceLabel(d.service), ownerText]
+            .filter(Boolean).map(escapeHtml).join(' &middot; ');
+        const dup = d.duplicate ? '<span class="ma-chip dir-warn" title="Another shared channel has the same name and area">same name as another channel</span>' : '';
+        const off = d.enabled ? '' : '<span class="ma-chip dir-warn">disabled: nobody hears it</span>';
+        if (d.access !== 'owner') {
+            const line = [d.tx_summary || 'Listen only'];
+            if (d.share_all) line.push('shared with every agency by the server admin');
+            const leave = d.share_all ? '' : `<button class="ma-patch-remove" onclick="dirLeave(${jsArg(d.id)})" title="Stop using this channel">&times;</button>`;
+            return `<div class="ma-patch-card ma-patch-existing">
+                <div class="ma-patch-card-head"><span class="ma-patch-title">${escapeHtml(d.name)}</span>${leave}</div>
+                <div class="ma-patch-meta">${meta}</div>
+                <div class="lmr-atak lmr-atak-readonly">${lmrAtakStateLine((d.tx_summary || '').indexOf('You can transmit') === 0 ? true : null, line.join(' · '))}</div>
+            </div>`;
+        }
+        const chips = (d.agencies || []).map(a => `<span class="ma-chip">${escapeHtml(a.name)}<button class="ma-chip-x"
+                onclick="dirUnshare(${jsArg(d.id)},${jsArg(a.id)})" title="Remove access">&times;</button></span>`).join('');
+        const shareOpts = dirDirectory.filter(a => a.id !== d.owner_agency_id && !(d.agencies || []).some(x => x.id === a.id)
+                && !String(a.id).startsWith('event-'))
+            .map(a => `<option value="${escapeAttr(a.id)}">${escapeHtml(a.name || a.id)}</option>`).join('');
+        return `<div class="ma-patch-card${d.enabled ? '' : ' lmr-paused'}" data-dir-id="${escapeAttr(d.id)}">
+            <div class="ma-patch-card-head">
+                <span class="ma-patch-title">${escapeHtml(d.name)} ${dup}${off}</span>
+                <button class="btn-action" style="margin-right:8px" onclick="dirToggle(${jsArg(d.id)}, ${d.enabled ? 'false' : 'true'})">${d.enabled ? 'Disable' : 'Enable'}</button>
+                <button class="btn-action" style="margin-right:8px" onclick="dirGuests(${jsArg(d.id)}, ${d.allow_guests ? 'false' : 'true'})"
+                        title="Guests (invited from a phone, or guest-event logins) can always listen. This decides whether they may talk.">Guests: ${d.allow_guests ? 'can talk' : 'listen only'}</button>
+                <button class="ma-patch-remove" onclick="dirDelete(${jsArg(d.id)},${jsArg(d.name)})" title="Delete this channel">&times;</button>
+            </div>
+            <div class="ma-patch-meta">${meta}</div>
+            <div class="chimg-row"><span class="lmr-atak-label">Image</span>${chImgControl({ kind: 'shared', id: d.id }, d.image_id, d.name)}</div>
+            <div class="dir-edit-row">
+                <input type="text" class="dir-edit-name" value="${escapeAttr(d.name)}" maxlength="32" aria-label="Name">
+                <input type="text" class="dir-edit-area" value="${escapeAttr(d.area || '')}" maxlength="64" placeholder="Area" aria-label="Area">
+                <select class="dir-edit-service lmr-tx-policy">${DIR_SERVICES.map(([v, l]) => `<option value="${escapeAttr(v)}" ${v === (d.service || '') ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('')}</select>
+                ${isSuper ? `<select class="dir-edit-owner lmr-tx-policy" aria-label="Owning agency">${dirDirectory
+                    .filter(a => !String(a.id).startsWith('event-'))
+                    .map(a => `<option value="${escapeAttr(a.id)}" ${a.id === d.owner_agency_id ? 'selected' : ''}>${escapeHtml(a.name || a.id)}</option>`).join('')}
+                    ${d.owner_agency_id ? '' : '<option value="" selected>No owner</option>'}</select>` : ''}
+                <button class="btn-secondary lmr-atak-save" onclick="dirSaveEdit(this, ${jsArg(d.id)})">Save</button>
+            </div>
+            <div class="dir-share-row">
+                <span class="lmr-atak-label">Shared with</span> ${chips || '<span class="lmr-atak-note">only the owning agency</span>'}
+                ${shareOpts ? `<select class="dir-share-pick lmr-tx-policy"><option value="">Add an agency</option>${shareOpts}</select>
+                <button class="btn-secondary lmr-atak-save" onclick="dirShare(this, ${jsArg(d.id)})">Share</button>` : ''}
+            </div>
+            ${lmrTxSection(d, base, isSuper, DIR_TX)}
+        </div>`;
+    }).join('');
+    if (shown.length > DIR_RENDER_MAX) {
+        html += `<div class="ma-empty">${shown.length - DIR_RENDER_MAX} more: search to narrow the list.</div>`;
+    }
+    wrap.innerHTML = html;
+}
+
+function dirCall(method, path, body, okMsg) {
+    return fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+        .then(r => r.json())
+        .then(d => {
+            if (d.error) { showStatus('dir-status', d.error, 'error'); return null; }
+            if (okMsg) showStatus('dir-status', typeof okMsg === 'function' ? okMsg(d) : okMsg, 'success');
+            fetchDirChannels();
+            return d;
+        })
+        .catch(e => { showStatus('dir-status', 'Failed: ' + e.message, 'error'); return null; });
+}
+
+function dirCreate(bulk) {
+    const isSuper = currentRole === 'super_admin';
+    const body = {
+        service: document.getElementById('dir-new-service').value,
+        tx_policy: document.getElementById('dir-new-talk').value,
+        share_all: isSuper && document.getElementById('dir-new-shareall').checked
+    };
+    if (isSuper) body.owner_agency_id = document.getElementById('dir-new-owner').value;
+    if (isSuper && !body.owner_agency_id) { showStatus('dir-status', 'Choose the owning agency', 'warning'); return; }
+    if (bulk) {
+        body.lines = document.getElementById('dir-bulk-lines').value;
+        if (!body.lines.trim()) { showStatus('dir-status', 'Paste at least one channel name', 'warning'); return; }
+    } else {
+        body.name = document.getElementById('dir-new-name').value.trim();
+        body.area = document.getElementById('dir-new-area').value.trim();
+        if (!body.name) { showStatus('dir-status', 'Enter a channel name', 'warning'); return; }
+    }
+    dirCall('POST', dirBase() + (bulk ? '/bulk' : ''), body, d => {
+        const n = (d.channels || []).length;
+        let msg = n === 1 ? 'Created channel ' + d.channels[0].number : 'Created ' + n + ' channels';
+        if (d.duplicates) msg += ' (' + d.duplicates + ' with the same name as another channel)';
+        return msg;
+    }).then(d => {
+        if (!d) return;
+        if (bulk) document.getElementById('dir-bulk-lines').value = '';
+        else { document.getElementById('dir-new-name').value = ''; document.getElementById('dir-new-area').value = ''; }
+    });
+}
+
+function dirSaveEdit(el, id) {
+    const card = el.closest('.ma-patch-card');
+    const body = {
+        name: card.querySelector('.dir-edit-name').value.trim(),
+        area: card.querySelector('.dir-edit-area').value.trim(),
+        service: card.querySelector('.dir-edit-service').value
+    };
+    const owner = card.querySelector('.dir-edit-owner');
+    if (owner && owner.value) body.owner_agency_id = owner.value;
+    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), body, 'Saved');
+}
+
+function dirToggle(id, enable) {
+    if (!enable && !confirm('Disable this channel? Nobody will hear or talk on it, and phones using it are told it is gone.')) return;
+    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), { enabled: enable }, enable ? 'Channel enabled' : 'Channel disabled');
+}
+
+function dirGuests(id, allow) {
+    if (allow && !confirm('Let guests talk on this channel?')) return;
+    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), { allow_guests: allow }, allow ? 'Guests can now talk' : 'Guests are listen only');
+}
+
+function dirDelete(id, name) {
+    if (!confirm('Delete "' + name + '"? Its number is never used again.')) return;
+    dirCall('DELETE', dirBase() + '/' + encodeURIComponent(id), null, 'Channel deleted');
+}
+
+function dirShare(el, id) {
+    const pick = el.closest('.dir-share-row').querySelector('.dir-share-pick');
+    if (!pick || !pick.value) { showStatus('dir-status', 'Choose an agency', 'warning'); return; }
+    dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/share', { agency_id: pick.value }, 'Shared');
+}
+
+function dirUnshare(id, agencyId) {
+    dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/unshare', { agency_id: agencyId }, 'Access removed');
+}
+
+function dirLeave(id) {
+    if (!confirm('Stop using this channel? It is removed from your agency.')) return;
+    dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/unshare', {}, 'Left the channel');
+}
+
+
+// --- Channel images (server channel_images.go) --------------------------------
+// A thumbnail with Upload and Remove, for a talkgroup, the agency logo, a
+// shared channel, an LMR bridge or a Zello channel. Every check is the
+// server's: this only picks the file and shows the result.
+
+const CHIMG_ID = /^[0-9a-f]{32}$/;
+
+// chImgControl renders the control. target: {kind, agency_id, channel, id,
+// zello_channel}. fallback: the image shown faintly when the channel has none
+// of its own (the agency logo).
+function chImgControl(target, imageId, label, fallback) {
+    const t = escapeAttr(JSON.stringify(target));
+    const own = CHIMG_ID.test(imageId || '') ? imageId : '';
+    const fb = !own && CHIMG_ID.test(fallback || '') ? fallback : '';
+    const show = own || fb;
+    const thumb = show
+        ? `<img class="chimg-thumb${own ? '' : ' chimg-fallback'}" src="/api/channel-image/${show}" width="28" height="28" loading="lazy"
+               alt="${escapeAttr((label || 'Channel') + (own ? ' image' : ': agency logo'))}" title="${own ? 'This channel\'s image' : 'No image of its own: the agency logo is used'}">`
+        : '<span class="chimg-thumb chimg-none" title="No image"></span>';
+    return `<span class="chimg" data-target="${t}">${thumb}
+        <button type="button" class="btn-action" onclick="chImgPick(this)">Upload</button>
+        ${own ? '<button type="button" class="btn-action delete" onclick="chImgRemove(this)">Remove</button>' : ''}</span>`;
+}
+
+function chImgTarget(btn) {
+    try { return JSON.parse(btn.closest('.chimg').dataset.target); } catch (_) { return null; }
+}
+
+function chImgStatusBox() {
+    const ids = { 'page-channels': 'channels-status', 'page-shared-channels': 'dir-status',
+                  'page-lmr-bridges': 'lmr-status',
+                  'page-zello-bridges': 'zello-bridges-status' };
+    for (const [page, box] of Object.entries(ids)) {
+        const el = document.getElementById(page);
+        if (el && el.classList.contains('active') && document.getElementById(box)) return box;
+    }
+    return 'channels-status';
+}
+
+function chImgRefresh() {
+    const active = id => { const el = document.getElementById(id); return el && el.classList.contains('active'); };
+    const isSuper = currentRole === 'super_admin';
+    if (active('page-channels')) fetchAgencyChannels();
+    if (active('page-shared-channels')) fetchDirChannels();
+    if (active('page-lmr-bridges')) { if (isSuper) fetchLmrBridges(); else fetchAgencyLmrBridges(); }
+    if (active('page-zello-bridges')) { if (isSuper) fetchZelloBridges(); else fetchAgencyZelloBridges(); }
+}
+
+function chImgPick(btn) {
+    const target = chImgTarget(btn);
+    if (!target) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg';
+    input.onchange = () => {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        if (file.size > 2 * 1024 * 1024) { showStatus(chImgStatusBox(), 'The image must be at most 2 MB', 'error'); return; }
+        const form = new FormData();
+        for (const [k, v] of Object.entries(target)) form.append(k, String(v));
+        form.append('image', file);
+        fetch('/api/channel-images', { method: 'POST', body: form })
+            .then(r => r.json().then(d => ({ ok: r.ok, d })).catch(() => ({ ok: false, d: { error: 'HTTP ' + r.status } })))
+            .then(({ ok, d }) => {
+                if (!ok || d.error) { showStatus(chImgStatusBox(), d.error || 'Upload failed', 'error'); return; }
+                showStatus(chImgStatusBox(), 'Image saved: phones and consoles pick it up', 'success');
+                chImgRefresh();
+            })
+            .catch(err => showStatus(chImgStatusBox(), 'Upload failed: ' + err.message, 'error'));
+    };
+    input.click();
+}
+
+function chImgRemove(btn) {
+    const target = chImgTarget(btn);
+    if (!target) return;
+    fetch('/api/channel-images/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) })
+        .then(r => r.json())
+        .then(d => {
+            if (d.error) { showStatus(chImgStatusBox(), d.error, 'error'); return; }
+            showStatus(chImgStatusBox(), 'Image removed', 'success');
+            chImgRefresh();
+        })
+        .catch(err => showStatus(chImgStatusBox(), 'Failed: ' + err.message, 'error'));
 }

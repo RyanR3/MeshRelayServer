@@ -88,6 +88,14 @@ func (s *Server) fanOutToDispatch(agencyID string, channel int, sender string, o
 	if len(opus) == 0 {
 		return 0
 	}
+	if isDirChannel(channel) {
+		// A shared channel: consoles of every agency that keep it and
+		// still see it (dispatch_shared.go), never by agency alone.
+		s.mu.RLock()
+		n := s.fanOutDirToDispatchLocked(agencyID, channel, sender, opus)
+		s.mu.RUnlock()
+		return n
+	}
 	var frame []byte
 	sent := 0
 	s.mu.RLock()
@@ -116,6 +124,12 @@ type dispatchTX struct {
 	frames   int
 	keyedAt  time.Time
 	lastLogF int
+	// talkAs: on a bridge or shared channel, the agency this transmission
+	// goes out as, chosen on its first frame (talkCh) and re-checked, not
+	// re-chosen, on every later one. Reset at every key and unkey.
+	talkAs string
+	talkCh int
+	talkOK bool
 }
 
 // dispatchPTT keys or unkeys a console. With floor control on for its agency
@@ -140,6 +154,7 @@ func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
 	tx.mu.Lock()
 	wasKeyed := tx.keyed
 	tx.keyed = down
+	tx.talkOK = false
 	if down && !wasKeyed {
 		tx.frames = 0
 		tx.keyedAt = time.Now()
@@ -157,6 +172,24 @@ func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
 			deliverToDispatch(buildFloorDenied(channel, FloorDenyNoPermission, 0, ""), c.Addr)
 		}
 		return
+	}
+	// A shared channel: only one the console keeps and still sees, and
+	// only as an agency txRule lets talk there (dispatch_shared.go), with
+	// the phone's refusal text. The agency it talks as gets the channel's
+	// record so its audio reaches every other agency on it.
+	if down && !c.DispatchAllCall && isDirChannel(channel) {
+		s.mu.Lock()
+		why := s.consoleDirRefusalLocked(c)
+		if why == "" {
+			if _, ok := s.consoleTxTargetLocked(c); len(ok) > 0 {
+				s.ensureDirRecordLocked(ok[0], channel)
+			}
+		}
+		s.mu.Unlock()
+		if why != "" {
+			deliverToDispatch(buildFloorDenied(channel, FloorDenyNoPermission, 0, why), c.Addr)
+			return
+		}
 	}
 	// An LMR bridge or Zello channel the console's agency may not transmit
 	// on (who can transmit, tx_rule.go): refused the way a phone's PTT is.
@@ -203,6 +236,7 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 	if keyed {
 		tx.frames++
 	}
+	talkAs, talkCh, talkOK := tx.talkAs, tx.talkCh, tx.talkOK
 	tx.mu.Unlock()
 	if !keyed || len(opus) == 0 || len(opus) > 1500 {
 		return
@@ -217,8 +251,25 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 	var target *txTarget // the LMR bridge or Zello mapping this channel reaches
 	var targetAgencyName string
 	multiAgency := false
+	dirRefusal := ""
+	cached := false
 	if c != nil {
 		username, channel = c.Username, c.Channel
+		if !c.DispatchAllCall && isDirChannel(channel) && s.consoleDirLocked(c, channel) == nil {
+			// Checked per frame: a withdrawal stops it at once.
+			dirRefusal = dirNotReachedText
+		}
+		if !c.DispatchAllCall && isBridgeChannel(channel) && talkOK && talkCh == channel && dirRefusal == "" {
+			// Later frames of a burst: the agency chosen on the first frame,
+			// its permission re-checked (a policy change stops it at once).
+			if t := s.txTargetLocked(talkAs, channel); t != nil && consoleMayTalkAs(t, talkAs) {
+				cached, target, agencies = true, t, []string{talkAs}
+				targetAgencyName = s.agencyNameLocked(talkAs)
+				multiAgency = c.AgencyID == "" && c.DispatchTxAgency == "" && len(s.agencies) > 1
+			}
+		}
+	}
+	if c != nil && !cached && dirRefusal == "" {
 		agencies = s.consoleTxAgencies(c)
 		if c.DispatchAllCall {
 			allCall = s.allCallChannels(agencies)
@@ -237,15 +288,27 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 			if len(ok) > 0 {
 				agencies = ok[:1]
 				target = s.txTargetLocked(ok[0], channel) // that agency's mapping (Zello can differ per agency)
-				if a := s.agencies[ok[0]]; a != nil && a.Name != "" {
-					targetAgencyName = a.Name
-				} else {
-					targetAgencyName = ok[0]
+				targetAgencyName = s.agencyNameLocked(ok[0])
+				tx.mu.Lock()
+				if tx.keyed {
+					tx.talkAs, tx.talkCh, tx.talkOK = ok[0], channel, true
 				}
+				tx.mu.Unlock()
+			} else if isDirChannel(channel) {
+				dirRefusal = target.rule.refusalText(false)
 			}
+		} else if isDirChannel(channel) {
+			dirRefusal = dirNotReachedText
 		}
 	}
 	s.mu.RUnlock()
+	if dirRefusal != "" {
+		if s.lmrTxNote.note("console#"+key, time.Now()) {
+			log.Printf("Dispatch %q: may not transmit on shared channel %d: %s", username, channel, dirRefusal)
+			deliverToDispatch(buildFloorDenied(channel, FloorDenyNoPermission, 0, dirRefusal), c.Addr)
+		}
+		return
+	}
 	if target != nil && len(agencies) == 0 {
 		if s.lmrTxNote.note("console#"+key, time.Now()) {
 			log.Printf("Dispatch %q: may not transmit on %s ch %d (who can transmit: %s)",

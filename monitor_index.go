@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 R3 Systems
+
+package main
+
+// Always-listen index: which clients monitor which channel.
+//
+// relayAudioData used to find always-listen phones by walking every client
+// for every frame, once for the sender's agency and again for each partner
+// agency: with a channel shared with every agency that is agencies x clients
+// per frame. monIndex maps a channel number to the keys (in s.clients) of the
+// clients whose MonitoredChannels names it.
+//
+// One place changes MonitoredChannels: setMonitoredLocked. Entries are
+// checked when read (the client must still be in s.clients under that key and
+// still list the channel), so a client removed or replaced anywhere else
+// simply stops matching; nothing else needs to know the index exists.
+//
+// A server built without NewServer (most tests) has no index and keeps the
+// old scan, which gives the same recipients.
+
+import "log"
+
+// setMonitoredLocked replaces a client's always-listen list. key is its key
+// in s.clients. Caller holds s.mu for writing.
+func (s *Server) setMonitoredLocked(key string, c *Client, chans []int) {
+	if s.monIndex != nil {
+		for _, ch := range c.MonitoredChannels {
+			if set := s.monIndex[ch]; set != nil {
+				delete(set, key)
+				if len(set) == 0 {
+					delete(s.monIndex, ch)
+				}
+			}
+		}
+		for _, ch := range chans {
+			set := s.monIndex[ch]
+			if set == nil {
+				set = map[string]struct{}{}
+				s.monIndex[ch] = set
+			}
+			set[key] = struct{}{}
+		}
+	}
+	c.MonitoredChannels = chans
+}
+
+// monitorsOfLocked calls fn for every client monitoring ch, as the old scan
+// over s.clients did (that scan's own filters are the caller's). Caller holds
+// s.mu (read is enough).
+func (s *Server) monitorsOfLocked(ch int, fn func(c *Client)) {
+	if s.monIndex == nil {
+		for _, c := range s.clients {
+			if containsInt(c.MonitoredChannels, ch) {
+				fn(c)
+			}
+		}
+		return
+	}
+	for key := range s.monIndex[ch] {
+		if c := s.clients[key]; c != nil && containsInt(c.MonitoredChannels, ch) {
+			fn(c)
+		}
+	}
+}
+
+// dropClientLocked removes a client record from s.clients, clearing its
+// always-listen index entries first. Every removal goes through here so the
+// index never keeps a departed client. Caller holds s.mu for writing.
+func (s *Server) dropClientLocked(key string) {
+	if c := s.clients[key]; c != nil {
+		s.setMonitoredLocked(key, c, nil)
+	}
+	delete(s.clients, key)
+}
+
+// monitorableChannel: a number some channel kind can sit on (talkgroups,
+// the shared block and its extension, EMERGENCY, LMR, Zello, shared
+// channels). Nothing can ever carry audio on any other number, so dropping
+// those from an always-listen list changes no delivery.
+func monitorableChannel(ch int) bool {
+	return isTalkgroupChannel(ch) || isSharedChannel(ch) || ch == EmergencyChannel ||
+		isLMRChannel(ch) || isZelloChannel(ch) || isDirChannel(ch)
+}
+
+// handleMonitorChannelsLocked is the body of handleMonitorChannels: set the
+// list, and give the client's agency the record of each shared channel in it
+// that reaches the agency (dir_channels.go), so always-listen hears it.
+func (s *Server) handleMonitorChannelsLocked(key string, c *Client, chans []int) {
+	kept := chans[:0:0]
+	for _, ch := range chans {
+		if monitorableChannel(ch) && !containsInt(kept, ch) {
+			kept = append(kept, ch)
+		}
+	}
+	chans = kept
+	s.setMonitoredLocked(key, c, chans)
+	for _, ch := range chans {
+		if isDirChannel(ch) {
+			s.ensureDirRecordLocked(c.AgencyID, ch)
+		}
+	}
+	log.Printf("Client %q [%s] monitoring channels %v", c.Username, c.AgencyID, chans)
+}

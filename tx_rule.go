@@ -124,16 +124,31 @@ func txPolicyLabel(p string) string {
 // txTarget is the LMR bridge or Zello mapping that audio on one agency's
 // channel would reach.
 type txTarget struct {
-	kind string // "LMR" or "Zello"
+	kind string // "LMR", "Zello" or "Shared"
 	slot string // one-talker interlock key: per bridge, or per Zello mapping
 	name string // for logs
 	rule txRule
 	lmr  *LMRBridge
 	zb   *ZelloBridge
 	zIdx int // index into zb.Mappings
+	dir  *DirChannel
+	// guestsOK: the bridge or shared channel lets guests (guest-event
+	// agencies, invited accounts) transmit (AllowGuests).
+	guestsOK bool
 }
 
 func (t *txTarget) radio() bool { return t.kind == "LMR" }
+
+// what names the target's kind in logs.
+func (t *txTarget) what() string {
+	switch t.kind {
+	case "LMR":
+		return "LMR bridge"
+	case "Zello":
+		return "Zello channel"
+	}
+	return "shared channel"
+}
 
 // txTargetLocked returns what audio on (agencyID, channel) would reach, or
 // nil when the channel is neither an enabled LMR bridge nor an enabled Zello
@@ -146,7 +161,14 @@ func (s *Server) txTargetLocked(agencyID string, channel int) *txTarget {
 		if !b.servesAgency(agencyID) {
 			return nil
 		}
-		return &txTarget{kind: "LMR", slot: b.ID, name: b.displayName(), rule: b.txRule(), lmr: b}
+		return &txTarget{kind: "LMR", slot: b.ID, name: b.displayName(), rule: b.txRule(), lmr: b, guestsOK: b.AllowGuests}
+	}
+	if isDirChannel(channel) {
+		d := s.dirChannelForNumberLocked(channel)
+		if d == nil || !d.servesAgency(agencyID) {
+			return nil
+		}
+		return &txTarget{kind: "Shared", slot: "dir\x00" + d.ID, name: d.Name, rule: d.txRule(), dir: d, guestsOK: d.AllowGuests}
 	}
 	if !isZelloChannel(channel) {
 		return nil
@@ -160,15 +182,20 @@ func (s *Server) txTargetLocked(agencyID string, channel int) *txTarget {
 			m := &maps[i]
 			if m.MeshChannel == channel && m.servesAgency(agencyID) {
 				return &txTarget{kind: "Zello", slot: zelloSlot(b, m), name: m.ZelloChannel,
-					rule: zelloRule(b, m), zb: b, zIdx: i}
+					rule: zelloRule(b, m), zb: b, zIdx: i, guestsOK: b.AllowGuests}
 			}
 		}
 	}
 	return nil
 }
 
-// isBridgeChannel: a number an LMR bridge or Zello mapping can sit on.
-func isBridgeChannel(ch int) bool { return isLMRChannel(ch) || isZelloChannel(ch) }
+// isBridgeChannel: a number an LMR bridge, Zello mapping or shared
+// ("directory") channel can sit on: one with a transmit rule.
+func isBridgeChannel(ch int) bool { return isLMRChannel(ch) || isZelloChannel(ch) || isDirChannel(ch) }
+
+// dirNotReachedText is what a phone hears for a shared-channel number its
+// agency is not given (or that is disabled or gone): nothing else is told.
+const dirNotReachedText = "This channel is not available"
 
 // txRefusalLocked: is the client's channel an LMR bridge or Zello mapping it
 // reaches but may not transmit on? Returns the target and the text to show,
@@ -179,6 +206,10 @@ func (s *Server) txRefusalLocked(c *Client) (*txTarget, string) {
 		return nil, ""
 	}
 	t := s.txTargetLocked(c.AgencyID, c.Channel)
+	if t == nil && isDirChannel(c.Channel) {
+		// A shared-channel number this agency does not reach: nobody talks.
+		return &txTarget{kind: "Shared", name: itoa(c.Channel), rule: txRule{policy: txNone}}, dirNotReachedText
+	}
 	if t == nil || (t.lmr != nil && s.ownLMRBridge(c) == t.lmr) {
 		return nil, "" // the bridge's own gateway, on its own channel
 	}
@@ -216,7 +247,7 @@ func (s *Server) bridgeTalkAllowed(client *Client, now time.Time) bool {
 	if !ok && s.lmrTalkNote.note(id+"#"+t.slot, now) {
 		what := "this radio"
 		if !t.radio() {
-			what = "this Zello channel"
+			what = "this " + t.what()
 		}
 		log.Printf("%s ch %d [%s]: %q held off — %q is transmitting on %s",
 			t.kind, client.Channel, client.AgencyID, client.Username, holder, what)
@@ -246,20 +277,38 @@ func (s *Server) consoleTxTargetLocked(c *Client) (*txTarget, []string) {
 		if first == nil {
 			first = t
 		}
-		if t.rule.allows(a, "") {
+		if consoleMayTalkAs(t, a) {
 			ok = append(ok, a)
 		}
 	}
 	if first == nil {
 		return nil, nil
 	}
-	owner := first.rule.owner
+	sortTalkAgencies(ok, first.rule.owner)
+	return first, ok
+}
+
+// consoleMayTalkAs: may a console talk as agency a on target t? The rule at
+// agency level (grants to single accounts never count for a console), and a
+// guest-event agency only where the bridge or shared channel allows guests,
+// as for its phones (bridgeTxAllowed).
+func consoleMayTalkAs(t *txTarget, a string) bool {
+	return t.rule.allows(a, "") && (t.guestsOK || !isGuestAccount(nil, a))
+}
+
+// sortTalkAgencies orders the agencies a console may talk as: the owner
+// first, then agencies that are not guest events (a multi-agency console
+// never talks as a guest event while another agency may), then by id.
+func sortTalkAgencies(ok []string, owner string) {
 	sort.Slice(ok, func(i, j int) bool {
 		oi, oj := ok[i] == owner, ok[j] == owner
 		if oi != oj {
 			return oi
 		}
+		gi, gj := isGuestAccount(nil, ok[i]), isGuestAccount(nil, ok[j])
+		if gi != gj {
+			return gj
+		}
 		return ok[i] < ok[j]
 	})
-	return first, ok
 }

@@ -169,6 +169,68 @@
        && /Dispatch: Listen only: only the owning agency can transmit/.test(zCards[1].textContent)
        && !zCards[1].querySelector('.lmr-tx'), 'Zello recipient: read-only line, no leave on share-all');
 
+    // Shared channels, server admin.
+    navigateTo('shared-channels'); await wait(300);
+    const dCards = () => document.querySelectorAll('#dir-list .ma-patch-card');
+    ok(dCards().length === 2 && document.getElementById('dir-count').textContent === '2', 'shared channels listed: ' + dCards().length);
+    ok(document.getElementById('dir-list').innerHTML.indexOf('<b>1</b>') < 0, 'shared channel name escaped');
+    const dBox = (id) => document.querySelector('#dir-list .lmr-tx[data-bridge="' + id + '"][data-dir]');
+    ok(dBox('d1').querySelector('.lmr-tx-policy').value === 'none' && /Who can talk/.test(dBox('d1').textContent), 'listen-only shared channel shows Nobody');
+    ok(dBox('d2').querySelector('.lmr-tx-policy').value === 'everyone' && dBox('d2').querySelector('.lmr-tx-share-all').checked,
+       'open shared channel: everyone + every agency');
+    ok(/same name as another channel/.test(dCards()[1].textContent), 'duplicate name warned');
+    window.__dirBodies = [];
+    const dSel = dBox('d1').querySelector('.lmr-tx-policy');
+    dSel.value = 'everyone'; lmrTxPolicyChanged(dSel); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d1\/transmit \{"tx_policy":"everyone"\}/.test(window.__dirBodies.join(' | ')), 'shared channel talk PUT: ' + window.__dirBodies.join(' | '));
+    const dShare = dBox('d1').querySelector('.lmr-tx-share-all');
+    dShare.checked = true; lmrTxShareAll(dShare); await wait(300);
+    ok(/d1\/transmit \{"share_all":true\}/.test(window.__dirBodies.join(' | ')), 'share-all allowed with everyone talking on a shared channel');
+    document.getElementById('dir-search').value = 'south'; renderDirChannels();
+    ok(dCards().length === 1, 'search narrows the list');
+    document.getElementById('dir-search').value = '';
+    window.__dirBodies = [];
+    document.getElementById('dir-new-owner').value = 'fire';
+    document.getElementById('dir-bulk-lines').value = 'A, North\nB';
+    dirCreate(true); await wait(300);
+    ok(/POST \/api\/dir-channels\/bulk .*"lines":"A, North\\nB"/.test(window.__dirBodies.join(' | ')) && /"owner_agency_id":"fire"/.test(window.__dirBodies.join(' | ')),
+       'bulk create body: ' + window.__dirBodies.join(' | '));
+
+    // Channel images on shared channels: the owner's card has the control.
+    const dImg = dCards()[0].querySelector('.chimg img');
+    ok(dImg && dImg.getAttribute('src') === '/api/channel-image/ffeeddccbbaa99887766554433221100' && dImg.getAttribute('width') === '28'
+       && dCards()[0].querySelector('.chimg .btn-action'), 'shared channel card: thumbnail and Upload');
+
+    // Channel images on the Channels page.
+    navigateTo('channels'); await wait(300);
+    const chRows = [...document.querySelectorAll('#channels-agencies .chn-row')];
+    ok(chRows.length === 3, 'channel rows: ' + chRows.length);
+    const thumb = (r) => r.querySelector('.chimg img');
+    ok(thumb(chRows[0]) && thumb(chRows[0]).getAttribute('src') === '/api/channel-image/' + window.__imgId && !thumb(chRows[0]).classList.contains('chimg-fallback')
+       && /Remove/.test(chRows[0].textContent), 'own image: thumbnail + Upload + Remove');
+    ok(thumb(chRows[1]) && thumb(chRows[1]).classList.contains('chimg-fallback') && !/Remove/.test(chRows[1].textContent), 'no own image: the agency logo, faint, no Remove');
+    ok(!document.querySelector('#channels-agencies img[src="x"]') && window.__xss2 === undefined && thumb(chRows[2]).classList.contains('chimg-fallback'),
+       'a malformed image id is never put in the page');
+    ok(document.querySelector('#channels-agencies .chn-logo .chimg img'), 'agency logo control in the header');
+    ok(![...document.querySelectorAll('#channels-agencies .btn-action')].some(b => /[\u{1F300}-\u{1FAFF}]/u.test(b.textContent)), 'no emoji on the controls');
+    // Remove sends the target.
+    window.__imgForms = [];
+    chRows[0].querySelector('.btn-action.delete').click(); await wait(100);
+    ok(window.__imgForms.length === 1 && window.__imgForms[0].kind === 'talkgroup' && window.__imgForms[0].channel === 0 && window.__imgForms[0].agency_id === 'fire',
+       'Remove posts the talkgroup target: ' + JSON.stringify(window.__imgForms));
+    // Upload: the file picker's file goes as multipart with the target.
+    const realCreate = document.createElement.bind(document);
+    let picker = null;
+    document.createElement = (tag) => { const el = realCreate(tag); if (tag === 'input') { picker = el; el.click = () => {}; } return el; };
+    chRows[1].querySelector('.btn-action').click();
+    document.createElement = realCreate;
+    const file = new File([new Uint8Array([137, 80, 78, 71])], 'shield.png', { type: 'image/png' });
+    Object.defineProperty(picker, 'files', { value: [file] });
+    window.__imgForms = [];
+    picker.onchange(); await wait(200);
+    const f = window.__imgForms[0] || {};
+    ok(f.kind === 'talkgroup' && f.channel === '1' && f.agency_id === 'fire' && f.image === 'file:shield.png', 'Upload sends multipart with the target: ' + JSON.stringify(f));
+
     // Mutual aid, super admin: the same list pattern.
     navigateTo('mutual-aid'); await wait(200);
     const maCards = () => document.querySelectorAll('#ma-patches .ma-patch-existing').length;

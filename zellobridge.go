@@ -128,6 +128,9 @@ type ZelloMapping struct {
 	TxAgencies []string `json:"tx_agencies,omitempty"`
 	TxUsers    []string `json:"tx_users,omitempty"`
 	ShareAll   bool     `json:"share_all,omitempty"`
+	// Image: its own channel image (stored hash, channel_images.go); kept
+	// across a remap like the transmit settings.
+	Image string `json:"image,omitempty"`
 
 	// per-mapping outbound stream state (Mesh -> Zello for THIS zello channel)
 	outStreamID int64 `json:"-"`
@@ -135,17 +138,42 @@ type ZelloMapping struct {
 	outLastSend int64 `json:"-"`
 }
 
-// mappings returns the effective mapping list, migrating a legacy single
-// ZelloChannel/MeshChannel into Mappings on first use and backfilling each
-// mapping's AgencyID from the bridge default when unset (so old bridges keep
-// working and every mapping always has a concrete agency).
-func (b *ZelloBridge) effectiveMappings() []ZelloMapping {
+// normalizeMappings migrates a legacy single ZelloChannel/MeshChannel into
+// Mappings and backfills each mapping's AgencyID from the bridge default
+// when unset (so old bridges keep working and every mapping always has a
+// concrete agency). It WRITES the bridge: caller holds s.mu for writing. It
+// runs at load and in syncZelloChannelsLocked, which every change of a
+// bridge's mappings or defaults calls.
+func (b *ZelloBridge) normalizeMappings() []ZelloMapping {
 	if len(b.Mappings) == 0 && b.ZelloChannel != "" {
 		b.Mappings = []ZelloMapping{{ZelloChannel: b.ZelloChannel, MeshChannel: b.MeshChannel, AgencyID: b.AgencyID}}
 	}
 	for i := range b.Mappings {
 		if b.Mappings[i].AgencyID == "" {
 			b.Mappings[i].AgencyID = b.AgencyID
+		}
+	}
+	return b.Mappings
+}
+
+// effectiveMappings is the mapping list for readers: it never writes (it is
+// called under s.mu read locks on the audio and catalog paths). For a
+// normalized bridge, the normal case, it is b.Mappings itself, so a writer
+// holding s.mu for writing may change entries through it. A bridge not yet
+// normalized gets a computed copy.
+func (b *ZelloBridge) effectiveMappings() []ZelloMapping {
+	if len(b.Mappings) == 0 && b.ZelloChannel != "" {
+		return []ZelloMapping{{ZelloChannel: b.ZelloChannel, MeshChannel: b.MeshChannel, AgencyID: b.AgencyID}}
+	}
+	for i := range b.Mappings {
+		if b.Mappings[i].AgencyID == "" {
+			out := append([]ZelloMapping(nil), b.Mappings...)
+			for j := range out {
+				if out[j].AgencyID == "" {
+					out[j].AgencyID = b.AgencyID
+				}
+			}
+			return out
 		}
 	}
 	return b.Mappings
@@ -272,6 +300,7 @@ func (s *Server) loadZelloBridges() {
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Printf("Warning: failed to open zello bridges file: %v", err)
+			s.noteLoadFailure("Zello bridges")
 		}
 		return
 	}
@@ -280,6 +309,7 @@ func (s *Server) loadZelloBridges() {
 	var bridges []*ZelloBridge
 	if err := json.NewDecoder(file).Decode(&bridges); err != nil {
 		log.Printf("Warning: failed to decode zello bridges: %v", err)
+		s.noteLoadFailure("Zello bridges")
 		return
 	}
 	s.mu.Lock()
@@ -292,7 +322,7 @@ func (s *Server) loadZelloBridges() {
 		if b.OwnerAgencyID == "" && b.AgencyID != "" {
 			b.OwnerAgencyID = b.AgencyID
 		}
-		b.effectiveMappings() // migrate a legacy single mapping before checking it
+		b.normalizeMappings() // migrate a legacy single mapping before checking it
 		normalizeZelloTxOnLoad(b)
 		s.zelloBridges[b.ID] = b
 	}
@@ -305,6 +335,7 @@ func (s *Server) loadZelloBridges() {
 
 // saveZelloBridges persists all bridges. Caller must NOT hold s.mu (it RLocks).
 func (s *Server) saveZelloBridges() error {
+	s.catalogChanged() // catalogs are built from this (catalog.go)
 	path := s.config.ZelloBridgesFile
 	if path == "" {
 		path = "zello_bridges.json"
@@ -322,6 +353,7 @@ func (s *Server) saveZelloBridges() error {
 
 // saveZelloBridgesLocked is saveZelloBridges for callers already holding s.mu.
 func (s *Server) saveZelloBridgesLocked() error {
+	s.catalogChanged() // catalogs are built from this (catalog.go)
 	path := s.config.ZelloBridgesFile
 	if path == "" {
 		path = "zello_bridges.json"
@@ -1524,6 +1556,7 @@ func (s *Server) handleMapZelloBridge(w http.ResponseWriter, r *http.Request) {
 		}
 		if hadPrev {
 			nm.TxPolicy, nm.TxAgencies, nm.TxUsers, nm.ShareAll = prev.TxPolicy, prev.TxAgencies, prev.TxUsers, prev.ShareAll
+			nm.Image = prev.Image
 		}
 		clean = append(clean, nm)
 	}

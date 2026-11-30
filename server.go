@@ -16,7 +16,9 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +45,13 @@ type Client struct {
 	// EmergencyAware: the client knows the EMERGENCY channel
 	// (HeartbeatFlagEmergencyChannel), so its audio arrives channel-tagged.
 	EmergencyAware bool
+	// CatalogAware: the client declared the catalog capability
+	// (HeartbeatFlagCatalog): it may be sent catalog packets and is told when
+	// a shared channel it uses goes away (catalog.go). Older clients never are.
+	CatalogAware bool
+	// ImagesAware: the client declared HeartbeatFlagImages: it may be sent
+	// image ids in catalog entries and IMAGES_CHANGED (channel_images.go).
+	ImagesAware bool
 	// lastPing: when the server last sent this low-power client a keepalive.
 	lastPing time.Time
 	// MonitoredChannels: extra channels this client always LISTENS to (mutual-aid
@@ -56,6 +65,13 @@ type Client struct {
 	DispatchTxAgency string
 	DispatchMonitor  map[string]bool
 	DispatchAllCall  bool // transmit to every talkgroup of the TX agency
+	// DispatchDir: the shared channels the console keeps (number -> channel
+	// id), checked against what it may still see at every use
+	// (dispatch_shared.go).
+	DispatchDir map[int]string
+	// dispatchMonDir: the shared-channel numbers among DispatchMonitor
+	// (setConsoleMonitorLocked), for the per-frame check.
+	dispatchMonDir map[int]bool
 	// SentText: the unit has sent dispatch a text (0x30), so it receives them.
 	SentText bool
 }
@@ -94,11 +110,16 @@ const (
 )
 
 type Agency struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	CreatedAt   string `json:"created_at"`
-	MaxUsers    int    `json:"max_users"`
-	MaxChannels int    `json:"max_channels"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	CreatedAt string `json:"created_at"`
+	MaxUsers  int    `json:"max_users"`
+	// Channel images (channel_images.go): stored image hashes (SHA-256, hex)
+	// of the agency's default logo and of its talkgroups (0-based). The map
+	// is replaced, never changed in place.
+	Logo          string         `json:"logo,omitempty"`
+	ChannelImages map[int]string `json:"channel_images,omitempty"`
+	MaxChannels   int            `json:"max_channels"`
 
 	// Discoverable opts this agency into the server-wide directory: every other
 	// agency admin can see its NAME and send it a mutual-aid request. Nothing
@@ -263,6 +284,23 @@ type DispatchConn struct {
 	Send chan []byte // buffered channel for outbound binary frames
 	Text chan []byte // JSON messages (activity, emergencies) — dispatch_command.go
 	tx   dispatchTX  // transmit (PTT) state, dispatch_audio.go
+	// token: the web session it was opened with; done closes it (end):
+	// opened again in another tab, or the session was revoked.
+	token    string
+	done     chan struct{}
+	doneOnce sync.Once
+	doneWhy  string
+}
+
+// end asks the connection to close, telling the browser why ("superseded":
+// opened in another tab or window; "session": signed out or changed).
+func (dc *DispatchConn) end(why string) {
+	dc.doneOnce.Do(func() {
+		dc.doneWhy = why
+		if dc.done != nil {
+			close(dc.done)
+		}
+	})
 }
 
 // EnrollmentToken is a temporary token that can be used in place of a password
@@ -343,7 +381,7 @@ type Server struct {
 	lmrTxNote        noteGate         // "told once per burst" for policy refusals
 	lmrTalk          lmrTalkInterlock // current talker per bridge
 	lmrTalkNote      noteGate         // "told once per burst" for interlock refusals
-	bridgeTextNote   noteGate         // "told once a minute" for refused bridge-channel text
+	bridgeTextNote   noteGate         // "told once a minute" for refused bridge- and shared-channel text
 	lmrEmergMu       sync.Mutex
 	lmrEmergWithheld map[string]time.Time // agency+unit -> emergency already logged as withheld
 	// Secure protocol (secure.go): the server's identity key, live sessions,
@@ -364,6 +402,13 @@ type Server struct {
 	emergMu           sync.Mutex
 	emergCalls        map[string]map[string]*emergencyCall                         // agency -> user -> active emergency (emergency_channel.go)
 	lmrBridges        map[string]*LMRBridge                                        // bridgeID -> LMR/VHF radio bridge
+	dirChannels       map[string]*DirChannel                                       // ID -> shared ("directory") channel (dir_channels.go)
+	dirByNumber       map[int]*DirChannel                                          // number -> shared channel
+	dirRetired        []dirRetired                                                 // numbers of deleted shared channels, never reused
+	monIndex          map[int]map[string]struct{}                                  // channel -> client keys monitoring it (monitor_index.go); nil = scan
+	catalog           catalogState                                                 // catalog version and change notices (catalog.go)
+	images            imageStore                                                   // channel images (channel_images.go)
+	relayBursts       relayBurstLog                                                // one log line per talk burst (relay_log.go)
 	mutualAidRequests map[string]*MutualAidRequest                                 // requestID -> agency-to-agency ask
 	zelloBridges      map[string]*ZelloBridge                                      // bridgeID -> Zello Work channel bridge
 	ssrcToUser        map[uint32]string                                            // RTP SSRC -> username (MCX Step 1)
@@ -376,6 +421,8 @@ type Server struct {
 	testRelaySink     func(key string, channel int, user string, audioData []byte) // test-only: capture replayed audio
 	testFloorUserSink func(user string, data []byte)                               // test-only: capture per-user floor packets
 	testZelloSendSink func(b *ZelloBridge, idx int, src *Client, opus []byte)      // test-only: what would be sent to Zello (zellobridge.go)
+	testPacketHook    func(data []byte)                                            // test-only: runs before a plain packet is parsed
+	packetPanics      sync.Map                                                     // packet type -> logged once (recoverPacket)
 	autoFloorMu       sync.Mutex
 	autoFloorLast     map[string]time.Time // gateway username -> last automatic floor request
 	pausedGateways    sync.Map             // userKey of a disabled LMR bridge\'s gateway: relay nothing to it (lock-free, read per packet)
@@ -742,7 +789,7 @@ func formatBytes(b int64) string {
 
 // channelKey builds the map key for agency-scoped channels.
 func channelKey(agencyID string, channelNum int) string {
-	return fmt.Sprintf("%s:%d", agencyID, channelNum)
+	return agencyID + ":" + strconv.Itoa(channelNum) // as "%s:%d", without fmt (per-frame path)
 }
 
 // userKey builds the map key for agency-scoped users: "agencyID:username".
@@ -799,6 +846,9 @@ func NewServer(config *Config, configFile string) *Server {
 		webSessions:       make(map[string]*WebSession),
 		mutualAidLinks:    make(map[string]*MutualAidLink),
 		lmrBridges:        make(map[string]*LMRBridge),
+		dirChannels:       make(map[string]*DirChannel),
+		dirByNumber:       make(map[int]*DirChannel),
+		monIndex:          make(map[int]map[string]struct{}),
 		mutualAidRequests: make(map[string]*MutualAidRequest),
 		zelloBridges:      make(map[string]*ZelloBridge),
 		ssrcToUser:        make(map[uint32]string),
@@ -813,22 +863,11 @@ func NewServer(config *Config, configFile string) *Server {
 	s.activityLog.Load()
 	s.networkTimeSeries = NewNetworkTimeSeries()
 
-	s.loadAgencies()
 	s.loadLastChannels()
-	s.loadUsers()
 	if err := s.loadOrCreateIdentity(); err != nil {
 		log.Printf("WARNING: secure protocol disabled: %v", err)
 	}
-	s.loadWebAdmins()
-	s.loadMutualAid()
-	s.loadLMRBridges()
-	s.loadMutualAidRequests()
-	s.loadGuestEvents()
-	s.loadZelloBridges()
-	s.loadMapLayers()
-
-	// Migrate to agency model if needed (creates default agency, backfills users/admins)
-	s.migrateToAgencies()
+	s.loadStores()
 
 	// Ensure channels exist for all agencies
 	for agencyID := range s.agencies {
@@ -850,6 +889,8 @@ func NewServer(config *Config, configFile string) *Server {
 				s.floor.Tick()
 				s.groupMgr.Tick()
 				s.emergencyTick()
+				s.catalogTick()
+				s.imagesTick()
 			}
 		}
 	}()
@@ -1060,6 +1101,10 @@ func (s *Server) handlePacket(data []byte, addr *net.UDPAddr) {
 	if len(data) == 0 {
 		return
 	}
+	// Every packet, plain or inside a secure session, passes here: a panic
+	// in any handler is logged (once per packet type) and the server keeps
+	// serving, instead of one bad packet stopping it for everyone.
+	defer s.recoverPacket(data[0], addr)
 	if data[0] >= PacketTypeSecHello && data[0] <= PacketTypeSecRetry {
 		s.handleSecurePacket(data, addr) // secure.go
 		return
@@ -1076,6 +1121,9 @@ func (s *Server) handlePacket(data []byte, addr *net.UDPAddr) {
 // handlePlainPacket dispatches one MeshRelay packet: straight off the wire in
 // the old protocol, or after decryption in the secure one.
 func (s *Server) handlePlainPacket(data []byte, addr *net.UDPAddr) {
+	if s.testPacketHook != nil {
+		s.testPacketHook(data)
+	}
 	packetType, payload, err := ParsePacket(data)
 	if err != nil {
 		log.Printf("Error parsing packet from %s: %v", addr, err)
@@ -1129,6 +1177,12 @@ func (s *Server) handlePlainPacket(data []byte, addr *net.UDPAddr) {
 		s.handleAuthChallengeRequest(payload.(*AuthChallengeRequestPacket), addr)
 	case PacketTypeKeyJoinRequest, PacketTypeKeyJoinResponse, PacketTypeKeyAnnounce:
 		s.relayRawPacket(data, addr)
+	case PacketTypeCatalogRequest:
+		s.handleCatalogRequest(payload.(*CatalogRequest), addr) // catalog.go
+	case PacketTypeImageTableRequest:
+		s.handleImageTableRequest(payload.(*ImageTableRequest), addr) // channel_images.go
+	case PacketTypeImageRequest:
+		s.handleImageRequest(payload.(*ImageRequest), addr)
 	}
 }
 
@@ -1138,11 +1192,10 @@ func (s *Server) handleMonitorChannels(pkt *MonitorChannelsPacket, addr *net.UDP
 		return
 	}
 	s.mu.Lock()
-	for _, c := range s.clients {
+	for key, c := range s.clients {
 		if c.Addr.String() == addr.String() {
-			c.MonitoredChannels = pkt.Channels
+			s.handleMonitorChannelsLocked(key, c, pkt.Channels) // monitor_index.go
 			s.mu.Unlock()
-			log.Printf("Client %q [%s] monitoring channels %v", c.Username, c.AgencyID, pkt.Channels)
 			return
 		}
 	}
@@ -1272,32 +1325,41 @@ func (s *Server) relayDeferred(key string, channelNum int, user string, packet *
 	}
 	s.mu.RUnlock()
 	if client == nil {
+		if isBridgeChannel(channelNum) {
+			// Nobody to check the transmit rule for: on a channel with one
+			// (a radio, Zello, a shared channel) a queued frame from a
+			// talker who has left is dropped, never replayed under a
+			// same-named account's grant.
+			return
+		}
 		client = &Client{Username: user, AgencyID: agency, Channel: channelNum}
 	}
-	// The replay is when a queued frame really keys an LMR radio or goes
-	// into Zello, so the transmit policy (it may have changed since the frame
-	// was recorded) and the one-talker interlock apply now (tx_rule.go). Both
-	// the recorded channel and the channel the relay will use are checked.
-	for _, ch := range []int{channelNum, client.Channel} {
-		if !isBridgeChannel(ch) {
-			continue
-		}
-		cl := *client
-		cl.Channel = ch
-		s.mu.RLock()
-		_, refused := s.txRefusalLocked(&cl)
-		s.mu.RUnlock()
-		if refused != "" {
-			if s.lmrTxNote.note("replay#"+key+"#"+user, time.Now()) {
-				log.Printf("Bridged ch %d [%s]: queued audio from %q not replayed — not allowed to transmit there", ch, agency, user)
+	// Always the channel it was queued on, never the one the talker is on
+	// now (it used to follow a phone or console that had switched channel).
+	client.Channel = channelNum
+	// The replay is when a queued frame really keys an LMR radio, goes into
+	// Zello or reaches other agencies on a shared channel, so the transmit
+	// rule (it may have changed since the frame was recorded) and the
+	// one-talker interlock apply now (tx_rule.go): a console's rule for a
+	// console, a phone's for a phone.
+	if isBridgeChannel(channelNum) {
+		if isConsoleAddr(client.Addr) {
+			if !s.consoleReplayAllowed(client, key) {
+				return
 			}
-			return
-		}
-		if !s.bridgeTalkAllowed(&cl, time.Now()) {
-			return
-		}
-		if ch == client.Channel {
-			break // the same channel: checked once
+		} else {
+			s.mu.RLock()
+			_, refused := s.txRefusalLocked(client)
+			s.mu.RUnlock()
+			if refused != "" {
+				if s.lmrTxNote.note("replay#"+key+"#"+user, time.Now()) {
+					log.Printf("Bridged ch %d [%s]: queued audio from %q not replayed — not allowed to transmit there", channelNum, agency, user)
+				}
+				return
+			}
+			if !s.bridgeTalkAllowed(client, time.Now()) {
+				return
+			}
 		}
 	}
 	s.relayAudioData(client, packet, audioData)
@@ -1374,15 +1436,16 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 	// heard regardless of the client's active channel.
 	s.mu.RLock()
 	emergency := client.Channel == EmergencyChannel
-	for _, mc := range s.clients {
-		if mc.AgencyID != client.AgencyID || mc.Username == client.Username || s.gatewayPaused(mc) {
-			continue
-		}
-		if sentTo[mc.Addr.String()] {
-			continue // already got it as an active-channel member
-		}
-		if emergency {
-			// Everyone in the agency always hears the EMERGENCY channel.
+	if emergency {
+		// Everyone in the agency always hears the EMERGENCY channel, so this
+		// pass walks the agency, not the always-listen index.
+		for _, mc := range s.clients {
+			if mc.AgencyID != client.AgencyID || mc.Username == client.Username || s.gatewayPaused(mc) {
+				continue
+			}
+			if sentTo[mc.Addr.String()] {
+				continue // already got it as an active-channel member
+			}
 			// Apps that don't know it get it untagged, so it still plays.
 			if s.emergencyListener(mc) {
 				if mc.EmergencyAware {
@@ -1393,16 +1456,21 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 				sentTo[mc.Addr.String()] = true
 				relayCount++
 			}
-			continue
 		}
-		for _, ch := range mc.MonitoredChannels {
-			if ch == client.Channel {
-				s.sendPacket(monitorAudioData(), mc.Addr)
-				sentTo[mc.Addr.String()] = true
-				relayCount++
-				break
+	} else {
+		// Always-listen phones of this agency, from the index
+		// (monitor_index.go) rather than a walk over every client.
+		s.monitorsOfLocked(client.Channel, func(mc *Client) {
+			if mc.AgencyID != client.AgencyID || mc.Username == client.Username || s.gatewayPaused(mc) {
+				return
 			}
-		}
+			if sentTo[mc.Addr.String()] {
+				return // already got it as an active-channel member
+			}
+			s.sendPacket(monitorAudioData(), mc.Addr)
+			sentTo[mc.Addr.String()] = true
+			relayCount++
+		})
 	}
 	s.mu.RUnlock()
 
@@ -1449,59 +1517,48 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 		s.mu.RUnlock()
 	}
 
-	// Mutual aid partners (looked up above) — also relay to partner agencies' same channel
-	if len(partners) > 0 {
-		log.Printf("Audio mutual aid: %q [%s] ch %d has partners %v", packet.Username, client.AgencyID, client.Channel, partners)
-	}
+	// Mutual aid partners (looked up above) — also relay to partner agencies'
+	// same channel. Partner monitors come from the always-listen index, once
+	// for all partners, filtered by agency exactly as the per-partner walk
+	// over every client did (an agency's clients are disjoint from another's,
+	// so doing them together changes no recipient).
+	partnerSet := make(map[string]bool, len(partners))
 	for _, partnerAgency := range partners {
 		partnerKey := channelKey(partnerAgency, client.Channel)
 		partnerChannel := partnerChannels[partnerKey]
 		if partnerChannel != nil {
 			partnerChannel.mu.RLock()
-			partnerCount := 0
 			for _, otherClient := range partnerChannel.Clients {
 				if sentTo[otherClient.Addr.String()] || s.gatewayPaused(otherClient) {
 					continue // already received it
 				}
 				s.sendPacket(audioData, otherClient.Addr)
 				sentTo[otherClient.Addr.String()] = true
-				partnerCount++
 				relayCount++
 			}
 			partnerChannel.mu.RUnlock()
-			log.Printf("Audio mutual aid: relayed to %d clients in %s", partnerCount, partnerKey)
-		} else {
-			log.Printf("Audio mutual aid: channel %s NOT FOUND", partnerKey)
 		}
-
+		partnerSet[partnerAgency] = true
+	}
+	if len(partnerSet) > 0 {
 		// Mutual aid is inherently CROSS-agency, so the same-agency monitor
 		// fan-out above never reaches the partner side. Deliver to partner-agency
 		// clients who MONITOR this channel but aren't tuned to it — otherwise
 		// always-listen on a mutual-aid channel hears nothing from the partner.
-		monitorCount := 0
 		s.mu.RLock()
-		for _, mc := range s.clients {
-			if mc.AgencyID != partnerAgency || sentTo[mc.Addr.String()] {
-				continue
+		s.monitorsOfLocked(client.Channel, func(mc *Client) {
+			if !partnerSet[mc.AgencyID] || sentTo[mc.Addr.String()] {
+				return
 			}
-			for _, ch := range mc.MonitoredChannels {
-				if ch == client.Channel {
-					s.sendPacket(monitorAudioData(), mc.Addr)
-					sentTo[mc.Addr.String()] = true
-					monitorCount++
-					relayCount++
-					break
-				}
-			}
-		}
+			s.sendPacket(monitorAudioData(), mc.Addr)
+			sentTo[mc.Addr.String()] = true
+			relayCount++
+		})
 		s.mu.RUnlock()
-		if monitorCount > 0 {
-			log.Printf("Audio mutual aid: relayed to %d monitor(s) in %s", monitorCount, partnerAgency)
-		}
 	}
 
-	log.Printf("Relayed audio from %q [%s] to %d clients in channel %d (%d bytes)",
-		packet.Username, client.AgencyID, relayCount, client.Channel, len(packet.AudioData))
+	// One log line per talk burst, not per frame (relay_log.go).
+	s.noteRelayBurst(client, packet.Username, relayCount, len(partners))
 
 	// Forward to a Zello bridge on this channel (Opus passthrough).
 	s.forwardMeshAudioToZello(client, packet.Username, packet.Codec, packet.AudioData)
@@ -1619,15 +1676,23 @@ func (s *Server) handleTextPacket(packet *TextMessagePacket, addr *net.UDPAddr) 
 		return
 	}
 
-	// An LMR or Zello bridge channel: text follows who may transmit there,
-	// as audio does (tx_rule.go), so a listen-only phone cannot post to
-	// every agency the bridge reaches. Not the one-talker interlock, and not
-	// a unit in emergency. The sender is told, at most once a minute per
-	// channel.
-	if _, why := s.txRefusalLocked(client); why != "" && !s.emergencyActiveFor(agencyID, client.Username) {
+	// An LMR bridge, Zello or shared ("directory") channel: text follows
+	// who may transmit there, as audio does (tx_rule.go), so a listen-only
+	// phone cannot post to every agency the channel reaches. Not the
+	// one-talker interlock. On a bridge channel a unit in emergency is not
+	// held back; on a shared channel the guest rule applies too and an
+	// emergency does not override a deny (dirTextRefusalLocked). The sender
+	// is told, at most once a minute per channel.
+	why, what := "", "bridge"
+	if isDirChannel(chNum) {
+		why, what = s.dirTextRefusalLocked(client), "shared"
+	} else if _, w := s.txRefusalLocked(client); w != "" && !s.emergencyActiveFor(agencyID, client.Username) {
+		why = w
+	}
+	if why != "" {
 		s.mu.Unlock()
 		if s.bridgeTextNote.noteEvery(userKey(agencyID, client.Username)+"#"+itoa(chNum), time.Now(), time.Minute) {
-			log.Printf("Text from %q [%s] on bridge channel %d refused: %s", packet.Sender, agencyID, chNum, why)
+			log.Printf("Text from %q [%s] on %s channel %d refused: %s", packet.Sender, agencyID, what, chNum, why)
 			s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: packet.Sender,
 				Content: "Your message was not sent: " + why + ".", Timestamp: time.Now().UnixMilli()}), addr)
 		}
@@ -1722,6 +1787,8 @@ func (s *Server) handleHeartbeat(packet *HeartbeatPacket, addr *net.UDPAddr) {
 	client.LastHeartbeat = time.Now()
 	client.LowPower = lowPower
 	client.EmergencyAware = packet.Flags&HeartbeatFlagEmergencyChannel != 0
+	client.CatalogAware = packet.Flags&HeartbeatFlagCatalog != 0
+	client.ImagesAware = packet.Flags&HeartbeatFlagImages != 0
 	agencyID, chNum, username := client.AgencyID, client.Channel, client.Username
 
 	// Everyone the heartbeat is relayed to, collected under the locks: the
@@ -1745,8 +1812,8 @@ func (s *Server) handleHeartbeat(packet *HeartbeatPacket, addr *net.UDPAddr) {
 	channel.mu.RUnlock()
 	// Mutual aid partners — also relay heartbeat to partner agencies' same
 	// channel. Presence crosses agencies only where they are linked on
-	// purpose (presencePartnersLocked): on an LMR bridge only between
-	// agencies on its explicit list.
+	// purpose (presencePartnersLocked): never on a shared channel, and on an
+	// LMR bridge only between agencies on its explicit list.
 	for _, partnerAgency := range s.presencePartnersLocked(agencyID, chNum) {
 		if partnerChannel := s.channels[channelKey(partnerAgency, chNum)]; partnerChannel != nil {
 			partnerChannel.mu.RLock()
@@ -1916,6 +1983,12 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		s.ensureSharedExtChannelLocked(agencyID, packet.Channel)
 		channel = s.channels[key]
 	}
+	if channel == nil && isDirChannel(packet.Channel) && s.ensureDirRecordLocked(agencyID, packet.Channel) {
+		// A shared channel this agency reaches: its record is made on first
+		// use (dir_channels.go). An agency it does not reach gets none, so
+		// the phone hears nothing and its audio goes nowhere.
+		channel = s.channels[key]
+	}
 	if channel != nil {
 		channel.mu.Lock()
 		channel.Clients[ck] = client
@@ -2028,7 +2101,7 @@ func (s *Server) removeClient(client *Client) {
 	}
 
 	// Remove from clients map
-	delete(s.clients, ck)
+	s.dropClientLocked(ck)
 	log.Printf("Client %q [%s] left channel %d", client.Username, client.AgencyID, client.Channel)
 	s.activityLog.Add("client_disconnect", client.Username, fmt.Sprintf("Left channel %d", client.Channel), client.AgencyID)
 }
@@ -3551,6 +3624,7 @@ func (s *Server) loadAgencies() {
 			return
 		}
 		log.Printf("Error loading agencies file: %v", err)
+		s.noteLoadFailure("agencies")
 		return
 	}
 	defer file.Close()
@@ -3558,6 +3632,7 @@ func (s *Server) loadAgencies() {
 	var agencies []*Agency
 	if err := json.NewDecoder(file).Decode(&agencies); err != nil {
 		log.Printf("Error parsing agencies file: %v", err)
+		s.noteLoadFailure("agencies")
 		return
 	}
 
@@ -3571,12 +3646,35 @@ func (s *Server) loadAgencies() {
 }
 
 func (s *Server) saveAgencies() error {
+	s.catalogChanged() // catalogs are built from this (catalog.go)
 	agencies := make([]*Agency, 0, len(s.agencies))
 	for _, agency := range s.agencies {
 		agencies = append(agencies, agency)
 	}
 
 	return writeJSONFileAtomic(s.config.AgenciesFile, agencies)
+}
+
+// loadStores loads every data store, runs the agency migration, and only
+// then cleans up the channel images nothing refers to: before, the clean-up
+// ran before the Zello bridges were loaded and deleted every Zello channel
+// image at each start (channel_images.go startupGCImages).
+func (s *Server) loadStores() {
+	s.loadAgencies()
+	s.loadUsers()
+	s.loadWebAdmins()
+	s.loadMutualAid()
+	s.loadLMRBridges()
+	s.loadDirChannels()
+	s.loadMutualAidRequests()
+	s.loadGuestEvents()
+	s.loadZelloBridges()
+	s.loadMapLayers()
+
+	// Migrate to agency model if needed (creates default agency, backfills users/admins)
+	s.migrateToAgencies()
+	// Every store that refers to channel images is loaded now.
+	s.startupGCImages()
 }
 
 // migrateToAgencies runs once if no agencies exist, creating a "default" agency
@@ -3797,6 +3895,7 @@ func (s *Server) loadMutualAid() {
 }
 
 func (s *Server) saveMutualAid() error {
+	s.catalogChanged() // catalogs are built from this (catalog.go)
 	links := make([]*MutualAidLink, 0, len(s.mutualAidLinks))
 	for _, link := range s.mutualAidLinks {
 		links = append(links, link)
@@ -3818,6 +3917,12 @@ func (s *Server) saveMutualAid() error {
 func (s *Server) getMutualAidPartners(agencyID string, channel int) []string {
 	if p := s.getLMRPartners(agencyID, channel); len(p) > 0 {
 		return p
+	}
+	// Shared ("directory") channels: the other agencies that have a record
+	// for the number (dir_channels.go). Their numbers are their own block,
+	// so no link below can share one.
+	if isDirChannel(channel) {
+		return s.dirPartnersLocked(agencyID, channel)
 	}
 	for _, link := range s.mutualAidLinks {
 		if !link.Active {
@@ -3853,6 +3958,9 @@ func (s *Server) getMutualAidPartners(agencyID string, channel int) []string {
 // names the phone) is relayed to. Audio goes to every getMutualAidPartners
 // agency; presence does not:
 //
+//   - a shared ("directory") channel relays none across agencies: with every
+//     agency on it that was every agency's callsigns to every other agency,
+//     and N squared packets, while sharing must never merge rosters;
 //   - an LMR bridge relays only among the agencies on its explicit list, and
 //     only when the sender's agency is on it; an agency reached only because
 //     the bridge is shared with every agency gets and gives no presence;
@@ -3861,6 +3969,9 @@ func (s *Server) getMutualAidPartners(agencyID string, channel int) []string {
 //
 // Zello channels never had cross-agency partners. Caller holds s.mu.
 func (s *Server) presencePartnersLocked(agencyID string, channel int) []string {
+	if isDirChannel(channel) {
+		return nil
+	}
 	if b := s.lmrBridgeForChannel(channel); b != nil {
 		if !b.listsAgency(agencyID) {
 			return nil
@@ -4464,5 +4575,19 @@ func (s *Server) refreshPausedGateways() {
 		if !b.Enabled && b.Username != "" {
 			s.pausedGateways.Store(userKey(b.ownerAgency(), b.Username), true)
 		}
+	}
+}
+
+// recoverPacket is handlePacket's deferred guard: it stops a panic in a
+// packet handler, logs it once per packet type with the stack, and lets the
+// server keep serving.
+func (s *Server) recoverPacket(packetType byte, addr *net.UDPAddr) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if _, seen := s.packetPanics.LoadOrStore(packetType, true); !seen {
+		log.Printf("PANIC handling packet type 0x%02x from %s: %v (logged once per type; the server keeps running)\n%s",
+			packetType, addr, r, debug.Stack())
 	}
 }

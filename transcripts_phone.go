@@ -189,10 +189,29 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 		limit = trPhoneMaxLimit
 	}
 	var entries []phoneTranscript
+	// Only this agency's own recordings, and none older than the agency
+	// (an agency deleted and created again under the same id inherits
+	// nothing). On a shared channel only those made on the channel now on
+	// the number: a recording without a channel id (made before ids were
+	// kept) is never shown there, as it cannot be told apart from an
+	// earlier channel that had the number.
+	s.mu.RLock()
+	created := s.agencyCreatedMsLocked(agency)
+	dirID := ""
+	if isDirChannel(int(req.Channel)) {
+		dirID = s.dirChannelIDLocked(int(req.Channel))
+	}
+	s.mu.RUnlock()
+	allow := func(info *RecordingInfo) bool {
+		if info.Agency != agency || info.Start < created {
+			return false
+		}
+		return !isDirChannel(info.Channel) || (info.Dir != "" && info.Dir == dirID)
+	}
 	if s.recorder != nil {
 		now := time.Now()
 		for _, day := range []string{now.Format(recDayFmt), now.AddDate(0, 0, -1).Format(recDayFmt)} {
-			for _, r := range s.recorder.Query(day, agency, "", int(req.Channel), "", 0) {
+			for _, r := range s.recorder.QueryAllowed(day, allow, "", int(req.Channel), "", 0) {
 				state := byte(trStatePlain)
 				if r.Transcribed {
 					if r.Text == "" {
@@ -311,8 +330,11 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 		return
 	}
 	info := s.recorder.Find(req.ID)
+	s.mu.RLock()
+	created := s.agencyCreatedMsLocked(agency)
+	s.mu.RUnlock()
 	var data []byte
-	if info != nil && info.Agency == agency {
+	if info != nil && info.Agency == agency && info.Start >= created {
 		data, _ = os.ReadFile(filepath.Join(s.recorder.dir, filepath.Clean(info.File)))
 	}
 	total := (len(data) + trAudioChunk - 1) / trAudioChunk

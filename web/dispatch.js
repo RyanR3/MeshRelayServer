@@ -7,6 +7,9 @@
 
 let ws = null;
 let wsReconnectTimer = null;
+// Why the server closed the console: 'superseded' (opened in another tab or
+// window: this one stays closed) or 'session' (signed out or changed).
+let wsClosedFor = '';
 let currentAgency = '';         // '' = super admin (every agency)
 let currentUsername = '';
 let volumeLevel = 1.0;
@@ -20,6 +23,11 @@ let txKey = loadPref('cmd.tx', '');            // "agency:channel" we transmit o
 const monitored = new Set(loadPref('cmd.monitor', []));
 // Agency groups start closed; this remembers the ones the dispatcher opened.
 const expandedAgencies = new Set(loadPref('cmd.expanded', []));
+// Shared channels this console keeps (ids). Saved here like the rest of the
+// layout; on every connect the server keeps only those it may still see
+// (server dispatch_shared.go) and answers "shared_kept".
+let sharedKept = loadPref('cmd.shared', []).filter(x => typeof x === 'string').slice(0, 50);
+let sharedMax = 50;
 
 const talkState = new Map();    // "agency|channel|user" -> { agency, channel, user, start, last, entry }
 const radioLog = [];            // newest first
@@ -74,8 +82,25 @@ function channelLabel(agency, ch) {
     return ch < 50 ? `Channel ${ch + 1}` : `Channel ${ch}`;
 }
 function unitLabel(agency, user) {
-    return (!currentAgency && directory.agencies.length > 1) ? `${user} (${agencyName(agency)})` : user;
+    // A shared-channel row ('' agency on a super admin console) already
+    // names the talker's agency in the callsign the server sends.
+    return (agency && !currentAgency && directory.agencies.length > 1) ? `${user} (${agencyName(agency)})` : user;
 }
+// " · Agency" after a channel on a super admin console; nothing for a
+// shared-channel row, which belongs to no agency there.
+function agencySuffix(agency) {
+    return (!currentAgency && agency && directory.agencies.length > 1) ? ' · ' + agencyName(agency) : '';
+}
+function isSharedRow(c) { return !!c && c.kind === 'shared'; }
+// A channel's image (server channel_images.go): the id is checked before it
+// goes into the URL; a fixed-size <img>, never a CSS url().
+const CHIMG_ID = /^[0-9a-f]{32}$/;
+function chIcon(c) {
+    if (!c || !CHIMG_ID.test(c.image || '')) return '';
+    return `<img class="ch-icon" src="/api/channel-image/${c.image}" width="18" height="18" loading="lazy" alt="${escHtml((c.name || 'Channel') + ' image')}">`;
+}
+// "Shared · <area>" like the phone.
+function sharedSub(c) { return c.area ? `Shared · ${c.area}` : 'Shared'; }
 function fmtTime(t) { return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
 function fmtDur(ms) { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; }
 function ago(t) {
@@ -158,9 +183,11 @@ function connectDispatchWS() {
         sendTuning();
     };
     ws.onclose = () => {
-        setWsStatus('error');
         stopPTT();
         if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+        if (wsClosedFor === 'superseded') { setWsStatus('superseded'); return; }   // the other tab has it now
+        if (wsClosedFor === 'session') { window.location.href = '/login.html?next=/command'; return; }
+        setWsStatus('error');
         wsReconnectTimer = setTimeout(connectDispatchWS, 3000);
     };
     ws.onerror = () => setWsStatus('error');
@@ -174,6 +201,7 @@ function connectDispatchWS() {
         }
         let msg;
         try { msg = JSON.parse(e.data); } catch (_) { return; }
+        if (msg.type === 'closed') { wsClosedFor = msg.reason || ''; return; }
         if (msg.type === 'update') onUpdate(msg.data || {});
         else if (msg.type === 'talk') noteTalk(msg.agency, msg.channel, msg.user, false);
         else if (msg.type === 'emergency') handleEmergency(msg);
@@ -183,17 +211,25 @@ function connectDispatchWS() {
         else if (msg.type === 'message_read') onMessageRead(msg.id);
         else if (msg.type === 'recording') onRecording(msg);
         else if (msg.type === 'transcript') onTranscript(msg);
+        else if (msg.type === 'shared_kept') onSharedKept(msg);
+        else if (msg.type === 'shared_removed') onSharedRemoved(msg);
     };
 }
 
 function setWsStatus(state) {
     const el = document.getElementById('dispatch-ws-status');
     el.className = 'ws-status ws-' + state;
-    el.textContent = state === 'connected' ? 'Connected' : state === 'connecting' ? 'Connecting…' : 'Disconnected';
+    el.textContent = state === 'connected' ? 'Connected' : state === 'connecting' ? 'Connecting…'
+        : state === 'superseded' ? 'Opened in another tab' : 'Disconnected';
+    if (state === 'superseded') {
+        el.className = 'ws-status ws-error';
+        el.title = 'This console was opened in another tab or window. Reload this page to use it here.';
+    }
 }
 
 function sendTuning() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'shared_keep', ids: sharedKept }));
     if (txKey) {
         const [agency, channel] = splitKey(txKey);
         if (channel === 'all') ws.send(JSON.stringify({ type: 'channel', channel: 0, agency, allcall: true }));
@@ -265,7 +301,7 @@ function renderChannels() {
     const activeOnly = document.getElementById('channels-active-only').checked;
     let html = '';
     for (const a of directory.agencies) {
-        const rows = directory.channels.filter(c => c.agency === a.id).filter(c => {
+        const rows = directory.channels.filter(c => c.agency === a.id && !isSharedRow(c)).filter(c => {
             const key = chKey(c.agency, c.channel);
             const label = channelLabel(c.agency, c.channel).toLowerCase();
             if (q && !label.includes(q) && !a.name.toLowerCase().includes(q)) return false;
@@ -302,7 +338,7 @@ function renderChannels() {
                     : `${c.units} unit${c.units === 1 ? '' : 's'}${monitored.has(key) ? ' · monitoring' : ''}`;
                 html += `<div class="ch-row${key === txKey ? ' tx' : ''}${talking.length ? ' talking' : ''}" style="--ch:${channelColor(c)}"
                         onclick="selectTx('${escAttr(c.agency)}', ${c.channel})" title="Click to transmit here">
-                    <div class="ch-name">${escHtml(channelLabel(c.agency, c.channel))}${kind}${key === txKey ? '<span class="ch-tx-tag">TX</span>' : ''}</div>
+                    <div class="ch-name">${chIcon(c)}${escHtml(channelLabel(c.agency, c.channel))}${kind}${key === txKey ? '<span class="ch-tx-tag">TX</span>' : ''}</div>
                     <span class="ch-units">${c.units}</span>
                     <button class="ch-mon${monitored.has(key) ? ' on' : ''}" title="Monitor (listen)" onclick="toggleMonitor('${escAttr(c.agency)}', ${c.channel}, event)">🔈</button>
                     <div class="ch-sub">${sub}</div>
@@ -311,7 +347,185 @@ function renderChannels() {
         }
         html += '</div>';
     }
-    tree.innerHTML = html || '<div class="empty-small">No channels</div>';
+    tree.innerHTML = renderSharedGroup(q) + (html || '<div class="empty-small">No channels</div>');
+}
+
+// The console's kept shared channels, in their own group above the agencies.
+function renderSharedGroup(q) {
+    const rows = directory.channels.filter(isSharedRow).filter(c => !q
+        || c.name.toLowerCase().includes(q) || (c.area || '').toLowerCase().includes(q));
+    const collapsed = !expandedAgencies.has('\u0000shared') && !q;
+    let html = `<div class="agency-group shared-group">
+        <div class="agency-head" onclick="toggleAgency('\\u0000shared')">
+            <span>${collapsed ? '▸' : '▾'}</span><span class="agency-swatch shared-swatch"></span>
+            Shared channels<span class="count">${sharedKept.length}/${sharedMax}</span>
+            <button class="mini-btn shared-find" onclick="event.stopPropagation(); openSharedPicker()" title="Find shared channels and add them to this console">Find</button></div>`;
+    if (!collapsed) {
+        if (!rows.length) html += `<div class="list-hint" style="padding:6px 8px">${sharedKept.length ? 'No kept shared channel matches.' : 'None kept. Use Find to add shared channels.'}</div>`;
+        for (const c of rows) {
+            const key = chKey(c.agency, c.channel);
+            const talking = talkersOn(c.agency, c.channel);
+            const listenOnly = c.can_talk === false;
+            const sub = talking.length
+                ? `<span class="talker">● ${escHtml(talking.join(', '))}</span>`
+                : `${escHtml(sharedSub(c))}${monitored.has(key) ? ' · monitoring' : ''}`;
+            html += `<div class="ch-row shared-ch${key === txKey ? ' tx' : ''}${talking.length ? ' talking' : ''}" style="--ch:${channelColor(c)}"
+                    onclick="selectTx('${escAttr(c.agency)}', ${c.channel})" title="${listenOnly ? 'Listen only: this console may not talk here' : 'Click to transmit here'}">
+                <div class="ch-name">${chIcon(c)}${escHtml(c.name)}<span class="ch-kind">shared</span>${listenOnly ? '<span class="ch-kind ch-listen">listen only</span>' : ''}${key === txKey ? '<span class="ch-tx-tag">TX</span>' : ''}</div>
+                <span class="ch-units">${c.units}</span>
+                <button class="ch-mon${monitored.has(key) ? ' on' : ''}" title="Monitor (listen)" onclick="toggleMonitor('${escAttr(c.agency)}', ${c.channel}, event)">🔈</button>
+                <div class="ch-sub">${sub}</div>
+            </div>`;
+        }
+    }
+    return html + '</div>';
+}
+
+// ─── Shared channels: keep list + picker ───────────────────────────────────
+
+function saveSharedKept() { savePref('cmd.shared', sharedKept); }
+
+// The server's answer to "shared_keep": the ids it kept (it drops any this
+// console may no longer see, and any past the limit).
+function onSharedKept(m) {
+    sharedKept = (m.ids || []).slice();
+    if (m.max) sharedMax = m.max;
+    saveSharedKept();
+    renderSharedPicker();
+    renderChannels();
+}
+
+// A kept channel went away for this console (disabled, deleted, or no longer
+// shared with its agency). The server already stopped its audio.
+function onSharedRemoved(m) {
+    sharedKept = sharedKept.filter(id => id !== m.id);
+    saveSharedKept();
+    const key = chKey(currentAgency, m.channel);
+    directory.channels = directory.channels.filter(c => !(isSharedRow(c) && c.channel === m.channel));
+    if (monitored.delete(key)) savePref('cmd.monitor', [...monitored]);
+    if (txKey === key) { stopPTT(); txKey = ''; savePref('cmd.tx', txKey); }
+    flashMessage(`Shared channel "${m.name || m.channel}" is no longer available to this console.`);
+    renderChannels(); renderTxPanel(); renderMsgTargets();
+}
+
+function keepShared(id, on) {
+    if (on && !sharedKept.includes(id)) {
+        if (sharedKept.length >= sharedMax) { alert(`This console keeps at most ${sharedMax} shared channels. Remove one first.`); return; }
+        sharedKept.push(id);
+    } else if (!on) {
+        sharedKept = sharedKept.filter(x => x !== id);
+        const c = directory.channels.find(x => isSharedRow(x) && x.id === id);
+        if (c) {
+            const key = chKey(c.agency, c.channel);
+            if (monitored.delete(key)) savePref('cmd.monitor', [...monitored]);
+            if (txKey === key) { stopPTT(); txKey = ''; savePref('cmd.tx', txKey); renderTxPanel(); }
+            directory.channels = directory.channels.filter(x => x !== c);
+        }
+    }
+    saveSharedKept();
+    sendTuning();   // the server answers with the list it kept
+    renderSharedPicker();
+    renderChannels();
+}
+
+const picker = { q: '', items: [], total: 0, loading: false, timer: null, seq: 0 };
+
+function openSharedPicker() {
+    document.getElementById('shared-picker').style.display = 'flex';
+    const input = document.getElementById('shared-search');
+    input.value = picker.q;
+    input.focus();
+    searchShared(true);
+}
+function closeSharedPicker() { document.getElementById('shared-picker').style.display = 'none'; }
+
+function onSharedSearchInput() {
+    if (picker.timer) clearTimeout(picker.timer);
+    picker.timer = setTimeout(() => searchShared(true), 300);   // the server rate-limits searches
+}
+
+// One page from the server (it applies the visibility rule and the search).
+async function searchShared(fresh) {
+    picker.q = document.getElementById('shared-search').value.trim();
+    if (fresh) { picker.items = []; picker.total = 0; }
+    const seq = ++picker.seq;
+    picker.loading = true;
+    renderSharedPicker();
+    const params = new URLSearchParams({ q: picker.q, offset: picker.items.length, limit: 50 });
+    let note = '';
+    try {
+        const r = await fetch('/api/dispatch/shared-channels?' + params.toString(), { credentials: 'same-origin' });
+        const data = await r.json().catch(() => ({}));
+        if (seq !== picker.seq) return;   // a newer search is under way
+        if (r.ok) {
+            picker.items = picker.items.concat(data.items || []);
+            picker.total = data.total || 0;
+            if (data.max_kept) sharedMax = data.max_kept;
+        } else note = data.error || `Search failed (HTTP ${r.status})`;
+    } catch (_) { if (seq === picker.seq) note = 'Search failed'; }
+    if (seq !== picker.seq) return;
+    picker.loading = false;
+    renderSharedPicker(note);
+}
+
+function renderSharedPicker(note) {
+    const list = document.getElementById('shared-results');
+    if (!list || document.getElementById('shared-picker').style.display === 'none') return;
+    document.getElementById('shared-kept-count').textContent = `${sharedKept.length} of ${sharedMax} kept`;
+    const full = sharedKept.length >= sharedMax;
+    list.textContent = '';
+    for (const e of picker.items) {
+        const kept = sharedKept.includes(e.id);
+        const row = document.createElement('div');
+        row.className = 'shared-item' + (kept ? ' kept' : '');
+        const main = document.createElement('div');
+        main.className = 'shared-item-main';
+        const name = document.createElement('div');
+        name.className = 'shared-item-name';
+        if (CHIMG_ID.test(e.image || '')) {
+            const icon = document.createElement('img');
+            icon.className = 'ch-icon';
+            icon.width = 18; icon.height = 18; icon.loading = 'lazy';
+            icon.alt = e.name + ' image';
+            icon.src = '/api/channel-image/' + e.image;
+            name.appendChild(icon);
+        }
+        name.appendChild(document.createTextNode(e.name));
+        if (!e.can_talk) {
+            const tag = document.createElement('span');
+            tag.className = 'ch-kind ch-listen';
+            tag.textContent = 'listen only';
+            name.appendChild(tag);
+        }
+        const sub = document.createElement('div');
+        sub.className = 'shared-item-sub';
+        sub.textContent = [e.area ? `Shared · ${e.area}` : 'Shared', e.service, e.owner].filter(Boolean).join(' · ');
+        main.append(name, sub);
+        const btn = document.createElement('button');
+        btn.className = 'mini-btn' + (kept ? '' : ' shared-add');
+        btn.textContent = kept ? 'Remove' : 'Add';
+        btn.disabled = !kept && full;
+        btn.onclick = () => keepShared(e.id, !kept);
+        row.append(main, btn);
+        list.appendChild(row);
+    }
+    const foot = document.getElementById('shared-foot');
+    foot.textContent = '';
+    if (note) foot.textContent = note;
+    else if (picker.loading) foot.textContent = 'Searching…';
+    else if (!picker.items.length) foot.textContent = picker.q ? 'No shared channel matches.' : 'No shared channels are open to this console.';
+    else {
+        const shown = document.createElement('span');
+        shown.textContent = `${picker.items.length} of ${picker.total}`;
+        foot.appendChild(shown);
+        if (picker.items.length < picker.total) {
+            const more = document.createElement('button');
+            more.className = 'mini-btn';
+            more.textContent = 'More';
+            more.onclick = () => searchShared(false);
+            foot.appendChild(more);
+        }
+    }
 }
 
 function renderTxPanel() {
@@ -327,6 +541,10 @@ function renderTxPanel() {
     }
     const info = channelInfo(agency, ch);
     name.textContent = channelLabel(agency, ch);
+    if (isSharedRow(info)) {
+        meta.textContent = `${sharedSub(info)}${info.can_talk === false ? ' · Listen only' : ''}`;
+        return;
+    }
     meta.textContent = `${agencyName(agency)} · ${info ? info.units : 0} unit${info && info.units === 1 ? '' : 's'}`;
 }
 
@@ -680,7 +898,7 @@ function renderLog() {
         const live = [...talkState.values()].some(t => t.entry === e);
         const idx = radioLog.indexOf(e);
         const replay = (e.pcmLen || e.recId) ? `<button class="replay-btn" onclick="replay(${idx})">▶ Replay</button>` : '';
-        const ch = `${escHtml(channelLabel(e.agency, e.channel))}${!currentAgency && directory.agencies.length > 1 ? ' · ' + escHtml(agencyName(e.agency)) : ''}`;
+        const ch = `${escHtml(channelLabel(e.agency, e.channel))}${escHtml(agencySuffix(e.agency))}`;
         const what = e.note ? escHtml(e.note) : e.emergency ? (e.active ? WARN_ICON + 'EMERGENCY' : 'Emergency cleared') : (live ? 'talking…' : fmtDur(e.end - e.start));
         return `<tr class="${live ? 'live' : ''}${e.emergency ? ' emerg' : ''}">
             <td>${fmtTime(e.start)}</td><td class="log-ch" title="${ch}">${ch}</td>
@@ -729,7 +947,7 @@ function renderTalking() {
     if (!list.length) { el.innerHTML = '<div class="empty-small">Quiet</div>'; return; }
     el.innerHTML = list.map(t => `<div class="talking-item" onclick="focusUnit('${escAttr(t.agency + '|' + t.user)}')">
         <span class="status-dot dot-red pulse"></span>
-        <div><div class="name">${escHtml(t.user)}</div><div class="where">${escHtml(channelLabel(t.agency, t.channel))}${!currentAgency ? ' · ' + escHtml(agencyName(t.agency)) : ''} · ${fmtDur(Date.now() - t.start)}</div></div>
+        <div><div class="name">${escHtml(t.user)}</div><div class="where">${escHtml(channelLabel(t.agency, t.channel))}${!currentAgency && t.agency ? ' · ' + escHtml(agencyName(t.agency)) : ''} · ${fmtDur(Date.now() - t.start)}</div></div>
         ${t.entry.heard ? '<span class="heard">🔊 heard</span>' : ''}
     </div>`).join('');
 }
@@ -1488,7 +1706,12 @@ function renderMsgTargets() {
     let html = '';
     if (txKey) {
         const [agency, ch] = splitKey(txKey);
-        if (ch !== 'all') html += `<option value="ch|${escHtml(txKey)}">Everyone on ${escHtml(channelLabel(agency, ch))}</option>`;
+        const info = channelInfo(agency, ch);
+        if (isSharedRow(info)) {
+            // Console messages stay inside the agency: on a shared channel
+            // they reach this agency's units on it only.
+            if (agency) html += `<option value="ch|${escHtml(txKey)}">Your units on ${escHtml(channelLabel(agency, ch))}</option>`;
+        } else if (ch !== 'all') html += `<option value="ch|${escHtml(txKey)}">Everyone on ${escHtml(channelLabel(agency, ch))}</option>`;
     }
     for (const a of directory.agencies) html += `<option value="all|${escHtml(a.id)}">All units · ${escHtml(a.name)}</option>`;
     for (const u of [...units].sort((x, y) => x.username.localeCompare(y.username))) {
@@ -1638,7 +1861,7 @@ function showLogTab(name) {
         const sel = document.getElementById('hist-channel');
         const prev = sel.value;
         sel.innerHTML = '<option value="">All channels</option>' + directory.channels.map(c =>
-            `<option value="${escHtml(c.agency)}|${c.channel}">${escHtml(channelLabel(c.agency, c.channel))}${!currentAgency ? ' · ' + escHtml(agencyName(c.agency)) : ''}</option>`).join('');
+            `<option value="${escHtml(c.agency)}|${c.channel}">${escHtml(channelLabel(c.agency, c.channel))}${isSharedRow(c) ? ' · shared' : (!currentAgency ? ' · ' + escHtml(agencyName(c.agency)) : '')}</option>`).join('');
         sel.value = prev;
         searchRecordings();
     }
@@ -1669,12 +1892,18 @@ function renderHistory() {
     body.innerHTML = historyRows.map((r, i) => `<tr>
         <td class="hist-sel"><input type="checkbox" class="hist-check" ${histSelected.has(r.id) ? 'checked' : ''} onchange="toggleHistRow('${escAttr(r.id)}', this.checked)" title="Select for download"></td>
         <td>${fmtTime(r.start)}</td>
-        <td class="log-ch" title="${escHtml(channelLabel(r.agency, r.channel))}">${escHtml(channelLabel(r.agency, r.channel))}${!currentAgency && directory.agencies.length > 1 ? ' · ' + escHtml(agencyName(r.agency)) : ''}</td>
-        <td><span class="log-unit">${escHtml(r.user)}</span></td>
+        <td class="log-ch" title="${escHtml(recChannelLabel(r))}">${escHtml(recChannelLabel(r))}${r.shared ? '<span class="ch-kind">shared</span>' : escHtml(agencySuffix(r.agency))}</td>
+        <td><span class="log-unit">${escHtml(recUserLabel(r))}</span></td>
         <td>${fmtDur(r.duration_ms)}</td>
         <td><button class="replay-btn" onclick="playRecording('${escAttr(r.id)}')">▶ Play</button></td></tr>${transcriptRow(r.text, false, 6)}`).join('');
     updateHistSelection();
 }
+
+// A recording on a shared channel carries the channel's current name (the
+// row it is on here may be another agency's) and the talker's agency name
+// when it is not this console's.
+function recChannelLabel(r) { return r.shared ? (r.channel_name || `Channel ${r.channel}`) : channelLabel(r.agency, r.channel); }
+function recUserLabel(r) { return r.agency_name ? `${r.user} (${r.agency_name})` : r.user; }
 
 // Fetch a recording's .mrr file ([u32 ms][u16 len][Opus] frames).
 async function fetchRecording(id) {
@@ -1854,7 +2083,7 @@ async function downloadSelectedRecordings() {
             const d = new Date(r.start);
             const pad = (n) => String(n).padStart(2, '0');
             const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
-            let name = `${stamp}_${fileSafe(channelLabel(r.agency, r.channel))}_${fileSafe(r.user)}`;
+            let name = `${stamp}_${fileSafe(recChannelLabel(r))}_${fileSafe(r.user)}`;
             while (used.has(name)) name += '_';
             used.add(name);
             try {
@@ -1864,7 +2093,7 @@ async function downloadSelectedRecordings() {
                 failed++;
                 name = '';
             }
-            csv.push([d.toISOString(), agencyName(r.agency), channelLabel(r.agency, r.channel), r.user,
+            csv.push([d.toISOString(), r.agency_name || agencyName(r.agency), recChannelLabel(r), r.user,
                 (r.duration_ms / 1000).toFixed(1), name ? name + '.wav' : '(could not be downloaded)', r.text || '']);
         }
         const csvText = '\ufeff' + csv.map(row => row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');

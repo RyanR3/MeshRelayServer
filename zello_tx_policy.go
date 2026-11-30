@@ -124,7 +124,7 @@ func (s *Server) zelloMappingAgenciesLocked(m *ZelloMapping) []string {
 func (s *Server) syncZelloChannelsLocked() {
 	want := map[string]string{} // channel key -> Zello channel name
 	for _, b := range s.zelloBridges {
-		maps := b.effectiveMappings()
+		maps := b.normalizeMappings() // the write-locked point every mapping change passes
 		for i := range maps {
 			m := &maps[i]
 			if m.ZelloChannel == "" {
@@ -217,6 +217,7 @@ type zelloTxView struct {
 	TxPolicy     string `json:"tx_policy"` // canonical: "none" when nothing is set
 	ShareAll     bool   `json:"share_all"`
 	TxSummary    string `json:"tx_summary,omitempty"`
+	ImageID      string `json:"image_id"` // its own channel image (channel_images.go)
 	// Owner (or server admin) only: what this caller may see and choose.
 	TxAgencies []map[string]string `json:"tx_agencies,omitempty"`
 	TxUsers    []map[string]string `json:"tx_users,omitempty"`
@@ -228,7 +229,7 @@ type zelloTxView struct {
 // (the owner agency or a server admin); mine: the caller's agency (for its
 // summary, and for which users it may see). Caller holds s.mu.
 func (s *Server) zelloTxViewLocked(b *ZelloBridge, m *ZelloMapping, mine string, isSuper, owner bool) zelloTxView {
-	v := zelloTxView{ZelloChannel: m.ZelloChannel, MeshChannel: m.MeshChannel, TxPolicy: zelloPolicy(m), ShareAll: m.ShareAll}
+	v := zelloTxView{ZelloChannel: m.ZelloChannel, MeshChannel: m.MeshChannel, TxPolicy: zelloPolicy(m), ShareAll: m.ShareAll, ImageID: imageIDHex(m.Image)}
 	if mine != "" {
 		v.TxSummary = zelloRule(b, m).summary(mine, "channel")
 	}
@@ -335,7 +336,7 @@ func (s *Server) handleZelloMappingTransmit(w http.ResponseWriter, r *http.Reque
 		if !b.ownedBy(mine) && !isSuper {
 			return http.StatusForbidden, "only the owning agency can change who may transmit on this bridge"
 		}
-		maps := b.effectiveMappings()
+		maps := b.normalizeMappings() // written through m below
 		var m *ZelloMapping
 		for i := range maps {
 			if maps[i].ZelloChannel == req.ZelloChannel {

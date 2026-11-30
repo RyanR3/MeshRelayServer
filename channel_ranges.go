@@ -14,7 +14,11 @@ package main
 //	15000 - 19999  LMR bridges (extension)
 //	20000 - 24999  Zello bridges (extension)
 //
-// 200-9999 and 25000 and up are unassigned.
+// Shared ("directory") channels have a block of their own, 25000-29999
+// (dir_channels.go). It is always used, switch or not: only phones that
+// declare the catalog capability ever learn a number in it.
+//
+// 200-9999 and 30000 and up are unassigned.
 //
 // Every extension number stays below 32768 on purpose: the phone app's local
 // mesh packets (phone to phone, not through this server) carry the channel as
@@ -36,6 +40,8 @@ const (
 	LMRExtChannelMax    = 19999
 	ZelloExtChannelMin  = 20000
 	ZelloExtChannelMax  = 24999
+	DirChannelMin       = 25000
+	DirChannelMax       = 29999
 )
 
 // channelBlock is one server-allocated category: its original block and its
@@ -70,6 +76,9 @@ func isLMRChannel(ch int) bool { return lmrBlock.contains(ch) }
 
 // isZelloChannel: Zello bridges, 150-199 or 20000-24999.
 func isZelloChannel(ch int) bool { return zelloBlock.contains(ch) }
+
+// isDirChannel: shared ("directory") channels, 25000-29999.
+func isDirChannel(ch int) bool { return ch >= DirChannelMin && ch <= DirChannelMax }
 
 // extendedChannels reports whether the operator allows extension numbers to
 // be handed out (config extended_channels).

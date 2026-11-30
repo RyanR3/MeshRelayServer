@@ -229,16 +229,27 @@ func (s *Server) webRouter() *mux.Router {
 	// agency that created it; the owner may grant another agency USE of it.
 	api.HandleFunc("/my-agency/zello-bridges", s.requireAdmin(s.handleGetMyZelloBridges)).Methods("GET")
 	api.HandleFunc("/my-agency/zello-bridges", s.requireAdmin(s.handleCreateMyZelloBridge)).Methods("POST")
-	api.HandleFunc("/my-agency/zello-bridges/{id}", s.requireAdmin(s.handleDeleteMyZelloBridge)).Methods("DELETE")
+	api.HandleFunc("/my-agency/zello-bridges/{id}", s.requireAdmin(s.gcImagesAfter(s.handleDeleteMyZelloBridge))).Methods("DELETE")
 	api.HandleFunc("/my-agency/zello-bridges/{id}/share", s.requireAdmin(s.handleShareZelloBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/zello-bridges/{id}/unshare", s.requireAdmin(s.handleUnshareZelloBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/zello-bridges/{id}/transmit", s.requireAdmin(s.handleZelloMappingTransmit)).Methods("PUT")
+
+	// Shared ("directory") channels (dir_channels_api.go): an agency's own,
+	// and read only the ones that reach it; the server admin's route below.
+	api.HandleFunc("/my-agency/dir-channels", s.requireAdmin(s.handleGetDirChannels)).Methods("GET")
+	api.HandleFunc("/my-agency/dir-channels", s.requireAdmin(s.handleCreateDirChannel)).Methods("POST")
+	api.HandleFunc("/my-agency/dir-channels/bulk", s.requireAdmin(s.handleBulkCreateDirChannels)).Methods("POST")
+	api.HandleFunc("/my-agency/dir-channels/{id}", s.requireAdmin(s.handleUpdateDirChannel)).Methods("PUT")
+	api.HandleFunc("/my-agency/dir-channels/{id}", s.requireAdmin(s.gcImagesAfter(s.handleDeleteDirChannel))).Methods("DELETE")
+	api.HandleFunc("/my-agency/dir-channels/{id}/transmit", s.requireAdmin(s.handleDirChannelTransmit)).Methods("PUT")
+	api.HandleFunc("/my-agency/dir-channels/{id}/share", s.requireAdmin(s.handleShareDirChannel)).Methods("POST")
+	api.HandleFunc("/my-agency/dir-channels/{id}/unshare", s.requireAdmin(s.handleUnshareDirChannel)).Methods("POST")
 
 	// Agency-owned LMR bridges (agency_admin). Private to the owning agency;
 	// the owner may grant another agency USE of the bridged channel.
 	api.HandleFunc("/my-agency/lmr-bridges", s.requireAdmin(s.handleGetMyLMRBridges)).Methods("GET")
 	api.HandleFunc("/my-agency/lmr-bridges", s.requireAdmin(s.handleCreateMyLMRBridge)).Methods("POST")
-	api.HandleFunc("/my-agency/lmr-bridges/{id}", s.requireAdmin(s.handleDeleteMyLMRBridge)).Methods("DELETE")
+	api.HandleFunc("/my-agency/lmr-bridges/{id}", s.requireAdmin(s.gcImagesAfter(s.handleDeleteMyLMRBridge))).Methods("DELETE")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/toggle", s.requireAdmin(s.handleToggleMyLMRBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/guests", s.requireAdmin(s.handleGuestsMyLMRBridge)).Methods("POST")
 	api.HandleFunc("/my-agency/lmr-bridges/{id}/atak", s.requireAdmin(s.handleLMRBridgeATAK)).Methods("PUT")
@@ -250,7 +261,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/lmr-bridges", s.requireSuperAdmin(s.handleGetLMRBridges)).Methods("GET")
 	api.HandleFunc("/lmr-bridges", s.requireSuperAdmin(s.handleCreateLMRBridge)).Methods("POST")
 	api.HandleFunc("/lmr-bridges/{id}", s.requireSuperAdmin(s.handleUpdateLMRBridge)).Methods("PUT")
-	api.HandleFunc("/lmr-bridges/{id}", s.requireSuperAdmin(s.handleDeleteLMRBridge)).Methods("DELETE")
+	api.HandleFunc("/lmr-bridges/{id}", s.requireSuperAdmin(s.gcImagesAfter(s.handleDeleteLMRBridge))).Methods("DELETE")
 	api.HandleFunc("/lmr-bridges/{id}/toggle", s.requireSuperAdmin(s.handleToggleLMRBridge)).Methods("POST")
 	api.HandleFunc("/lmr-bridges/{id}/atak", s.requireSuperAdmin(s.handleLMRBridgeATAK)).Methods("PUT")
 	api.HandleFunc("/lmr-bridges/{id}/transmit", s.requireSuperAdmin(s.handleLMRBridgeTransmit)).Methods("PUT")
@@ -259,11 +270,21 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/zello-bridges", s.requireSuperAdmin(s.handleGetZelloBridges)).Methods("GET")
 	api.HandleFunc("/zello-bridges", s.requireSuperAdmin(s.handleCreateZelloBridge)).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}", s.requireSuperAdmin(s.handleUpdateZelloBridge)).Methods("PUT")
-	api.HandleFunc("/zello-bridges/{id}", s.requireSuperAdmin(s.handleDeleteZelloBridge)).Methods("DELETE")
+	api.HandleFunc("/zello-bridges/{id}", s.requireSuperAdmin(s.gcImagesAfter(s.handleDeleteZelloBridge))).Methods("DELETE")
 	api.HandleFunc("/zello-bridges/{id}/toggle", s.requireSuperAdmin(s.handleToggleZelloBridge)).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}/guests", s.requireSuperAdmin(s.handleGuestsZelloBridge)).Methods("POST")
-	api.HandleFunc("/zello-bridges/{id}/map", s.requireSuperAdmin(s.handleMapZelloBridge)).Methods("POST")
+	api.HandleFunc("/zello-bridges/{id}/map", s.requireSuperAdmin(s.gcImagesAfter(s.handleMapZelloBridge))).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}/transmit", s.requireSuperAdmin(s.handleZelloMappingTransmit)).Methods("PUT")
+
+	// Shared ("directory") channels, server admin: every channel.
+	api.HandleFunc("/dir-channels", s.requireSuperAdmin(s.handleGetDirChannels)).Methods("GET")
+	api.HandleFunc("/dir-channels", s.requireSuperAdmin(s.handleCreateDirChannel)).Methods("POST")
+	api.HandleFunc("/dir-channels/bulk", s.requireSuperAdmin(s.handleBulkCreateDirChannels)).Methods("POST")
+	api.HandleFunc("/dir-channels/{id}", s.requireSuperAdmin(s.handleUpdateDirChannel)).Methods("PUT")
+	api.HandleFunc("/dir-channels/{id}", s.requireSuperAdmin(s.gcImagesAfter(s.handleDeleteDirChannel))).Methods("DELETE")
+	api.HandleFunc("/dir-channels/{id}/transmit", s.requireSuperAdmin(s.handleDirChannelTransmit)).Methods("PUT")
+	api.HandleFunc("/dir-channels/{id}/share", s.requireSuperAdmin(s.handleShareDirChannel)).Methods("POST")
+	api.HandleFunc("/dir-channels/{id}/unshare", s.requireSuperAdmin(s.handleUnshareDirChannel)).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}/channels", s.requireSuperAdmin(s.handleZelloBridgeChannels)).Methods("GET")
 	api.HandleFunc("/zello-channels", s.requireSuperAdmin(s.handleZelloChannels)).Methods("POST")
 
@@ -277,6 +298,12 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/dispatch/clients", s.requireDispatchOrAdmin(s.handleDispatchClients)).Methods("GET")
 	api.HandleFunc("/dispatch/maps", s.requireDispatchOrAdmin(s.handleDispatchMapLayers)).Methods("GET")
 	api.HandleFunc("/dispatch/channel", s.requireDispatchOrAdmin(s.handleDispatchSetChannel)).Methods("POST")
+	api.HandleFunc("/dispatch/shared-channels", s.requireDispatchOrAdmin(s.handleDispatchSharedChannels)).Methods("GET")
+	// Channel images (channel_images.go): set/remove by whoever may edit the
+	// channel; the image itself to anyone whose agency sees it.
+	api.HandleFunc("/channel-images", s.requireAdmin(s.handleSetChannelImage)).Methods("POST")
+	api.HandleFunc("/channel-images/remove", s.requireAdmin(s.handleRemoveChannelImage)).Methods("POST")
+	api.HandleFunc("/channel-image/{id}", s.requireDispatchOrAdmin(s.handleChannelImage)).Methods("GET")
 
 	// Activity log
 	api.HandleFunc("/activity", s.handleGetActivity).Methods("GET")
@@ -2082,14 +2109,22 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 	for username, admin := range s.webAdmins {
 		if admin.AgencyID == id {
 			delete(s.webAdmins, username)
+			s.revokeWebSessionsLocked(username, "") // and their open consoles close now
 		}
 	}
 
 	delete(s.agencies, id)
 	// Nothing of the deleted agency may come back to an agency created later
-	// under the same ID: shares, transmit grants, ownership (agency_forget.go).
-	bridgesChanged, zelloChanged := s.forgetAgencyLocked(id)
+	// under the same ID: shares, transmit grants, ownership (dir_channels.go).
+	dirChanged, bridgesChanged, zelloChanged, withdrawn := s.forgetAgencyLocked(id)
+	if dirChanged {
+		if err := s.saveDirChannelsLocked(); err != nil {
+			log.Printf("Shared channels: failed to save after deleting agency %s: %v", id, err)
+		}
+	}
 	s.mu.Unlock()
+	s.sendDirWithdrawals(withdrawn)
+	s.gcImages() // its logo, talkgroup and channel images (channel_images.go)
 
 	s.saveAgencies()
 	s.saveWebAdmins()
@@ -2687,7 +2722,11 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	defer conn.Close()
 
 	key := userKey(session.AgencyID, session.Username)
-	dc := &DispatchConn{Send: make(chan []byte, 256), Text: make(chan []byte, 256)}
+	dc := &DispatchConn{Send: make(chan []byte, 256), Text: make(chan []byte, 256), token: token, done: make(chan struct{})}
+	// The largest message a console sends: a "read" list of 300 message
+	// ids or a 2,000-character message (JSON-escaped), well under 64 KB;
+	// an audio frame is at most 1,501 bytes.
+	conn.SetReadLimit(64 << 10)
 
 	// Register virtual PTT client for this dispatch user (channel 0 by
 	// default). Its loopback address routes packets sent "to" it (floor
@@ -2703,10 +2742,27 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		LastHeartbeat: time.Now(),
 		ConnectedAt:   time.Now(),
 	}
+	// One console per account at a time, the newest: an older tab or window
+	// of the same account is closed and told so, instead of acting on this
+	// one's state (they share the client record). A floor it holds is
+	// released now, not at the dead-man timeout (its own clean-up skips
+	// that once it is no longer the current connection).
+	s.mu.RLock()
+	old := s.dispatchConns[key]
+	s.mu.RUnlock()
+	if old != nil {
+		s.dispatchPTT(key, &old.tx, false)
+		old.end("superseded")
+	}
 	s.mu.Lock()
 	s.clients[key] = virtualClient
 	s.dispatchConns[key] = dc
 	s.mu.Unlock()
+	current := func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.dispatchConns[key] == dc
+	}
 
 	log.Printf("Dispatch connected: %q [%s]", session.Username, session.AgencyID)
 	s.activityLog.Add("dispatch_connect", session.Username, "Dispatch console connected", session.AgencyID)
@@ -2716,11 +2772,13 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		// On a quick refresh the new connection registers under the same key
 		// before this old connection's cleanup runs; deleting blindly would
 		// deregister the live connection and silently break audio fan-out.
-		s.dispatchPTT(key, &dc.tx, false) // never leave a held floor behind
+		if current() {
+			s.dispatchPTT(key, &dc.tx, false) // never leave a held floor behind
+		}
 		s.mu.Lock()
 		if s.dispatchConns[key] == dc {
 			delete(s.dispatchConns, key)
-			delete(s.clients, key)
+			s.dropClientLocked(key)
 			s.mu.Unlock()
 			log.Printf("Dispatch disconnected: %q [%s]", session.Username, session.AgencyID)
 			s.activityLog.Add("dispatch_disconnect", session.Username, "Dispatch console disconnected", session.AgencyID)
@@ -2738,7 +2796,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	})
 
 	// Send initial client list
-	s.sendDispatchUpdate(conn, session.AgencyID)
+	s.sendDispatchUpdate(conn, key, session.AgencyID)
 	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	conn.WriteJSON(map[string]interface{}{"type": "messages", "list": s.messageHistory(session.AgencyID)})
 	for _, e := range activeEmergencies(session.AgencyID) {
@@ -2753,6 +2811,9 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 				log.Printf("Dispatch read pump closing for %q [%s]: %v", session.Username, session.AgencyID, err)
 				conn.Close()
 				return
+			}
+			if !current() {
+				continue // superseded by a newer tab: it no longer acts (closing)
 			}
 			if msgType == websocket.BinaryMessage {
 				// Opus from the console's microphone (dispatch_audio.go).
@@ -2804,6 +2865,21 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					}
 					s.mu.Unlock()
 					log.Printf("Dispatch %q switched to channel %d [%q]", session.Username, msg.Channel, msg.Agency)
+				case "shared_keep":
+					// The browser's saved list of kept shared channels
+					// (dispatch_shared.go): only those it may see stay.
+					ids := msg.IDs
+					if len(ids) > 2*consoleKeepMax {
+						ids = ids[:2*consoleKeepMax]
+					}
+					kept := s.consoleKeepShared(key, ids)
+					logConsoleKeep(session.Username, session.AgencyID, len(ids), len(kept))
+					if data, err := json.Marshal(map[string]interface{}{"type": "shared_kept", "ids": kept, "max": consoleKeepMax}); err == nil {
+						select {
+						case dc.Text <- data:
+						default:
+						}
+					}
 				case "ptt":
 					s.dispatchPTT(key, &dc.tx, msg.Down)
 				case "status":
@@ -2842,7 +2918,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					}
 					s.mu.Lock()
 					if c, ok := s.clients[key]; ok {
-						c.DispatchMonitor = mon
+						setConsoleMonitorLocked(c, mon)
 					}
 					s.mu.Unlock()
 				}
@@ -2859,6 +2935,11 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	for {
 		select {
 		case <-s.shutdown:
+			return
+		case <-dc.done:
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			conn.WriteJSON(map[string]string{"type": "closed", "reason": dc.doneWhy})
+			log.Printf("Dispatch console closed for %q [%s]: %s", session.Username, session.AgencyID, dc.doneWhy)
 			return
 		case frame := <-dc.Send:
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -2884,7 +2965,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 				}
 			}
 			s.mu.Unlock()
-			if err := s.sendDispatchUpdate(conn, session.AgencyID); err != nil {
+			if err := s.sendDispatchUpdate(conn, key, session.AgencyID); err != nil {
 				return
 			}
 		case <-pingTicker.C:
@@ -2903,8 +2984,9 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 }
 
 // sendDispatchUpdate sends a JSON client-list update to a dispatch browser connection.
-func (s *Server) sendDispatchUpdate(conn *websocket.Conn, agencyID string) error {
+func (s *Server) sendDispatchUpdate(conn *websocket.Conn, key, agencyID string) error {
 	agencies, channels := s.dispatchDirectory(agencyID)
+	channels = append(channels, s.consoleSharedRows(key)...) // kept shared channels (dispatch_shared.go)
 	msg := WebSocketMessage{
 		Type: "update",
 		Data: map[string]interface{}{

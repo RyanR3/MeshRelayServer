@@ -123,6 +123,10 @@ type agencyChannelsJSON struct {
 	Limit      int      `json:"limit"`
 	Default    int      `json:"default"`
 	Names      []string `json:"names"`
+	// Channel images (channel_images.go): each talkgroup's own image id
+	// (32 hex, "" = none) and the agency's default logo id.
+	Images []string `json:"images"`
+	Logo   string   `json:"logo"`
 }
 
 func agencyChannelsOf(a *Agency) agencyChannelsJSON {
@@ -131,7 +135,11 @@ func agencyChannelsOf(a *Agency) agencyChannelsJSON {
 	for ch := 0; ch < n; ch++ {
 		names[ch] = a.ChannelNames[ch]
 	}
-	return agencyChannelsJSON{a.ID, a.Name, n, a.channelLimit(), DefaultAgencyChannels, names}
+	images := make([]string, n)
+	for ch := 0; ch < n; ch++ {
+		images[ch] = imageIDHex(a.ChannelImages[ch])
+	}
+	return agencyChannelsJSON{a.ID, a.Name, n, a.channelLimit(), DefaultAgencyChannels, names, images, imageIDHex(a.Logo)}
 }
 
 func (s *Server) handleGetAgencyChannels(w http.ResponseWriter, r *http.Request) {

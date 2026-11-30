@@ -55,6 +55,15 @@ type RecordingInfo struct {
 	DurationMs int64  `json:"duration_ms"`
 	Frames     int    `json:"frames"`
 	File       string `json:"file"` // relative to the recording dir
+	// Dir: the shared channel's id when the recording was made on one, so a
+	// console of another agency sees it only while it sees that channel,
+	// and never a later channel given the same number (dispatch_shared.go).
+	Dir string `json:"dir,omitempty"`
+	// For the console's list only, never stored: on a shared channel, its
+	// current name and the talker's agency name.
+	Shared      bool   `json:"shared,omitempty"`
+	ChannelName string `json:"channel_name,omitempty"`
+	AgencyName  string `json:"agency_name,omitempty"`
 	// Transcript (transcriber.go), filled in by Query; not stored in the index.
 	Text        string `json:"text,omitempty"`
 	Transcribed bool   `json:"transcribed,omitempty"`
@@ -93,11 +102,17 @@ var safeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
 // Record appends one Opus frame heard on agency/channel from user.
 func (r *Recorder) Record(agency string, channel int, user string, opus []byte) {
+	r.RecordDir(agency, channel, user, "", opus)
+}
+
+// RecordDir is Record for a frame on a shared channel (dir: its id, "" for
+// any other channel).
+func (r *Recorder) RecordDir(agency string, channel int, user, dir string, opus []byte) {
 	if r == nil || len(opus) == 0 || len(opus) > 4000 {
 		return
 	}
 	now := time.Now()
-	key := agency + "\x00" + strconv.Itoa(channel) + "\x00" + user
+	key := agency + "\x00" + strconv.Itoa(channel) + "\x00" + user + "\x00" + dir
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a := r.active[key]
@@ -110,6 +125,7 @@ func (r *Recorder) Record(agency string, channel int, user string, opus []byte) 
 		if a == nil {
 			return
 		}
+		a.info.Dir = dir
 		r.active[key] = a
 	}
 	var hdr [6]byte
@@ -160,10 +176,21 @@ func (r *Recorder) finish(key string, a *activeRec) {
 			} else {
 				r.s.pushTranscriptToPhones(info, trStatePlain, "")
 			}
-			r.s.sendToConsoles(info.Agency, map[string]interface{}{
-				"type": "recording", "id": info.ID, "agency": info.Agency, "channel": info.Channel,
-				"user": info.User, "start": info.Start, "duration_ms": info.DurationMs, "transcribing": queued,
-			})
+			if info.Dir != "" {
+				// A shared channel: every console that keeps it, on its own
+				// row, the talker named as it names him (dispatch_shared.go).
+				r.s.sendDirToConsoles(info.Agency, info.Channel, info.User, info.Start, func(row, label string) map[string]interface{} {
+					return map[string]interface{}{
+						"type": "recording", "id": info.ID, "agency": row, "channel": info.Channel, "shared": true,
+						"user": label, "start": info.Start, "duration_ms": info.DurationMs, "transcribing": queued,
+					}
+				})
+			} else {
+				r.s.sendToConsoles(info.Agency, map[string]interface{}{
+					"type": "recording", "id": info.ID, "agency": info.Agency, "channel": info.Channel,
+					"user": info.User, "start": info.Start, "duration_ms": info.DurationMs, "transcribing": queued,
+				})
+			}
 		}
 	}()
 }
@@ -331,6 +358,17 @@ func writeLines(path string, lines []string) {
 // Query lists finished recordings on one day, newest first, with their
 // transcripts. text ("" = any) keeps recordings whose transcript contains it.
 func (r *Recorder) Query(day string, scopeAgency string, agency string, channel int, user string, limit int, text ...string) []RecordingInfo {
+	var allow func(*RecordingInfo) bool
+	if scopeAgency != "" {
+		allow = func(info *RecordingInfo) bool { return info.Agency == scopeAgency }
+	}
+	return r.QueryAllowed(day, allow, agency, channel, user, limit, text...)
+}
+
+// QueryAllowed is Query with the scope given as a filter (nil = everything):
+// the console's rule includes other agencies' recordings on shared channels
+// (dispatch_shared.go).
+func (r *Recorder) QueryAllowed(day string, allow func(*RecordingInfo) bool, agency string, channel int, user string, limit int, text ...string) []RecordingInfo {
 	var out []RecordingInfo
 	r.indexMu.Lock()
 	data, err := os.ReadFile(filepath.Join(r.dir, day, "index.jsonl"))
@@ -349,7 +387,7 @@ func (r *Recorder) Query(day string, scopeAgency string, agency string, channel 
 		if json.Unmarshal([]byte(line), &info) != nil {
 			continue
 		}
-		if (scopeAgency != "" && info.Agency != scopeAgency) || (agency != "" && info.Agency != agency) ||
+		if (allow != nil && !allow(&info)) || (agency != "" && info.Agency != agency) ||
 			(channel >= 0 && info.Channel != channel) || (user != "" && !strings.Contains(strings.ToLower(info.User), user)) {
 			continue
 		}
@@ -395,9 +433,13 @@ func (s *Server) recordAudio(agency string, channel int, user string, opus []byt
 	s.mu.RLock()
 	a := s.agencies[agency]
 	off := a != nil && a.NoRecording
+	dir := ""
+	if d := s.dirChannelForNumberLocked(channel); d != nil {
+		dir = d.ID
+	}
 	s.mu.RUnlock()
 	if !off {
-		s.recorder.Record(agency, channel, user, opus)
+		s.recorder.RecordDir(agency, channel, user, dir, opus)
 	}
 }
 
@@ -423,9 +465,29 @@ func (s *Server) handleListRecordings(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 1000 {
 		limit = 300
 	}
-	list := s.recorder.Query(day, session.AgencyID, q.Get("agency"), channel, q.Get("user"), limit, q.Get("text"))
+	// The console's rule: its own agency's, and every agency's on a shared
+	// channel it sees now (dispatch_shared.go). On a shared channel the
+	// agency filter is the console's row, not the talker's: dropped.
+	allow, vis := s.consoleRecordingFilter(session.AgencyID)
+	agency := q.Get("agency")
+	if isDirChannel(channel) {
+		agency = ""
+		// One shared channel: only recordings made on the channel now on
+		// that number, never an earlier channel that had it.
+		s.mu.RLock()
+		cur := s.dirChannelIDLocked(channel)
+		s.mu.RUnlock()
+		inner := allow
+		allow = func(info *RecordingInfo) bool {
+			return info.Dir != "" && info.Dir == cur && (inner == nil || inner(info))
+		}
+	}
+	list := s.recorder.QueryAllowed(day, allow, agency, channel, q.Get("user"), limit, q.Get("text"))
 	if list == nil {
 		list = []RecordingInfo{}
+	}
+	for i := range list {
+		s.decorateSharedRecording(&list[i], session.AgencyID, vis)
 	}
 	json.NewEncoder(w).Encode(list)
 }
@@ -437,7 +499,8 @@ func (s *Server) handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info := s.recorder.Find(mux.Vars(r)["id"])
-	if info == nil || (session.AgencyID != "" && info.Agency != session.AgencyID) {
+	allow, _ := s.consoleRecordingFilter(session.AgencyID)
+	if info == nil || (allow != nil && !allow(info)) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}

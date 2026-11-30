@@ -282,6 +282,23 @@ func (s *Server) renameLMRTxUserLocked(oldKey, newKey string, keep bool) {
 			log.Printf("Zello: failed to save bridges after an account change: %v", err)
 		}
 	}
+	// And shared channels (dir_channels.go).
+	dChanged := false
+	for _, d := range s.dirChannels {
+		if !containsString(d.TxUsers, oldKey) {
+			continue
+		}
+		d.TxUsers = filterStrings(d.TxUsers, func(k string) bool { return k != oldKey })
+		if keep && newKey != "" && !containsString(d.TxUsers, newKey) {
+			d.TxUsers = append(d.TxUsers, newKey)
+		}
+		dChanged = true
+	}
+	if dChanged {
+		if err := s.saveDirChannelsLocked(); err != nil {
+			log.Printf("Shared channels: failed to save after an account change: %v", err)
+		}
+	}
 }
 
 // --- who is sending ----------------------------------------------------------
