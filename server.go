@@ -372,6 +372,8 @@ type Server struct {
 	takOnce                sync.Once
 	lmrPub                 *lmrMarkerPublisher // LMR bridge markers on TAK (lmr_atak.go)
 	lmrPubOnce             sync.Once
+	dirPub                 *takMarkerPublisher // shared-channel and area markers on TAK (dir_markers.go)
+	dirPubOnce             sync.Once
 	lastChannel            map[string]int // userKey -> channel of the last JOIN, for re-registration
 	lastChannelSavePending bool
 	authSessions           map[string]authSession // addr string -> how it signed in (account_security.go)
@@ -405,6 +407,8 @@ type Server struct {
 	dirChannels       map[string]*DirChannel                                       // ID -> shared ("directory") channel (dir_channels.go)
 	dirByNumber       map[int]*DirChannel                                          // number -> shared channel
 	dirRetired        []dirRetired                                                 // numbers of deleted shared channels, never reused
+	dirAreas          map[string]*dirArea                                          // area key -> area map marker (dir_markers.go)
+	dirMarkerMode     string                                                       // "channels" (default), "areas", "both", "off"
 	monIndex          map[int]map[string]struct{}                                  // channel -> client keys monitoring it (monitor_index.go); nil = scan
 	catalog           catalogState                                                 // catalog version and change notices (catalog.go)
 	images            imageStore                                                   // channel images (channel_images.go)
@@ -1052,6 +1056,7 @@ func (s *Server) StartPTT() error {
 	s.loadTakConnections()
 	s.loadTakMaster()
 	s.startLMRMarkers()
+	s.startDirMarkers()
 
 	// Start heartbeat checker
 	go s.heartbeatChecker()
@@ -1917,8 +1922,16 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		// SAME account re-joining from a new address (network switch, stale
 		// old session) passes mayActAs and moves the record as before.
 		s.mu.Unlock()
+		if !s.bridgeGuestGate.note("join#"+addr.String(), time.Now()) {
+			return // already said so a moment ago
+		}
 		log.Printf("JOIN refused: %q [%s] from %s — callsign is online under another account (%q at %v)",
 			packet.Username, agencyID, addr, client.Account, client.Addr)
+		// Tell the caller why, like the branch above: without this a client
+		// shows itself connected while it is on no channel at all.
+		s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: packet.Username,
+			Content:   "The callsign \"" + packet.Username + "\" is in use by another account. Change your callsign (Profile) or sign in with that account.",
+			Timestamp: time.Now().UnixMilli()}), addr)
 		return
 	}
 	if s.lastChannel == nil {

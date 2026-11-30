@@ -51,12 +51,21 @@ window.__txBodies = [];
 window.__dir = [
   { id: 'd1', number: 25000, name: 'County <b>1</b>', area: 'North', service: 'fire', enabled: true, owner_agency_id: 'fire', image_id: 'ffeeddccbbaa99887766554433221100',
     owner_name: 'Fire Dept', access: 'owner', share_all: false, allow_guests: false, tx_policy: 'none', agencies: [],
-    tx_reach: [{ id: 'fire', name: 'Fire Dept' }], tx_agencies: [], tx_users: [] },
+    tx_reach: [{ id: 'fire', name: 'Fire Dept' }], tx_agencies: [], tx_users: [],
+    show_on_map: true, lat: 39.8283, lon: -98.5795, map_state: 'on', map_counts: { own: 2, master: 1, both: 0, none: 3 } },
   { id: 'd2', number: 25001, name: 'Open County', area: 'South', service: '', enabled: true, owner_agency_id: 'fire',
     owner_name: 'Fire Dept', access: 'owner', share_all: true, allow_guests: false, tx_policy: 'everyone', agencies: [], duplicate: true,
     tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }], tx_agencies: [], tx_users: [] }
 ];
 window.__dirBodies = [];
+// Map markers (dir_markers.go): the plan and the areas found in the channels.
+window.__dirAreas = {
+  plan: { marker_mode: 'channels', channel_markers: 2101, channel_marker_cap: 2000, capped: true, many_hint: true },
+  areas: [
+    { name: 'North', channels: 1, enabled: 1, lat: 39.7, lon: -98.4, show_on_map: true, record: true, published: false },
+    { name: 'South <img src=x onerror=window.__xss3=1>', channels: 1, enabled: 1, lat: null, lon: null, show_on_map: false, record: false, published: false }
+  ]
+};
 // Zello bridges: a super admin list and an agency admin's list. Mappings
 // carry no transmit choice, as on a server just upgraded: listen only.
 window.__zello = [
@@ -109,6 +118,16 @@ window.fetch = async (url, opts) => {
   }
   if (url === '/api/my-agency/lmr-bridges' && method === 'GET') return listAnswer(window.__myLmr);
   if (url === '/api/dir-channels' && method === 'GET') return listAnswer(window.__dir);
+  if (url === '/api/dir-areas' && method === 'GET') return json(window.__dirAreas);
+  if (url.startsWith('/api/dir-areas') && method !== 'GET') {
+    window.__dirBodies.push(method + ' ' + url + ' ' + (opts.body || ''));
+    if (window.__mapFail) return json({ error: 'saving failed (test)' }, 400);
+    return json({ status: 'ok', updated: 1 });
+  }
+  // Custom maps for the console and the dashboard's Place on map view: a
+  // name that must be escaped in the layer control.
+  if (url === '/api/dispatch/maps') return json([{ id: 'm1', name: 'Parcels <img src=x onerror=window.__xss4=1>', kind: 'overlay',
+    url: 'https://tiles.example.org/{z}/{x}/{y}.png', max_zoom: 18 }]);
   if (url.startsWith('/api/dir-channels') && method !== 'GET') {
     window.__dirBodies.push(method + ' ' + url + ' ' + (opts.body || ''));
     if ((m = url.match(/^\/api\/dir-channels\/([^/]+)\/transmit$/))) {
@@ -117,6 +136,14 @@ window.fetch = async (url, opts) => {
       if (req.share_all !== undefined) d.share_all = req.share_all;
       return json({ status: 'ok', channel: d });
     }
+    if ((m = url.match(/^\/api\/dir-channels\/([^/]+)\/map$/))) {
+      if (window.__mapFail) return json({ error: 'saving failed (test)' }, 400);
+      const d = window.__dir.find(x => x.id === m[1]); const req = JSON.parse(opts.body);
+      Object.assign(d, { show_on_map: req.show_on_map, lat: req.lat, lon: req.lon, map_state: req.show_on_map ? 'on' : 'off' });
+      return json({ status: 'ok', channel: d });
+    }
+    if (url === '/api/dir-channels/map-bulk') return json({ status: 'ok', updated: 2 });
+    if (url === '/api/dir-channels/map-settings') { window.__dirAreas.plan.marker_mode = JSON.parse(opts.body).marker_mode; return json({ status: 'ok', plan: window.__dirAreas.plan }); }
     if (url === '/api/dir-channels' || url === '/api/dir-channels/bulk') return json({ status: 'ok', channels: [{ number: 25002 }], duplicates: 0 });
     return json({ status: 'ok' });
   }

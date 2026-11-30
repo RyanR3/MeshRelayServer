@@ -504,14 +504,16 @@ func (t *takConn) withdrawAgency(agency string, now time.Time) {
 }
 
 // withdrawFromMaster, before the master connection is switched off or
-// removed: LMR markers it carries are withdrawn and the server's alerts on it
-// cancelled, so they leave ATAK maps now rather than when they go stale.
+// removed: LMR, shared-channel and area markers it carries are withdrawn and
+// the server's alerts on it cancelled, so they leave ATAK maps now rather
+// than when they go stale.
 func (s *Server) withdrawFromMaster(mc *takConn) {
 	now := time.Now()
 	server := s.lmrServerID()
 	for _, mk := range s.lmrDesiredMarkers()[takMasterTarget] {
 		mc.send(lmrMarkerWithdrawCoT(mk, server, now))
 	}
+	s.withdrawDirFromMaster(mc)
 	agencies := map[string]bool{}
 	for _, tg := range s.takMasterTargets() {
 		agencies[tg.Agency] = true

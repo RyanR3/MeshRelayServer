@@ -361,9 +361,16 @@ func (s *Server) catalogCandidatesLocked() []catalogCand {
 		if !d.Enabled {
 			continue
 		}
-		add(CatalogEntry{Kind: catalogKindDir, ID: d.ID, Number: d.Number, Name: d.Name,
+		e := CatalogEntry{Kind: catalogKindDir, ID: d.ID, Number: d.Number, Name: d.Name,
 			Owner: agencyName(d.OwnerAgencyID), Area: d.Area, Service: d.Service, Flags: catalogFlagOnline,
-			rule: copyRule(d.txRule()), guestsOK: d.AllowGuests, Image: imageID(s.effDirImageLocked(d))}, listedSet(d.Agencies), d.ShareAll)
+			rule: copyRule(d.txRule()), guestsOK: d.AllowGuests, Image: imageID(s.effDirImageLocked(d))}
+		if d.mapMarkerOn() {
+			// Its map position (dir_markers.go), so a plugin can check a
+			// marker against it.
+			e.Flags |= catalogFlagLocation
+			e.Lat, e.Lon = *d.Lat, *d.Lon
+		}
+		add(e, listedSet(d.Agencies), d.ShareAll)
 	}
 	for _, b := range s.lmrBridges {
 		if !b.Enabled {

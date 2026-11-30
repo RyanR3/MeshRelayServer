@@ -5037,16 +5037,20 @@ function lmrAtakFmt(v) {
 
 // The ATAK section of an owner's bridge card. base is the API prefix the card
 // belongs to ('/api/my-agency/lmr-bridges/' or '/api/lmr-bridges/');
-// stateHtml is the line saying where the marker goes.
-function lmrAtakSection(b, base, stateHtml) {
-    const draft = lmrAtakDrafts[b.id];
+// stateHtml is the line saying where the marker goes. dir: the same section
+// on a shared channel's card (base '/api/dir-channels/' or
+// '/api/my-agency/dir-channels/', PUT .../map with show_on_map).
+function lmrAtakSection(b, base, stateHtml, dir) {
+    const draftKey = (dir ? 'dir:' : '') + b.id;
+    const draft = lmrAtakDrafts[draftKey];
     const lat = draft ? draft.lat : lmrAtakFmt(b.lat);
     const lon = draft ? draft.lon : lmrAtakFmt(b.lon);
-    return `<div class="lmr-atak" data-bridge="${escapeAttr(b.id)}" data-base="${escapeAttr(base)}">
+    const on = dir ? b.show_on_map : b.show_in_atak;
+    return `<div class="lmr-atak" data-bridge="${escapeAttr(b.id)}" data-base="${escapeAttr(base)}"${dir ? ' data-kind="dir"' : ''}>
         <div class="lmr-atak-row">
-            <span class="lmr-atak-label">Show in ATAK</span>
+            <span class="lmr-atak-label">${dir ? 'Show on map' : 'Show in ATAK'}</span>
             <label class="toggle-switch lmr-atak-switch" title="Publish a map marker for this channel to the agency's TAK server">
-                <input type="checkbox" class="lmr-atak-on" ${b.show_in_atak ? 'checked' : ''}
+                <input type="checkbox" class="lmr-atak-on" ${on ? 'checked' : ''}
                        onchange="lmrAtakSave(this)">
                 <span class="toggle-slider"></span>
             </label>
@@ -5054,10 +5058,10 @@ function lmrAtakSection(b, base, stateHtml) {
                    value="${escapeAttr(lat)}" oninput="lmrAtakDraft(this)" aria-label="Latitude">
             <input type="text" inputmode="decimal" class="lmr-atak-coord lmr-atak-lon" placeholder="Longitude"
                    value="${escapeAttr(lon)}" oninput="lmrAtakDraft(this)" aria-label="Longitude">
-            <button class="btn-secondary lmr-atak-save" onclick="lmrAtakSave(this)">Save location</button>
+            <button class="btn-secondary lmr-atak-save" onclick="lmrAtakSave(this)">${dir ? 'Save position' : 'Save location'}</button>
         </div>
         ${stateHtml}
-        <div class="lmr-atak-note">${escapeHtml(LMR_ATAK_NOTE)}</div>
+        <div class="lmr-atak-note">${escapeHtml(dir ? DIR_MAP_NOTE : LMR_ATAK_NOTE)}</div>
     </div>`;
 }
 
@@ -5088,7 +5092,7 @@ function lmrAtakSuperState(b) {
 
 function lmrAtakDraft(el) {
     const box = el.closest('.lmr-atak');
-    lmrAtakDrafts[box.dataset.bridge] = {
+    lmrAtakDrafts[(box.dataset.kind === 'dir' ? 'dir:' : '') + box.dataset.bridge] = {
         lat: box.querySelector('.lmr-atak-lat').value,
         lon: box.querySelector('.lmr-atak-lon').value
     };
@@ -5101,6 +5105,7 @@ function lmrAtakSave(el) {
     const sw = box.querySelector('.lmr-atak-on');
     const latS = box.querySelector('.lmr-atak-lat').value.trim();
     const lonS = box.querySelector('.lmr-atak-lon').value.trim();
+    if (box.dataset.kind === 'dir') return dirMapSave(el, box, id, base, sw, latS, lonS);
     const refresh = () => (base.indexOf('/my-agency/') >= 0 ? fetchAgencyLmrBridges() : fetchLmrBridges());
 
     let lat = null, lon = null;
@@ -5108,7 +5113,7 @@ function lmrAtakSave(el) {
         lat = Number(latS);
         lon = Number(lonS);
         if (latS === '' || lonS === '' || !isFinite(lat) || !isFinite(lon)) {
-            showStatus('lmr-status', 'Enter both latitude and longitude as decimal degrees (for example 41.6512 and -74.6931)', 'warning');
+            showStatus('lmr-status', 'Enter both latitude and longitude as decimal degrees (for example 39.8283 and -98.5795)', 'warning');
             if (el === sw) sw.checked = !sw.checked;
             return;
         }
@@ -6313,7 +6318,7 @@ function dirInitForm() {
 function fetchDirChannels() {
     const isSuper = currentRole === 'super_admin';
     const latest = latestLoad('dir-channels');
-    Promise.all([
+    const main = Promise.all([
         fetch(dirBase()).then(r => r.json()).catch(() => []),
         fetch(isSuper ? '/api/agencies' : '/api/agencies/discoverable').then(r => r.json()).catch(() => []),
         fetch('/api/users').then(r => r.json()).catch(() => [])
@@ -6334,9 +6339,11 @@ function fetchDirChannels() {
         }
         renderDirChannels();
     });
+    return Promise.all([main, isSuper ? fetchDirAreas() : null]);
 }
 
 function renderDirChannels() {
+    mpRefreshIfOpen();
     const wrap = document.getElementById('dir-list');
     if (!wrap) return;
     const isSuper = currentRole === 'super_admin';
@@ -6398,6 +6405,7 @@ function renderDirChannels() {
                 ${shareOpts ? `<select class="dir-share-pick lmr-tx-policy"><option value="">Add an agency</option>${shareOpts}</select>
                 <button class="btn-secondary lmr-atak-save" onclick="dirShare(this, ${jsArg(d.id)})">Share</button>` : ''}
             </div>
+            ${lmrAtakSection(d, base, dirMapStateLine(d, isSuper), true)}
             ${lmrTxSection(d, base, isSuper, DIR_TX)}
         </div>`;
     }).join('');
@@ -6490,6 +6498,790 @@ function dirLeave(id) {
     dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/unshare', {}, 'Left the channel');
 }
 
+// --- Shared channels on the ATAK map (server dir_markers.go) ---------------
+// The owner (or the server admin) positions a channel and switches its
+// marker on; the server admin positions whole areas and picks what is
+// published: channel markers, area markers, both, or none.
+
+const DIR_MAP_NOTE = 'Anyone on this TAK server who can see the marker sees the channel\'s name, area and number, '
+    + 'even people whose agency cannot use the channel.';
+const DIR_MAP_MODES = [['channels', 'Channel markers'], ['areas', 'Area markers'], ['both', 'Channels and areas'], ['off', 'Off: no markers']];
+let dirAreas = [];
+let dirMapPlan = null;
+
+// Where a channel's marker goes, from map_state and the delivery the server
+// filled in (agency admin: map_marker; server admin: map_counts).
+function dirMapStateLine(d, isSuper) {
+    switch (d.map_state) {
+        case 'disabled': return lmrAtakStateLine(false, 'Marker not being sent: the channel is disabled.');
+        case 'mode': return lmrAtakStateLine(false, 'Marker not being sent: the server admin publishes area markers only, or no markers (Map markers).');
+        case 'capped': return lmrAtakStateLine(false, 'Marker not being sent: more channel markers are switched on than this server allows, so none is published. Use area markers, or switch some off.');
+        case 'on': break;
+        default: return lmrAtakStateLine(null, 'Off: no marker is sent.');
+    }
+    if (!isSuper) {
+        const m = d.map_marker || {};
+        const t = lmrAtakRoute(m.tak, m.master, m.sent, 'agency');
+        let text = 'Marker ' + (t.text.startsWith('not ') ? t.text : 'is being ' + t.text);
+        if ((d.agencies || []).length || d.share_all) text += ' Agencies this channel is shared with get it through their own TAK setup.';
+        return lmrAtakStateLine(t.ok, text);
+    }
+    const c = d.map_counts || {};
+    const n = k => Number(c[k]) || 0;
+    const sent = n('own') + n('master') + n('both');
+    const parts = [];
+    if (n('own')) parts.push(n('own') + ' on their own TAK server');
+    if (n('master')) parts.push(n('master') + ' through the master TAK server');
+    if (n('both')) parts.push(n('both') + ' on both');
+    if (n('none')) parts.push(n('none') + ' not sent (no TAK connection up)');
+    return lmrAtakStateLine(sent > 0, 'Marker on. Agencies: ' + (parts.join(', ') || 'none') + '.');
+}
+
+function dirMapSave(el, box, id, base, sw, latS, lonS) {
+    let lat = null, lon = null;
+    if (latS !== '' || lonS !== '') {
+        lat = Number(latS);
+        lon = Number(lonS);
+        if (latS === '' || lonS === '' || !isFinite(lat) || !isFinite(lon)) {
+            showStatus('dir-status', 'Enter both latitude and longitude as decimal degrees (for example 39.8283 and -98.5795)', 'warning');
+            if (el === sw) sw.checked = !sw.checked;
+            return;
+        }
+    }
+    if (sw.checked && lat === null) {
+        showStatus('dir-status', 'Set the channel\'s position before showing it on the map', 'warning');
+        sw.checked = false;
+        return;
+    }
+    fetch(base + encodeURIComponent(id) + '/map', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ show_on_map: sw.checked, lat: lat, lon: lon })
+    })
+    .then(r => r.json())
+    .then(d => {
+        if (d.error) { showStatus('dir-status', d.error, 'error'); fetchDirChannels(); return; }
+        delete lmrAtakDrafts['dir:' + id];
+        showStatus('dir-status', sw.checked ? 'Shown on the map' : (lat === null ? 'Map marker off, position cleared' : 'Map marker off, position saved'), 'success');
+        fetchDirChannels();
+    })
+    .catch(e => { showStatus('dir-status', 'Failed to save the map marker: ' + e.message, 'error'); fetchDirChannels(); });
+}
+
+function dirMapBulk() {
+    const box = document.getElementById('dir-map-bulk-lines');
+    const lines = box ? box.value : '';
+    if (!lines.trim()) { showStatus('dir-status', 'Paste one line per channel: channel number, latitude, longitude', 'warning'); return; }
+    dirCall('POST', dirBase() + '/map-bulk', { lines: lines }, d => 'Placed ' + d.updated + ' channel(s) on the map')
+        .then(d => { if (d && box) box.value = ''; });
+}
+
+function fetchDirAreas() {
+    const latest = latestLoad('dir-areas');
+    return fetch('/api/dir-areas').then(r => r.json()).then(d => {
+        if (!latest() || !d || d.error) return;
+        dirAreas = Array.isArray(d.areas) ? d.areas : [];
+        dirMapPlan = d.plan || null;
+        renderDirAreas();
+        mpRefreshIfOpen();
+    }).catch(() => {});
+}
+
+function renderDirAreas() {
+    const panel = document.getElementById('dir-map-panel');
+    if (!panel) return;
+    const pl = dirMapPlan || { marker_mode: 'channels' };
+    const mode = document.getElementById('dir-map-mode');
+    if (mode) {
+        mode.innerHTML = DIR_MAP_MODES.map(([v, l]) => `<option value="${escapeAttr(v)}" ${v === pl.marker_mode ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('');
+    }
+    const hint = document.getElementById('dir-map-hint');
+    if (hint) {
+        const msgs = [];
+        if (pl.capped) msgs.push(pl.channel_markers + ' channel markers are switched on, more than this server allows (' + pl.channel_marker_cap
+            + ', dir_map_markers_max): no channel marker is being published. Use area markers, or switch some off.');
+        if (pl.many_hint) msgs.push('Many markers: consider area markers (Map markers: Areas).');
+        hint.innerHTML = msgs.map(m => `<div class="lmr-atak-state lmr-atak-warn">${escapeHtml(m)}</div>`).join('');
+    }
+    const wrap = document.getElementById('dir-areas');
+    if (!wrap) return;
+    if (!dirAreas.length) { wrap.innerHTML = '<div class="ma-empty">No areas yet: give shared channels an area.</div>'; return; }
+    wrap.innerHTML = dirAreas.slice(0, DIR_RENDER_MAX).map(a => `<div class="dir-area-row lmr-atak" data-area="${escapeAttr(a.name)}">
+        <span class="ma-patch-title">${escapeHtml(a.name)}</span>
+        <span class="lmr-atak-note">${a.orphaned ? 'no channels' : escapeHtml(a.enabled + ' of ' + a.channels + ' channels enabled')}${a.published ? ' &middot; published' : ''}</span>
+        <input type="text" inputmode="decimal" class="lmr-atak-coord dir-area-lat" placeholder="Latitude" value="${escapeAttr(lmrAtakFmt(a.lat))}" aria-label="Latitude">
+        <input type="text" inputmode="decimal" class="lmr-atak-coord dir-area-lon" placeholder="Longitude" value="${escapeAttr(lmrAtakFmt(a.lon))}" aria-label="Longitude">
+        <label class="dir-check"><input type="checkbox" class="dir-area-on" ${a.show_on_map ? 'checked' : ''}> Show</label>
+        <button class="btn-secondary lmr-atak-save" onclick="dirAreaSave(this)">Save</button>
+        ${a.record ? '<button class="ma-patch-remove" onclick="dirAreaRemove(this)" title="Remove this area\'s marker">&times;</button>' : ''}
+    </div>`).join('') + (dirAreas.length > DIR_RENDER_MAX ? `<div class="ma-empty">${dirAreas.length - DIR_RENDER_MAX} more areas not shown.</div>` : '');
+}
+
+function dirAreaCall(method, path, body, okMsg) {
+    return fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(r => r.json())
+        .then(d => {
+            if (d.error) { showStatus('dir-status', d.error, 'error'); return null; }
+            showStatus('dir-status', typeof okMsg === 'function' ? okMsg(d) : okMsg, 'success');
+            fetchDirChannels();
+            return d;
+        })
+        .catch(e => { showStatus('dir-status', 'Failed: ' + e.message, 'error'); return null; });
+}
+
+function dirAreaSave(el) {
+    const row = el.closest('.dir-area-row');
+    const latS = row.querySelector('.dir-area-lat').value.trim();
+    const lonS = row.querySelector('.dir-area-lon').value.trim();
+    const on = row.querySelector('.dir-area-on').checked;
+    let lat = null, lon = null;
+    if (latS !== '' || lonS !== '') {
+        lat = Number(latS); lon = Number(lonS);
+        if (latS === '' || lonS === '' || !isFinite(lat) || !isFinite(lon)) {
+            showStatus('dir-status', 'Enter both latitude and longitude as decimal degrees', 'warning'); return;
+        }
+    }
+    if (on && lat === null) { showStatus('dir-status', 'Set the area\'s position before showing it on the map', 'warning'); return; }
+    dirAreaCall('POST', '/api/dir-areas', { name: row.dataset.area, lat: lat, lon: lon, show_on_map: on }, 'Area saved');
+}
+
+function dirAreaRemove(el) {
+    const name = el.closest('.dir-area-row').dataset.area;
+    if (!confirm('Remove the map marker of "' + name + '"?')) return;
+    dirAreaCall('POST', '/api/dir-areas/remove', { name: name }, 'Area marker removed');
+}
+
+function dirAreaBulk() {
+    const box = document.getElementById('dir-area-bulk-lines');
+    if (!box || !box.value.trim()) { showStatus('dir-status', 'Paste one line per area: area, latitude, longitude', 'warning'); return; }
+    dirAreaCall('POST', '/api/dir-areas/bulk', { lines: box.value }, d => 'Placed ' + d.updated + ' area(s) on the map')
+        .then(d => { if (d) box.value = ''; });
+}
+
+function dirMapMode(el) {
+    const label = (DIR_MAP_MODES.find(m => m[0] === el.value) || ['', el.value])[1];
+    dirAreaCall('PUT', '/api/dir-channels/map-settings', { marker_mode: el.value }, 'Map markers: ' + label);
+}
+
+
+// --- Place on map: click shared channels (and areas) onto a map -------------
+// A split view over the Shared Channels page: the list on the left, a map on
+// the right. Select an item, click the map: the marker is saved at once
+// through the same routes as the forms (PUT .../dir-channels/{id}/map,
+// POST /api/dir-areas), then the next unplaced item is selected. Pins drag to
+// move; Undo restores the previous switch and position. The map is the
+// console's (dispatch.js initMap): the vendored Leaflet, the same base maps
+// and the agency's custom maps from the Maps page (/api/dispatch/maps).
+
+// BEGIN map-place-logic
+// Pure helpers (no DOM, no Leaflet), tested by webtest/map_place_test.mjs.
+const MP_UNDO_MAX = 20;
+
+function mpNum(v) { return typeof v === 'number' && isFinite(v) ? v : null; }
+
+// Placed: the marker is switched on and has a position.
+function mpIsPlaced(it) { return !!(it && it.show_on_map) && mpNum(it.lat) !== null && mpNum(it.lon) !== null; }
+
+function mpChannelItem(d) {
+    return { key: 'c:' + d.id, kind: 'channel', id: d.id, name: d.name || '', number: d.number, area: d.area || '',
+        enabled: d.enabled !== false, map_state: d.map_state || '', show_on_map: !!d.show_on_map, lat: mpNum(d.lat), lon: mpNum(d.lon) };
+}
+
+function mpAreaItem(a) {
+    return { key: 'a:' + String(a.name || '').trim().toLowerCase(), kind: 'area', name: a.name || '', area: '',
+        channels: a.channels || 0, enabled: a.enabled || 0, record: !!a.record,
+        show_on_map: !!a.show_on_map, lat: mpNum(a.lat), lon: mpNum(a.lon) };
+}
+
+// Channel number order (areas: by name), the order "next" follows.
+function mpCompare(a, b) {
+    const na = typeof a.number === 'number' ? a.number : Infinity;
+    const nb = typeof b.number === 'number' ? b.number : Infinity;
+    if (na !== nb) return na < nb ? -1 : 1;
+    const sa = a.name.toLowerCase(), sb = b.name.toLowerCase();
+    return sa < sb ? -1 : sa > sb ? 1 : (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+}
+
+// The list as shown: unplaced first, then placed, each in number order.
+function mpOrder(items) {
+    const s = items.slice().sort(mpCompare);
+    return s.filter(x => !mpIsPlaced(x)).concat(s.filter(mpIsPlaced));
+}
+
+function mpMatches(it, q) {
+    q = String(q || '').trim().toLowerCase();
+    if (!q) return true;
+    return [it.name, it.area, it.number === undefined ? '' : String(it.number)].some(v => String(v).toLowerCase().includes(q));
+}
+
+function mpCount(items) { return { placed: items.filter(mpIsPlaced).length, total: items.length }; }
+
+// The unplaced item after afterKey in number order, wrapping round; never
+// afterKey itself. null when nothing else is unplaced. afterKey null or not
+// found: the first unplaced.
+function mpNextUnplaced(items, afterKey) {
+    const s = items.slice().sort(mpCompare);
+    const i = s.findIndex(x => x.key === afterKey);
+    for (let n = 1; n <= s.length; n++) {
+        const x = s[(i + n + s.length) % s.length];
+        if (x.key !== afterKey && !mpIsPlaced(x)) return x.key;
+    }
+    return null;
+}
+
+// What a save or an undo sends: the switch, the position, and for areas
+// whether the area has a marker record at all (none: undo removes it).
+function mpStateOf(it) {
+    const st = { show_on_map: !!it.show_on_map, lat: mpNum(it.lat), lon: mpNum(it.lon) };
+    if (it.kind === 'area') st.record = !!it.record;
+    return st;
+}
+
+function mpActionKind(before, after) {
+    if (!mpIsPlaced(after)) return 'remove';
+    return mpIsPlaced(before) ? 'move' : 'place';
+}
+
+function mpActionText(kind, name) {
+    return (kind === 'place' ? 'Placed ' : kind === 'move' ? 'Moved ' : 'Took off the map: ') + name;
+}
+
+// The request for a state: { method, path, body }. base: the caller's
+// dir-channels prefix ('/api/dir-channels' or '/api/my-agency/dir-channels').
+function mpRequest(it, st, base) {
+    if (it.kind === 'area') {
+        if (st.record === false) return { method: 'POST', path: '/api/dir-areas/remove', body: { name: it.name } };
+        return { method: 'POST', path: '/api/dir-areas', body: { name: it.name, lat: st.lat, lon: st.lon, show_on_map: st.show_on_map } };
+    }
+    return { method: 'PUT', path: base + '/' + encodeURIComponent(it.id) + '/map', body: { show_on_map: st.show_on_map, lat: st.lat, lon: st.lon } };
+}
+
+function mpUndoPush(stack, entry) {
+    stack.push(entry);
+    while (stack.length > MP_UNDO_MAX) stack.shift();
+    return stack;
+}
+
+// A clicked or dragged point: longitude wrapped into -180..180 (the map
+// repeats sideways), both rounded to 6 decimals (about 10 cm).
+function mpNormLatLng(lat, lng) {
+    const r = v => Math.round(v * 1e6) / 1e6;
+    let lon = ((lng + 180) % 360 + 360) % 360 - 180;
+    if (lon === -180 && lng > 0) lon = 180;
+    return { lat: r(Math.max(-90, Math.min(90, lat))), lon: r(lon) };
+}
+
+// "39.83, -98.58" (comma, space or semicolon between) -> { lat, lon } or
+// { error }.
+function mpParseLatLon(s) {
+    const parts = String(s || '').trim().split(/[\s,;]+/).filter(Boolean);
+    if (parts.length !== 2) return { error: 'Enter latitude and longitude, for example 39.83, -98.58' };
+    const lat = Number(parts[0]), lon = Number(parts[1]);
+    if (!isFinite(lat) || !isFinite(lon)) return { error: 'Enter latitude and longitude as decimal degrees, for example 39.83, -98.58' };
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return { error: 'Latitude must be -90 to 90 and longitude -180 to 180' };
+    return { lat, lon };
+}
+// END map-place-logic
+
+let mpMap = null;
+let mpPins = null;              // L.layerGroup of the current tab's pins
+let mpPinByKey = new Map();
+let mpTab = 'channels';
+let mpSel = null;               // selected item key
+let mpUndoStack = [];
+let mpBusy = false;
+let mpDragging = false;
+let mpLeaflet = null;           // Promise: Leaflet loaded
+let mpFitted = false;
+
+function mpIsOpen() {
+    const o = document.getElementById('mp-overlay');
+    return !!o && o.style.display !== 'none';
+}
+
+// Leaflet is loaded the first time the view opens: the rest of the
+// dashboard does not need it. Same files as the console (web/vendor/leaflet).
+function mpEnsureLeaflet() {
+    if (typeof L !== 'undefined') return Promise.resolve();
+    if (mpLeaflet) return mpLeaflet;
+    mpLeaflet = new Promise((resolve, reject) => {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet';
+        css.href = 'vendor/leaflet/leaflet.css';
+        document.head.appendChild(css);
+        const js = document.createElement('script');
+        js.src = 'vendor/leaflet/leaflet.js';
+        js.onload = () => resolve();
+        js.onerror = () => { mpLeaflet = null; reject(new Error('the map library did not load')); };
+        document.head.appendChild(js);
+    });
+    return mpLeaflet;
+}
+
+function mpItems(tab) {
+    if ((tab || mpTab) === 'areas') return dirAreas.map(mpAreaItem);
+    return dirChannels.filter(d => d.access === 'owner').map(mpChannelItem);
+}
+
+function mpFind(key) { return mpItems().find(x => x.key === key) || null; }
+
+function mpMsg(text, type) {
+    const el = document.getElementById('mp-msg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'mp-msg' + (text ? ' mp-msg-' + (type || 'info') : '');
+}
+
+function mpOpen() {
+    const o = document.getElementById('mp-overlay');
+    if (!o) return;
+    const isSuper = currentRole === 'super_admin';
+    if (!isSuper && mpTab === 'areas') mpTab = 'channels';
+    o.style.display = 'flex';
+    document.body.classList.add('mp-noscroll');
+    mpUndoStack = [];
+    mpSel = null;
+    mpFitted = false;
+    mpMsg('Loading...', 'info');
+    mpRenderTabs();
+    Promise.all([
+        Promise.resolve(fetchDirChannels()).catch(() => {}),
+        mpEnsureLeaflet().then(mpInitMap)
+    ]).then(() => {
+        mpSel = mpNextUnplaced(mpItems(), null);
+        mpMsg(mpSel ? 'Click the map to place the selected ' + (mpTab === 'areas' ? 'area' : 'channel') + '.' : '', 'info');
+        mpRender();
+        mpFit();
+    }).catch(e => {
+        mpMsg('The map cannot open: ' + e.message + '. Type positions in the channel cards instead.', 'error');
+        mpRender();
+    });
+}
+
+function mpClose() {
+    const o = document.getElementById('mp-overlay');
+    if (o) o.style.display = 'none';
+    document.body.classList.remove('mp-noscroll');
+    fetchDirChannels();   // the cards show the new positions
+}
+
+function mpRenderTabs() {
+    const isSuper = currentRole === 'super_admin';
+    const tabs = document.getElementById('mp-tabs');
+    if (tabs) tabs.style.display = isSuper ? '' : 'none';
+    document.querySelectorAll('#mp-tabs .mp-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === mpTab));
+}
+
+function mpSetTab(tab) {
+    if (tab === 'areas' && currentRole !== 'super_admin') return;
+    if (tab === mpTab) return;
+    mpTab = tab;
+    mpSel = mpNextUnplaced(mpItems(), null);
+    const box = document.getElementById('mp-search');
+    if (box) box.value = '';
+    mpMsg('', '');
+    mpRenderTabs();
+    mpRender();
+    mpFitted = false;
+    mpFit();
+}
+
+// The console's base maps (dispatch.js initMap), same URLs and options.
+function mpBaseLayers() {
+    return {
+        'Dark': L.layerGroup([
+            L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+                { maxZoom: 16, attribution: 'Tiles &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors' }),
+            L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+                { maxZoom: 16 }),
+        ]),
+        'Streets': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors', referrerPolicy: 'strict-origin-when-cross-origin' }),
+        'Satellite': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            { maxZoom: 19, attribution: 'Imagery &copy; Esri' }),
+        'Topo': L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+            { maxZoom: 17, attribution: '&copy; OpenStreetMap contributors, SRTM | &copy; OpenTopoMap', referrerPolicy: 'strict-origin-when-cross-origin' }),
+    };
+}
+
+function mpInitMap() {
+    if (mpMap) { mpMap.invalidateSize({ pan: false }); return; }
+    const view = loadPref('dash.mp.view', null);
+    mpMap = L.map('mp-map', { zoomControl: true, attributionControl: true })
+        .setView(view ? [view.lat, view.lon] : [39.5, -98.35], view ? view.zoom : 4);
+    const layers = mpBaseLayers();
+    const base = loadPref('dash.mp.layer', 'Streets');
+    (layers[base] || layers.Streets).addTo(mpMap);
+    const control = L.control.layers(layers, null, { position: 'topleft' }).addTo(mpMap);
+    mpMap.on('baselayerchange', e => savePref('dash.mp.layer', e.name));
+    mpMap.on('moveend', () => { const c = mpMap.getCenter(); savePref('dash.mp.view', { lat: c.lat, lon: c.lng, zoom: mpMap.getZoom() }); });
+    mpMap.on('click', e => mpMapClick(e.latlng));
+    mpPins = L.layerGroup().addTo(mpMap);
+    mpLoadCustomLayers(control, layers, base);
+    if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(() => mpMap.invalidateSize({ pan: false })).observe(document.getElementById('mp-map'));
+    }
+    setTimeout(() => mpMap.invalidateSize({ pan: false }), 0);
+}
+
+// The agency's custom maps from the Maps page, as on the console.
+function mpLoadCustomLayers(control, builtIn, savedBase) {
+    fetch('/api/dispatch/maps').then(r => r.ok ? r.json() : []).then(list => {
+        if (!Array.isArray(list) || !list.length) return;
+        const isSuper = currentRole === 'super_admin';
+        for (const m of list) {
+            if (!m || typeof m.url !== 'string') continue;
+            let label = String(m.name || 'Map');
+            if (isSuper && m.agency) {
+                const a = (dirDirectory || []).find(x => x.id === m.agency);
+                label += ' (' + (a ? a.name || a.id : m.agency) + ')';
+            }
+            if (builtIn[label]) label += ' (custom)';
+            const opts = { maxZoom: m.max_zoom || 19, opacity: m.opacity || 1,
+                attribution: m.attribution ? escapeHtml(m.attribution) : '', referrerPolicy: 'strict-origin-when-cross-origin' };
+            if (m.subdomains) opts.subdomains = m.subdomains;
+            const layer = L.tileLayer(m.url, opts);
+            const name = escapeHtml(label);   // the layer control shows names as HTML
+            if (m.kind === 'overlay') control.addOverlay(layer, name);
+            else {
+                control.addBaseLayer(layer, name);
+                if (name === savedBase && !builtIn[savedBase]) {
+                    Object.values(builtIn).forEach(l => mpMap.removeLayer(l));
+                    layer.addTo(mpMap);
+                }
+            }
+        }
+    }).catch(() => {});
+}
+
+function mpFit() {
+    if (!mpMap || mpFitted) return;
+    const pts = mpItems().filter(mpIsPlaced).map(x => [x.lat, x.lon]);
+    if (!pts.length) return;
+    mpFitted = true;
+    if (pts.length === 1) mpMap.setView(pts[0], Math.max(mpMap.getZoom(), 12));
+    else mpMap.fitBounds(L.latLngBounds(pts), { padding: [40, 40], maxZoom: 14 });
+}
+
+function mpRender() {
+    mpRenderMode();
+    mpRenderList();
+    mpRenderSelected();
+    mpRenderPins();
+    const u = document.getElementById('mp-undo');
+    if (u) {
+        const top = mpUndoStack[mpUndoStack.length - 1];
+        u.disabled = !top || mpBusy;
+        u.title = top ? 'Undo: ' + mpActionText(top.action, top.name) : 'Nothing to undo';
+    }
+}
+
+// Called when the page's data is reloaded while the view is open.
+function mpRefreshIfOpen() {
+    if (!mpIsOpen() || mpBusy || mpDragging) return;
+    if (mpSel && !mpFind(mpSel)) mpSel = mpNextUnplaced(mpItems(), null);
+    mpRender();
+}
+
+// What the marker mode means for this tab, so a save never looks like it
+// published something it did not.
+function mpRenderMode() {
+    const el = document.getElementById('mp-mode');
+    if (!el) return;
+    const isSuper = currentRole === 'super_admin';
+    const msgs = [];
+    const warn = [];
+    const mode = isSuper && dirMapPlan ? dirMapPlan.marker_mode : '';
+    if (mpTab === 'areas') {
+        if (mode === 'channels' || mode === 'off') warn.push('Area markers are not published now (Map markers: '
+            + (mode === 'off' ? 'off' : 'channel markers only') + '). Positions are saved and used once area markers are switched on.');
+        msgs.push('Placing an area switches its marker on.');
+    } else {
+        const items = mpItems();
+        if (mode === 'areas' || mode === 'off' || (!isSuper && items.some(x => x.map_state === 'mode'))) {
+            warn.push('Channel markers are not published now: the server admin publishes area markers only, or no markers. '
+                + 'Positions are saved and used once channel markers are switched on.');
+        }
+        if ((isSuper && dirMapPlan && dirMapPlan.capped) || items.some(x => x.map_state === 'capped')) {
+            warn.push('More channel markers are switched on than this server allows, so no channel marker is published.');
+        }
+        msgs.push('Placing a channel switches its map marker on: it goes to TAK at once. ' + DIR_MAP_NOTE);
+    }
+    el.textContent = '';
+    for (const w of warn) {
+        const d = document.createElement('div');
+        d.className = 'lmr-atak-state lmr-atak-warn';
+        d.textContent = w;
+        el.appendChild(d);
+    }
+    for (const m of msgs) {
+        const d = document.createElement('div');
+        d.className = 'lmr-atak-note';
+        d.textContent = m;
+        el.appendChild(d);
+    }
+}
+
+function mpRenderList() {
+    const wrap = document.getElementById('mp-list');
+    if (!wrap) return;
+    const items = mpItems();
+    const c = mpCount(items);
+    const count = document.getElementById('mp-count');
+    if (count) count.textContent = c.placed + ' of ' + c.total + ' placed';
+    const box = document.getElementById('mp-search');
+    const q = box ? box.value : '';
+    const shown = mpOrder(items).filter(x => mpMatches(x, q));
+    wrap.textContent = '';
+    if (!shown.length) {
+        const e = document.createElement('div');
+        e.className = 'ma-empty';
+        e.textContent = q ? 'Nothing matches.'
+            : mpTab === 'areas' ? 'No areas yet: give shared channels an area.' : 'No shared channels your agency owns.';
+        wrap.appendChild(e);
+        return;
+    }
+    for (const it of shown.slice(0, DIR_RENDER_MAX)) {
+        const row = document.createElement('div');
+        row.className = 'mp-row' + (it.key === mpSel ? ' selected' : '') + (mpIsPlaced(it) ? ' placed' : '');
+        row.dataset.key = it.key;
+        row.setAttribute('role', 'button');
+        row.tabIndex = 0;
+        row.onclick = () => mpSelect(it.key, true);
+        row.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); mpSelect(it.key, true); } };
+        const dot = document.createElement('span');
+        dot.className = 'mp-dot';
+        const text = document.createElement('div');
+        text.className = 'mp-row-text';
+        const name = document.createElement('div');
+        name.className = 'mp-row-name';
+        name.textContent = it.name;
+        const sub = document.createElement('div');
+        sub.className = 'mp-row-sub';
+        const bits = [];
+        if (it.kind === 'channel') {
+            bits.push('Channel ' + it.number);
+            if (it.area) bits.push(it.area);
+        } else {
+            bits.push(it.channels ? it.enabled + ' of ' + it.channels + ' channels enabled' : 'no channels');
+        }
+        bits.push(mpIsPlaced(it) ? 'placed' : (it.lat !== null ? 'off the map (position kept)' : 'not placed'));
+        if (it.kind === 'channel' && !it.enabled) bits.push('disabled');
+        sub.textContent = bits.join(' · ');
+        text.append(name, sub);
+        row.append(dot, text);
+        wrap.appendChild(row);
+    }
+    if (shown.length > DIR_RENDER_MAX) {
+        const e = document.createElement('div');
+        e.className = 'ma-empty';
+        e.textContent = (shown.length - DIR_RENDER_MAX) + ' more: search to narrow the list.';
+        wrap.appendChild(e);
+    }
+}
+
+function mpRenderSelected() {
+    const el = document.getElementById('mp-selected');
+    if (!el) return;
+    el.textContent = '';
+    const it = mpSel ? mpFind(mpSel) : null;
+    const line = document.createElement('div');
+    line.className = 'mp-sel-text';
+    if (!it) {
+        const items = mpItems();
+        line.textContent = items.length && !items.some(x => !mpIsPlaced(x))
+            ? 'All ' + items.length + ' placed. Click a pin to move it or take it off the map.'
+            : 'Pick ' + (mpTab === 'areas' ? 'an area' : 'a channel') + ' in the list, then click the map.';
+        el.appendChild(line);
+        return;
+    }
+    const strong = document.createElement('strong');
+    strong.textContent = it.name + (it.kind === 'channel' ? ' (' + it.number + ')' : '');
+    line.append('Selected: ', strong);
+    const hint = document.createElement('div');
+    hint.className = 'lmr-atak-note';
+    hint.textContent = mpIsPlaced(it)
+        ? 'At ' + it.lat.toFixed(5) + ', ' + it.lon.toFixed(5) + '. Click the map or drag the pin to move it.'
+        : 'Click the map to place it.';
+    el.append(line, hint);
+    if (mpIsPlaced(it)) {
+        const off = document.createElement('button');
+        off.className = 'btn-secondary lmr-atak-save';
+        off.textContent = 'Take off map';
+        off.onclick = () => mpTakeOff(it.key);
+        el.appendChild(off);
+    }
+}
+
+function mpPinIcon(it, selected) {
+    return L.divIcon({ className: '', iconSize: [0, 0],
+        html: `<div class="mp-pin${selected ? ' selected' : ''}${it.kind === 'area' ? ' area' : ''}"><div class="mp-pin-dot"></div>`
+            + `<div class="mp-pin-label">${escapeHtml(it.name)}</div></div>` });
+}
+
+function mpRenderPins() {
+    if (!mpMap || !mpPins || mpDragging) return;
+    mpPins.clearLayers();
+    mpPinByKey = new Map();
+    for (const it of mpItems()) {
+        if (!mpIsPlaced(it)) continue;
+        const sel = it.key === mpSel;
+        const m = L.marker([it.lat, it.lon], { icon: mpPinIcon(it, sel), draggable: true, keyboard: false, autoPan: true,
+            zIndexOffset: sel ? 1000 : 0, title: it.kind === 'channel' ? it.name + ' (' + it.number + ')' : it.name });
+        const key = it.key;
+        m.on('click', () => mpSelect(key, false));
+        m.on('dragstart', () => { mpDragging = true; });
+        m.on('dragend', e => {
+            mpDragging = false;
+            const p = e.target.getLatLng();
+            const cur = mpFind(key);
+            if (!cur) { mpRender(); return; }
+            const n = mpNormLatLng(p.lat, p.lng);
+            const after = { show_on_map: true, lat: n.lat, lon: n.lon };
+            if (cur.kind === 'area') after.record = true;
+            mpCommit(cur, after, { drag: true });
+        });
+        m.addTo(mpPins);
+        mpPinByKey.set(key, m);
+    }
+}
+
+function mpSelect(key, pan) {
+    mpSel = key;
+    mpRender();
+    const it = mpFind(key);
+    if (pan && it && mpIsPlaced(it) && mpMap) mpMap.panTo([it.lat, it.lon]);
+    const row = document.querySelector('#mp-list .mp-row.selected');
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+}
+
+function mpMapClick(latlng) {
+    if (mpBusy) { mpMsg('Still saving the last change...', 'info'); return; }
+    const it = mpSel ? mpFind(mpSel) : null;
+    if (!it) { mpMsg('Pick ' + (mpTab === 'areas' ? 'an area' : 'a channel') + ' in the list first.', 'info'); return; }
+    const n = mpNormLatLng(latlng.lat, latlng.lng);
+    const after = { show_on_map: true, lat: n.lat, lon: n.lon };
+    if (it.kind === 'area') after.record = true;
+    mpCommit(it, after, {});
+}
+
+function mpTakeOff(key) {
+    if (mpBusy) { mpMsg('Still saving the last change...', 'info'); return; }
+    const it = mpFind(key);
+    if (!it || !mpIsPlaced(it)) return;
+    // The position is kept: the marker is only switched off.
+    mpCommit(it, Object.assign(mpStateOf(it), { show_on_map: false }), {});
+}
+
+// Show the change on the map before the server answers; mpRender() puts
+// every pin back where the data says if the save fails.
+function mpShowPending(it, after) {
+    if (!mpMap || !mpPins) return;
+    const pin = mpPinByKey.get(it.key);
+    if (!mpIsPlaced(after)) { if (pin) mpPins.removeLayer(pin); return; }
+    if (pin) pin.setLatLng([after.lat, after.lon]);
+    else L.marker([after.lat, after.lon], { icon: mpPinIcon(it, true), keyboard: false, opacity: 0.6 }).addTo(mpPins);
+}
+
+function mpSend(it, st) {
+    const rq = mpRequest(it, st, dirBase());
+    return fetch(rq.path, { method: rq.method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rq.body) })
+        .then(r => r.json().catch(() => ({})).then(d => {
+            if (!r.ok || !d || d.error) return { ok: false, error: (d && d.error) || ('the server answered ' + r.status) };
+            return { ok: true, data: d };
+        }))
+        .catch(e => ({ ok: false, error: e.message || 'network error' }));
+}
+
+// Record a saved state in the page's data (the list, pins and cards read it).
+function mpStore(it, st, data) {
+    if (it.kind === 'area') {
+        const a = dirAreas.find(x => mpAreaItem(x).key === it.key);
+        if (!a) return;
+        a.show_on_map = st.show_on_map; a.lat = st.lat; a.lon = st.lon; a.record = st.record !== false;
+        return;
+    }
+    const d = dirChannels.find(x => x.id === it.id);
+    if (!d) return;
+    if (data && data.channel && data.channel.id === it.id) Object.assign(d, data.channel);
+    else Object.assign(d, { show_on_map: st.show_on_map, lat: st.lat, lon: st.lon });
+    delete lmrAtakDrafts['dir:' + it.id];   // a half-typed card position would hide the new one
+}
+
+// Save one item's new state. opts.undo: restoring a previous state (no new
+// undo entry, no auto-advance). opts.drag: a pin was dragged (the selection
+// stays). Otherwise a placement or a move by click moves on to the next
+// unplaced item; taking a marker off keeps it selected.
+function mpCommit(it, after, opts) {
+    if (mpBusy) { mpMsg('Still saving the last change...', 'info'); mpRender(); return Promise.resolve(false); }
+    const before = mpStateOf(it);
+    const action = opts.undo ? opts.undo.action : mpActionKind(before, after);
+    mpBusy = true;
+    mpShowPending(it, after);
+    mpMsg('Saving...', 'info');
+    const u = document.getElementById('mp-undo');
+    if (u) u.disabled = true;
+    return mpSend(it, after).then(res => {
+        mpBusy = false;
+        if (!res.ok) {
+            mpMsg((opts.undo ? 'Undo failed: ' : 'Not saved: ') + res.error, 'error');
+            mpRender();   // the pin goes back
+            return false;
+        }
+        mpStore(it, after, res.data);
+        if (opts.undo) {
+            mpSel = it.key;
+            mpMsg('Undone: ' + mpActionText(action, it.name), 'success');
+        } else {
+            mpUndoPush(mpUndoStack, { key: it.key, kind: it.kind, id: it.id, name: it.name, action, before, after });
+            let text = mpActionText(action, it.name);
+            if (action !== 'remove' && !opts.drag) {
+                const next = mpNextUnplaced(mpItems(), it.key);
+                mpSel = next;
+                const n = next ? mpFind(next) : null;
+                text += n ? '. Next: ' + n.name : '. Everything is placed.';
+            }
+            mpMsg(text, 'success');
+        }
+        mpRender();
+        if (mpSel) {
+            const row = document.querySelector('#mp-list .mp-row.selected');
+            if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+        }
+        return true;
+    });
+}
+
+function mpUndo() {
+    if (mpBusy) { mpMsg('Still saving the last change...', 'info'); return; }
+    const top = mpUndoStack[mpUndoStack.length - 1];
+    if (!top) return;
+    const items = mpItems(top.kind === 'area' ? 'areas' : 'channels');
+    const it = items.find(x => x.key === top.key);
+    if (!it) { mpUndoStack.pop(); mpMsg('Cannot undo: ' + top.name + ' no longer exists.', 'error'); mpRender(); return; }
+    if (top.kind !== (mpTab === 'areas' ? 'area' : 'channel')) {
+        mpTab = top.kind === 'area' ? 'areas' : 'channels';
+        mpRenderTabs();
+    }
+    mpUndoStack.pop();
+    mpCommit(it, top.before, { undo: top }).then(ok => { if (!ok) { mpUndoStack.push(top); mpRender(); } });
+}
+
+function mpGoto() {
+    const box = document.getElementById('mp-goto');
+    const p = mpParseLatLon(box ? box.value : '');
+    if (p.error) { mpMsg(p.error, 'error'); return; }
+    if (!mpMap) return;
+    mpMap.setView([p.lat, p.lon], Math.max(mpMap.getZoom(), 12), { animate: false });
+    mpMsg('Map centred on ' + p.lat + ', ' + p.lon + '.', 'info');
+}
+
+document.addEventListener('keydown', e => {
+    if (!mpIsOpen()) return;
+    const typing = e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+    if (e.key === 'Escape') { mpClose(); return; }
+    if (!typing && (e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); mpUndo(); }
+});
 
 // --- Channel images (server channel_images.go) --------------------------------
 // A thumbnail with Upload and Remove, for a talkgroup, the agency logo, a

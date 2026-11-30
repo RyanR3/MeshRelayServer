@@ -722,11 +722,13 @@ type cotEvent struct {
 	} `xml:"detail"`
 }
 
-// isMeshRelayMarker: the event is a MeshRelay server's LMR channel marker
-// (ours echoed back, or another MeshRelay server's on the same TAK server),
-// known by its <__meshrelay> detail or, failing that, by its uid.
+// isMeshRelayMarker: the event is a MeshRelay server's map marker (an LMR
+// channel, lmr_atak.go; a shared channel or an area, dir_markers.go), ours
+// echoed back or another MeshRelay server's on the same TAK server, known by
+// its <__meshrelay> detail or, failing that, by its uid.
 func isMeshRelayMarker(ev *cotEvent) bool {
-	return ev.Detail.MeshRelay != nil || strings.HasPrefix(ev.UID, lmrMarkerUIDPrefix)
+	return ev.Detail.MeshRelay != nil || strings.HasPrefix(ev.UID, lmrMarkerUIDPrefix) ||
+		strings.HasPrefix(ev.UID, sharedMarkerUIDPrefix) || strings.HasPrefix(ev.UID, areaMarkerUIDPrefix)
 }
 
 func parseCotTime(s string) time.Time {

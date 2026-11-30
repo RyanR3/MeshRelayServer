@@ -196,6 +196,42 @@
     ok(/POST \/api\/dir-channels\/bulk .*"lines":"A, North\\nB"/.test(window.__dirBodies.join(' | ')) && /"owner_agency_id":"fire"/.test(window.__dirBodies.join(' | ')),
        'bulk create body: ' + window.__dirBodies.join(' | '));
 
+    // Map markers on shared channels: the owner's card, the server admin's panel.
+    await wait(300);
+    const mBox = (i) => dCards()[i].querySelector('.lmr-atak[data-kind="dir"]');
+    ok(mBox(0) && mBox(0).querySelector('.lmr-atak-on').checked && mBox(0).querySelector('.lmr-atak-lat').value === '39.8283'
+       && /Show on map/.test(mBox(0).textContent) && /even people whose agency cannot use the channel/.test(mBox(0).textContent),
+       'shared channel card: map switch, position and the disclosure warning');
+    ok(/Marker on\. Agencies: 2 on their own TAK server, 1 through the master TAK server, 3 not sent/.test(mBox(0).textContent),
+       'super admin map delivery counts: ' + (mBox(0) && mBox(0).textContent.replace(/\s+/g, ' ')));
+    ok(mBox(1) && !mBox(1).querySelector('.lmr-atak-on').checked && /Off: no marker is sent/.test(mBox(1).textContent), 'channel without a marker: off');
+    window.__dirBodies = [];
+    mBox(1).querySelector('.lmr-atak-on').checked = true; lmrAtakSave(mBox(1).querySelector('.lmr-atak-on')); await wait(100);
+    ok(window.__dirBodies.length === 0 && !mBox(1).querySelector('.lmr-atak-on').checked, 'switching on without a position refused in the page');
+    mBox(1).querySelector('.lmr-atak-lat').value = '40.5'; mBox(1).querySelector('.lmr-atak-lon').value = '-97.25';
+    lmrAtakDraft(mBox(1).querySelector('.lmr-atak-lat'));
+    mBox(1).querySelector('.lmr-atak-on').checked = true; lmrAtakSave(mBox(1).querySelector('.lmr-atak-on')); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d2\/map \{"show_on_map":true,"lat":40\.5,"lon":-97\.25\}/.test(window.__dirBodies.join(' | ')), 'map PUT body: ' + window.__dirBodies.join(' | '));
+    document.getElementById('dir-map-bulk-lines').value = '25000, 39.1, -98.2';
+    dirMapBulk(); await wait(300);
+    ok(/POST \/api\/dir-channels\/map-bulk \{"lines":"25000, 39.1, -98.2"\}/.test(window.__dirBodies.join(' | ')), 'map bulk body');
+    const hint = document.getElementById('dir-map-hint').textContent;
+    ok(/2101 channel markers are switched on, more than this server allows \(2000/.test(hint) && /consider area markers/.test(hint), 'cap and many-markers hint: ' + hint);
+    ok(document.getElementById('dir-map-mode').value === 'channels', 'marker mode shown');
+    const aRows = document.querySelectorAll('#dir-areas .dir-area-row');
+    ok(aRows.length === 2 && !window.__xss3 && aRows[0].querySelector('.ma-patch-remove') && !aRows[1].querySelector('.ma-patch-remove'),
+       'area rows listed, names escaped, remove only for records');
+    window.__dirBodies = [];
+    aRows[1].querySelector('.dir-area-lat').value = '40'; aRows[1].querySelector('.dir-area-lon').value = '-75';
+    aRows[1].querySelector('.dir-area-on').checked = true; dirAreaSave(aRows[1].querySelector('.btn-secondary')); await wait(300);
+    ok(/POST \/api\/dir-areas \{"name":"South <img src=x onerror=window.__xss3=1>","lat":40,"lon":-75,"show_on_map":true\}/.test(window.__dirBodies.join(' | ')),
+       'area save body: ' + window.__dirBodies.join(' | '));
+    const modeSel = document.getElementById('dir-map-mode'); modeSel.value = 'areas'; dirMapMode(modeSel); await wait(300);
+    ok(/PUT \/api\/dir-channels\/map-settings \{"marker_mode":"areas"\}/.test(window.__dirBodies.join(' | ')), 'mode PUT');
+    document.getElementById('dir-area-bulk-lines').value = 'Example County, 39.83, -98.58';
+    dirAreaBulk(); await wait(300);
+    ok(/POST \/api\/dir-areas\/bulk \{"lines":"Example County, 39.83, -98.58"\}/.test(window.__dirBodies.join(' | ')), 'area bulk body');
+
     // Channel images on shared channels: the owner's card has the control.
     const dImg = dCards()[0].querySelector('.chimg img');
     ok(dImg && dImg.getAttribute('src') === '/api/channel-image/ffeeddccbbaa99887766554433221100' && dImg.getAttribute('width') === '28'
@@ -292,6 +328,79 @@
         const got = line(tak, master, sent);
         ok(got === want, 'ATAK line ' + tak + '/' + master + '/' + sent + ': ' + got);
     });
+    // Place on map (app.js mp*): the split view over the Shared Channels page.
+    const mkOwn = (id, number, name, extra) => Object.assign({ id, number, name, area: 'East', enabled: true, owner_agency_id: 'fire', owner_name: 'Fire Dept',
+      access: 'owner', agencies: [], tx_reach: [], tx_agencies: [], tx_users: [], show_on_map: false, map_state: 'off' }, extra || {});
+    window.__dir.push(mkOwn('d3', 25002, 'Third <b>3</b>'), mkOwn('d4', 25003, 'Fourth', { enabled: false }),
+      { id: 'd5', number: 25004, name: 'Not ours', area: 'East', enabled: true, owner_agency_id: 'ems', owner_name: 'EMS', access: 'shared', tx_summary: 'Listen only' });
+    navigateTo('shared-channels'); await wait(300);
+    const bodies = () => window.__dirBodies.join(' | ');
+    const mpRows = () => [...document.querySelectorAll('#mp-list .mp-row')];
+    const mpPinCount = () => document.querySelectorAll('#mp-map .mp-pin').length;
+    mpOpen(); await wait(1500);
+    ok($('mp-overlay').style.display !== 'none' && typeof L !== 'undefined' && mpMap, 'view opens, Leaflet loaded from vendor/');
+    ok(mpRows().map(r => r.dataset.key).join(',') === 'c:d3,c:d4,c:d1,c:d2', 'list: unplaced first, own channels only: ' + mpRows().map(r => r.dataset.key).join(','));
+    ok($('mp-count').textContent === '2 of 4 placed', 'count: ' + $('mp-count').textContent);
+    ok(mpRows()[0].classList.contains('selected') && /Selected: Third <b>3<\/b> \(25002\)/.test($('mp-selected').textContent) && !document.querySelector('#mp-list b, #mp-selected b'),
+       'first unplaced selected, names as text');
+    ok(/Channel 25003 · East · not placed · disabled/.test(mpRows()[1].textContent), 'row: number, area, state, disabled');
+    ok(/Channel markers are not published now/.test($('mp-mode').textContent), 'marker mode "areas" is said in the view');
+    ok(mpPinCount() === 2 && /Open County/.test($('mp-map').textContent), 'pins with names for the placed channels');
+    ok(!window.__xss4 && !document.querySelector('.leaflet-control-layers img') && /Parcels <img/.test(document.querySelector('.leaflet-control-layers').textContent),
+       'custom map from the Maps page listed, name escaped');
+
+    window.__dirBodies = [];
+    mpMap.fire('click', { latlng: L.latLng(39.2, -98.3) }); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d3\/map \{"show_on_map":true,"lat":39\.2,"lon":-98\.3\}/.test(bodies()), 'map click saves at once: ' + bodies());
+    ok(mpSel === 'c:d4' && mpRows()[0].dataset.key === 'c:d4' && mpRows()[0].classList.contains('selected') && $('mp-count').textContent === '3 of 4 placed' && mpPinCount() === 3,
+       'auto-advance to the next unplaced');
+    ok(/Placed Third <b>3<\/b>\. Next: Fourth/.test($('mp-msg').textContent) && !$('mp-undo').disabled, 'message and Undo on: ' + $('mp-msg').textContent);
+
+    window.__mapFail = true; window.__dirBodies = [];
+    mpMap.fire('click', { latlng: L.latLng(39.3, -98.4) }); await wait(300);
+    ok(/d4\/map/.test(bodies()) && /Not saved: saving failed \(test\)/.test($('mp-msg').textContent) && $('mp-msg').classList.contains('mp-msg-error')
+       && mpSel === 'c:d4' && mpPinCount() === 3 && $('mp-count').textContent === '3 of 4 placed', 'failed save: shown, pin gone, no advance');
+    let pin = mpPinByKey.get('c:d1'); pin.setLatLng([42, -75]); pin.fire('dragstart'); pin.fire('dragend'); await wait(300);
+    ok(mpPinByKey.get('c:d1').getLatLng().lat === 39.8283, 'failed drag: the pin goes back');
+    window.__mapFail = false; window.__dirBodies = [];
+    pin = mpPinByKey.get('c:d1'); pin.setLatLng([39.7, -98.7]); pin.fire('dragstart'); pin.fire('dragend'); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d1\/map \{"show_on_map":true,"lat":39\.7,"lon":-98\.7\}/.test(bodies()) && mpSel === 'c:d4', 'drag saves on drop, selection stays');
+
+    mpPinByKey.get('c:d2').fire('click'); await wait(50);
+    ok(mpSel === 'c:d2' && /Take off map/.test($('mp-selected').textContent), 'pin click selects, offers Take off map');
+    window.__dirBodies = [];
+    [...$('mp-selected').querySelectorAll('button')].find(b => /Take off map/.test(b.textContent)).click(); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d2\/map \{"show_on_map":false,"lat":40\.5,"lon":-97\.25\}/.test(bodies()) && mpSel === 'c:d2' && $('mp-count').textContent === '2 of 4 placed'
+       && /off the map \(position kept\)/.test(document.querySelector('#mp-list .mp-row[data-key="c:d2"]').textContent), 'take off: switched off, position kept, still selected');
+
+    window.__dirBodies = [];
+    mpUndo(); await wait(300); mpUndo(); await wait(300); mpUndo(); await wait(300);
+    ok(/d2\/map \{"show_on_map":true,"lat":40\.5,"lon":-97\.25\} \| PUT \/api\/dir-channels\/d1\/map \{"show_on_map":true,"lat":39\.8283,"lon":-98\.5795\} \| PUT \/api\/dir-channels\/d3\/map \{"show_on_map":false,"lat":null,"lon":null\}$/.test(bodies()),
+       'undo x3 restores remove, move, place in reverse order: ' + bodies());
+    ok($('mp-count').textContent === '2 of 4 placed' && mpSel === 'c:d3' && $('mp-undo').disabled && /Undone: Placed Third/.test($('mp-msg').textContent), 'after undo: state back, Undo off');
+
+    $('mp-goto').value = '40.25, -75.5'; mpGoto(); await wait(100);
+    ok(Math.abs(mpMap.getCenter().lat - 40.25) < 0.01 && Math.abs(mpMap.getCenter().lng + 75.5) < 0.01, 'go to coordinates recentres: ' + JSON.stringify(mpMap.getCenter()) + ' z' + mpMap.getZoom());
+    $('mp-goto').value = 'Main Street'; mpGoto();
+    ok(/Enter latitude and longitude/.test($('mp-msg').textContent), 'go to: no address search');
+
+    mpSetTab('areas'); await wait(100);
+    ok(mpRows().length === 2 && mpRows()[0].dataset.key.startsWith('a:south') && !window.__xss3 && !/not published/.test($('mp-mode').textContent),
+       'areas tab: unplaced first, names escaped, mode "areas" publishes them');
+    window.__dirBodies = [];
+    mpMap.fire('click', { latlng: L.latLng(40, -75) }); await wait(300);
+    ok(/POST \/api\/dir-areas \{"name":"South <img src=x onerror=window.__xss3=1>","lat":40,"lon":-75,"show_on_map":true\}/.test(bodies())
+       && mpSel === null && /Everything is placed/.test($('mp-msg').textContent) && /All 2 placed/.test($('mp-selected').textContent), 'area placed, nothing left to advance to');
+    mpSetTab('channels'); await wait(100); mpUndo(); await wait(300);
+    ok(/POST \/api\/dir-areas\/remove \{"name":"South <img src=x onerror=window.__xss3=1>"\}/.test(bodies()) && mpTab === 'areas', 'undo of a new area marker removes it (and shows its tab)');
+
+    currentRole = 'agency_admin'; mpRenderTabs(); mpSetTab('channels'); mpSetTab('areas');
+    ok($('mp-tabs').style.display === 'none' && mpTab === 'channels', 'agency admin: no Areas tab');
+    currentRole = 'super_admin'; mpRenderTabs();
+    mpClose(); await wait(300);
+    ok($('mp-overlay').style.display === 'none' && !document.body.classList.contains('mp-noscroll'), 'Done closes the view');
+    window.__dir = window.__dir.slice(0, 2);
+
     ok(window.__errors.length === 0, 'no script errors: ' + window.__errors.join(' | '));
   }
   run().catch(e => { ok(false, 'harness threw: ' + e.message); }).finally(() => {

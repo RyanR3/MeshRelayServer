@@ -7,8 +7,13 @@ server code that implements it is `dir_channels.go`, `catalog.go`,
 `monitor_index.go` and `tx_rule.go` (consoles: `dispatch_shared.go`, section 10). `catalog_test.go` decodes the example
 bytes in this file, so the file and the code cannot drift apart.
 
-Document version 2 (v4.12.0): catalog entries can carry the channel image id
-for clients that declare it (sections 3, 6, 7 and 8; docs/CHANNEL_IMAGES.md).
+Document version 3 (v4.13.0): a shared channel's entry carries its map
+position (location flag 0x04) while its ATAK map marker is switched on
+(sections 6 and 8; the markers themselves: docs/MAP_MARKERS.md). The wire
+format is unchanged: the flag already meant "location follows" for any entry.
+
+Version 2 (v4.12.0): catalog entries can carry the channel image id for
+clients that declare it (sections 3, 6, 7 and 8; docs/CHANNEL_IMAGES.md).
 Nothing changes for other clients.
 
 ## 1. The model
@@ -149,7 +154,7 @@ Entry:
 | area | str | Shared channels only, else empty. At most 64 bytes. |
 | service | str | Shared channels only, else empty. At most 24 bytes. |
 | flags | u8 | 0x01 can talk (for THIS client: its agency, its login account and the guest rule), 0x02 online (LMR gateway connected, Zello session up; always set for shared channels and mutual aid), 0x04 location follows, 0x08 image id follows (only for a client that sent heartbeat flag 0x08) |
-| lat | f64 | Only when flags & 0x04 (an LMR bridge that publishes a map marker). |
+| lat | f64 | Only when flags & 0x04: an LMR bridge that publishes a map marker, or a shared channel with a map position whose marker is switched on (docs/MAP_MARKERS.md). Parse it by the flag, whatever the kind. |
 | lon | f64 | Only when flags & 0x04. |
 | image | 16 bytes | Only when flags & 0x08: the channel's effective image id (docs/CHANNEL_IMAGES.md section 9). |
 
@@ -193,7 +198,8 @@ offset at or past `total` gets an empty page (count 0) with the real `total`.
 The version is a counter per agency. It moves only when that agency's catalog
 changes: an entry it can see appears, goes or changes (name, number, owner name,
 area, service, who can talk, guests, an LMR gateway or Zello session going
-online or offline, a map location, and, for a phone that sent heartbeat
+online or offline, a map location (an LMR bridge's or a shared channel's
+marker switched on or off, or moved), and, for a phone that sent heartbeat
 flag 0x08 only, the channel's effective image). It does not move for unrelated
 changes, including any change to a catalog of another agency only, users, or
 talkgroup names; for a phone without flag 0x08 it does not move for image

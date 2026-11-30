@@ -103,6 +103,10 @@ type Config struct {
 	// agency may own (the server admin is not limited, up to the block).
 	// 0 = the default, 100.
 	DirChannelsPerAgency int `json:"dir_channels_per_agency,omitempty"`
+	// DirMapMarkersMax caps the shared-channel map markers (dir_markers.go):
+	// with more channels switched on, no channel marker is published (area
+	// markers still are) and the dashboard says so. 0 = the default, 2000.
+	DirMapMarkersMax int `json:"dir_map_markers_max,omitempty"`
 }
 
 // SipGatewayConfig configures the MCX SIP gateway (Step 5 stub).

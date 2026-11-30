@@ -85,7 +85,7 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
 - **Statistics Tracking**: Monitor packets, bandwidth, and connections
 - **WebSocket Updates**: Live dashboard updates
 - **TAK Server links**: each agency can connect its dispatch console to its own TAK Server
-  (TAK users on the map, GeoChat both ways, emergencies both ways, LMR channel markers).
+  (TAK users on the map, GeoChat both ways, emergencies both ways, LMR and shared-channel markers).
   A super admin can also set up one **master TAK server** for the whole server; agencies
   that switch on "Share with the master TAK server" (off by default) send their alerts,
   radio-channel markers and console messages to it and see its TAK users and alerts on
@@ -173,6 +173,27 @@ is heard from every agency's talkers (shown as "callsign (Agency)"), shows "Shar
 and "Listen only" where the console's agency may not talk. Its recordings and transcripts,
 from every agency's talkers, are in Recordings while the channel is shared with the agency.
 A channel that is disabled, deleted or no longer shared drops off open consoles at once.
+
+### Shared channels on the ATAK map
+
+A shared channel can appear on the ATAK map as a marker, like an LMR bridge. On its card
+on the Shared Channels page, the owning agency (or the server admin) enters a position and
+switches on **Show on map**. **Place on map** opens a map of the agency's channels: pick a
+channel, click the map, and it is saved. **Paste coordinates for many channels** takes one
+`channel number, latitude, longitude` per line. The marker goes to the TAK connection of every agency the channel
+reaches, and through the master TAK server for agencies that share with it. Anyone on those
+TAK servers sees the channel's name, area and number, even people whose agency cannot use
+it; listening or talking still needs a MeshRelay login whose agency the channel reaches, and
+the ATAK plugins check every marker against the server's catalog before they act on it.
+
+The server admin's **Map markers** panel on the same page picks what is published: channel
+markers (the default), area markers (one marker per area, for every channel in it, where the
+area has a position; for statewide servers with many channels), both, or none. Above 2000
+channel markers (`dir_map_markers_max` in `config.json`) no channel marker is published and
+the page says so; above 200 it suggests area markers. Markers are sent again every 5 minutes
+(stale after 15), at most 20 a second per TAK connection. CoT format and the rules plugins
+apply: `docs/MAP_MARKERS.md`. Positions live in `dir_channels.json`; a server downgraded to
+v4.12 drops them the next time it saves that file.
 
 ## Channel images
 

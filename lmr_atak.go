@@ -37,6 +37,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -157,48 +158,156 @@ func lmrMarkerWithdrawCoT(m lmrMarker, server string, now time.Time) string {
 
 // --- publisher ------------------------------------------------------------------
 
-type lmrPendingWithdraw struct {
-	m     lmrMarker
+// takMarkerItem is one map marker a publisher keeps on TAK connections: the
+// LMR publisher's are lmrItem values, the shared-channel publisher's
+// *dirMarker (dir_markers.go). Items are immutable once built.
+type takMarkerItem interface {
+	// markerKey is compared between passes: a different key is a change,
+	// sent at once.
+	markerKey() string
+	// markerLog names the marker in the log ("ATAK marker for ...").
+	markerLog() string
+	markerCoT(now time.Time, stale time.Duration) string
+	// markerWithdrawCoT: the stale-now copy followed by the t-x-d-d delete.
+	markerWithdrawCoT(now time.Time) string
+}
+
+type takMarkerShown struct {
+	item   takMarkerItem
+	key    string
+	sentAt time.Time
+}
+
+type takMarkerPending struct {
+	item  takMarkerItem
 	since time.Time
 }
 
-type lmrMarkerPublisher struct {
-	s    *Server
-	kick chan struct{}
+// paceBucket is a token bucket of TAK events for one target.
+type paceBucket struct {
+	tokens float64
+	at     time.Time
+}
 
-	// deliver writes a CoT document on an agency's TAK connection and reports
-	// whether it went out (false: no connection, not connected, or the write
-	// failed). Tests may replace it.
-	deliver func(agency, cot string) bool
+// takMarkerPublisher keeps a set of map markers on TAK connections: it sends
+// what is wanted and withdraws what no longer is. One goroutine runs it (or a
+// test calling pass directly); it holds no lock while it writes.
+//
+// Two kinds run: the LMR publisher (resendAll: every pass sends every marker
+// again, every 60 s, unpaced, exactly as before shared channels existed) and
+// the shared-channel publisher (paced: new and changed markers and
+// withdrawals first, then re-sends when their interval is due, at most rate
+// events a second per target with a burst).
+type takMarkerPublisher struct {
+	s     *Server
+	label string // log prefix
+	kick  chan struct{}
+
+	// deliver writes a CoT document on a target's TAK connection (an agency
+	// ID or takMasterTarget) and reports whether it went out (false: no
+	// connection, not connected, or the write failed). Tests may replace it.
+	deliver func(target, cot string) bool
 	now     func() time.Time
+	// desired: target -> marker id -> marker. Takes s.mu itself.
+	desired func() map[string]map[string]takMarkerItem
 
-	// Owned by the publishing goroutine (or a test calling pass directly).
-	shown   map[string]map[string]lmrMarker          // agency -> bridge -> marker last delivered there
-	pending map[string]map[string]lmrPendingWithdraw // agency -> bridge -> withdrawal not yet delivered
+	interval  time.Duration // re-send period
+	stale     time.Duration // stale = now + this
+	resendAll bool          // every pass re-sends everything (LMR)
+	rate      float64       // paced: events per second per target (0 = unpaced)
+	burst     float64       // paced: bucket size
+	refresh   time.Duration // paced: the wanted set is rebuilt at least this often
+
+	// sameServer(a, b): target b is connected and goes to the same TAK server
+	// as target a. A withdrawal on a is then skipped while b still wants the
+	// marker: the delete would take b's copy off that server's maps too. nil
+	// (LMR): never.
+	sameServer func(a, b string) bool
+	// sameAudience(a, b): one copy on a reaches the same people as one on b
+	// (both connected, same TAK server, same explicit TAK groups), so only
+	// one of them carries the marker. nil (LMR): never.
+	sameAudience func(a, b string) bool
+
+	// Owned by the publishing goroutine.
+	shown   map[string]map[string]takMarkerShown   // target -> id -> marker last delivered there
+	pending map[string]map[string]takMarkerPending // target -> id -> withdrawal not yet delivered
+	buckets map[string]*paceBucket
+	wasDown map[string]bool                     // paced: delivery to the target failed on the last step
+	want    map[string]map[string]takMarkerItem // the wanted set of the last full pass (paced)
+	wantAt  time.Time
+}
+
+// lmrMarkerPublisher is the LMR instance's type (kept for its callers).
+type lmrMarkerPublisher = takMarkerPublisher
+
+func newTakMarkerPublisher(s *Server, label string) *takMarkerPublisher {
+	return &takMarkerPublisher{
+		s:       s,
+		label:   label,
+		kick:    make(chan struct{}, 1),
+		deliver: s.takDeliver,
+		now:     time.Now,
+		shown:   map[string]map[string]takMarkerShown{},
+		pending: map[string]map[string]takMarkerPending{},
+		buckets: map[string]*paceBucket{},
+		wasDown: map[string]bool{},
+	}
+}
+
+// lmrItem is an LMR bridge marker as the generic publisher carries it.
+type lmrItem struct {
+	m      lmrMarker
+	server string
+}
+
+func (i lmrItem) markerKey() string { return fmt.Sprintf("%#v", i) }
+func (i lmrItem) markerLog() string {
+	return fmt.Sprintf("ATAK marker for %q (ch %d)", i.m.Name, i.m.Channel)
+}
+func (i lmrItem) markerCoT(now time.Time, stale time.Duration) string {
+	return lmrMarkerCoT(i.m, i.server, now, stale)
+}
+func (i lmrItem) markerWithdrawCoT(now time.Time) string {
+	return lmrMarkerWithdrawCoT(i.m, i.server, now)
 }
 
 func (s *Server) lmrMarkers() *lmrMarkerPublisher {
 	s.lmrPubOnce.Do(func() {
-		s.lmrPub = &lmrMarkerPublisher{
-			s:       s,
-			kick:    make(chan struct{}, 1),
-			deliver: s.takDeliver,
-			now:     time.Now,
-			shown:   map[string]map[string]lmrMarker{},
-			pending: map[string]map[string]lmrPendingWithdraw{},
-		}
+		p := newTakMarkerPublisher(s, "LMR")
+		p.interval, p.stale, p.resendAll = lmrMarkerInterval, lmrMarkerStale, true
+		p.desired = s.lmrDesiredItems
+		s.lmrPub = p
 	})
 	return s.lmrPub
 }
 
-// lmrMarkersChanged asks the publisher for a pass now (a bridge changed, or a
-// TAK connection came up). Never blocks; requests coalesce.
-func (s *Server) lmrMarkersChanged() {
-	select {
-	case s.lmrMarkers().kick <- struct{}{}:
-	default:
+// lmrDesiredItems is lmrDesiredMarkers in the publisher's form.
+func (s *Server) lmrDesiredItems() map[string]map[string]takMarkerItem {
+	server := s.lmrServerID()
+	out := map[string]map[string]takMarkerItem{}
+	for target, ms := range s.lmrDesiredMarkers() {
+		out[target] = make(map[string]takMarkerItem, len(ms))
+		for id, m := range ms {
+			out[target][id] = lmrItem{m: m, server: server}
+		}
+	}
+	return out
+}
+
+// takMarkersChanged asks both marker publishers (LMR bridges, shared channels)
+// for a pass now: a bridge or shared channel changed, or a TAK connection came
+// up. Never blocks; requests coalesce. Safe to call holding s.mu.
+func (s *Server) takMarkersChanged() {
+	for _, p := range []*takMarkerPublisher{s.lmrMarkers(), s.dirMarkers()} {
+		select {
+		case p.kick <- struct{}{}:
+		default:
+		}
 	}
 }
+
+// lmrMarkersChanged is takMarkersChanged (the name the bridge code uses).
+func (s *Server) lmrMarkersChanged() { s.takMarkersChanged() }
 
 // startLMRMarkers runs the publisher until the server shuts down.
 func (s *Server) startLMRMarkers() {
@@ -206,18 +315,40 @@ func (s *Server) startLMRMarkers() {
 	go p.run(s.shutdown)
 }
 
-func (p *lmrMarkerPublisher) run(stop <-chan struct{}) {
-	p.pass()
-	tick := time.NewTicker(lmrMarkerInterval)
-	defer tick.Stop()
+func (p *takMarkerPublisher) run(stop <-chan struct{}) {
+	if p.resendAll {
+		p.pass()
+		tick := time.NewTicker(p.interval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			case <-p.kick:
+			}
+			p.pass()
+		}
+	}
+	timer := time.NewTimer(p.pass())
+	defer timer.Stop()
 	for {
+		var wait time.Duration
 		select {
 		case <-stop:
 			return
-		case <-tick.C:
 		case <-p.kick:
+			wait = p.pass()
+		case <-timer.C:
+			wait = p.drain()
 		}
-		p.pass()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
 	}
 }
 
@@ -293,24 +424,137 @@ func (s *Server) lmrServerID() string {
 	return hex.EncodeToString(pub)
 }
 
-// pass brings every TAK connection up to date: withdraw what should no longer
-// be shown, (re)send what should. No lock is held while sending.
-func (p *lmrMarkerPublisher) pass() {
+// pass rebuilds the wanted set and brings every TAK connection up to date:
+// withdraw what should no longer be shown, (re)send what should. No lock is
+// held while sending. Returns how long the paced publisher may sleep.
+func (p *takMarkerPublisher) pass() time.Duration {
 	now := p.now()
-	want := p.s.lmrDesiredMarkers()
-	server := p.s.lmrServerID()
+	want := p.desired()
+	if p.sameAudience != nil {
+		want = p.dedupe(want)
+	}
+	p.want, p.wantAt = want, now
+	return p.step(now)
+}
+
+// drain continues a paced publisher between full passes: re-sends that came
+// due and what pacing held back. The wanted set is rebuilt every refresh.
+func (p *takMarkerPublisher) drain() time.Duration {
+	now := p.now()
+	if p.want == nil || p.resendAll || now.Sub(p.wantAt) >= p.refresh {
+		return p.pass()
+	}
+	return p.step(now)
+}
+
+// dedupe drops a marker from a target when an earlier target (in sorted
+// order) with the same audience carries it.
+func (p *takMarkerPublisher) dedupe(want map[string]map[string]takMarkerItem) map[string]map[string]takMarkerItem {
+	targets := make([]string, 0, len(want))
+	for t := range want {
+		targets = append(targets, t)
+	}
+	sort.Strings(targets)
+	for i, t := range targets {
+		for _, r := range targets[:i] {
+			if !p.sameAudience(r, t) {
+				continue
+			}
+			for id := range want[t] {
+				if _, ok := want[r][id]; ok {
+					delete(want[t], id)
+				}
+			}
+		}
+		if len(want[t]) == 0 {
+			delete(want, t)
+		}
+	}
+	return want
+}
+
+// take spends n events of target's bucket; always true when unpaced.
+func (p *takMarkerPublisher) take(target string, now time.Time, n float64) bool {
+	if p.rate <= 0 {
+		return true
+	}
+	b := p.buckets[target]
+	if b == nil {
+		b = &paceBucket{tokens: p.burst, at: now}
+		p.buckets[target] = b
+	}
+	if now.After(b.at) {
+		b.tokens = math.Min(p.burst, b.tokens+now.Sub(b.at).Seconds()*p.rate)
+		b.at = now
+	}
+	if b.tokens < n {
+		return false
+	}
+	b.tokens -= n
+	return true
+}
+
+func (p *takMarkerPublisher) refund(target string, n float64) {
+	if b := p.buckets[target]; b != nil {
+		b.tokens = math.Min(p.burst, b.tokens+n)
+	}
+}
+
+// step brings every target (agency, or takMasterTarget) up to date with p.want.
+func (p *takMarkerPublisher) step(now time.Time) time.Duration {
+	want := p.want
+	same := map[[2]string]bool{}
+	keptElsewhere := func(agency, id string) bool {
+		if p.sameServer == nil {
+			return false
+		}
+		for other, ms := range want {
+			if other == agency {
+				continue
+			}
+			if _, ok := ms[id]; !ok {
+				continue
+			}
+			k := [2]string{agency, other}
+			v, ok := same[k]
+			if !ok {
+				v = p.sameServer(agency, other)
+				same[k] = v
+			}
+			if v {
+				return true
+			}
+		}
+		return false
+	}
+	backlog := false
+	down := map[string]bool{}
+	// The paced publisher can move thousands of markers in a step: it logs
+	// one line per target, the LMR publisher one per marker as before.
+	type tally struct{ published, withdrawn, kept int }
+	counts := map[string]*tally{}
+	count := func(agency string) *tally {
+		if counts[agency] == nil {
+			counts[agency] = &tally{}
+		}
+		return counts[agency]
+	}
 
 	// Shown but no longer wanted -> withdraw.
 	for agency, ms := range p.shown {
-		for id, m := range ms {
+		for id, sh := range ms {
 			if _, ok := want[agency][id]; ok {
 				continue
 			}
-			if p.pending[agency] == nil {
-				p.pending[agency] = map[string]lmrPendingWithdraw{}
-			}
-			p.pending[agency][id] = lmrPendingWithdraw{m: m, since: now}
 			delete(ms, id)
+			if keptElsewhere(agency, id) {
+				count(agency).kept++
+				continue
+			}
+			if p.pending[agency] == nil {
+				p.pending[agency] = map[string]takMarkerPending{}
+			}
+			p.pending[agency][id] = takMarkerPending{item: sh.item, since: now}
 		}
 		if len(ms) == 0 {
 			delete(p.shown, agency)
@@ -323,11 +567,29 @@ func (p *lmrMarkerPublisher) pass() {
 			switch {
 			case wanted:
 				delete(ws, id) // wanted again: the send below replaces it
-			case p.deliver(agency, lmrMarkerWithdrawCoT(w.m, server, now)):
-				log.Printf("LMR: ATAK marker for %q (ch %d) withdrawn from %s", w.m.Name, w.m.Channel, lmrTargetName(agency))
+			case keptElsewhere(agency, id):
 				delete(ws, id)
-			case now.Sub(w.since) > lmrWithdrawKeep:
+			case down[agency]:
+				if now.Sub(w.since) > lmrWithdrawKeep {
+					delete(ws, id)
+				}
+			case !p.take(agency, now, 2):
+				backlog = true
+			case p.deliver(agency, w.item.markerWithdrawCoT(now)):
+				if p.resendAll {
+					log.Printf("%s: %s withdrawn from %s", p.label, w.item.markerLog(), lmrTargetName(agency))
+				} else {
+					count(agency).withdrawn++
+				}
 				delete(ws, id)
+			default:
+				if p.rate > 0 {
+					p.refund(agency, 2)
+					down[agency] = true
+				}
+				if now.Sub(w.since) > lmrWithdrawKeep {
+					delete(ws, id)
+				}
 			}
 		}
 		if len(ws) == 0 {
@@ -336,19 +598,126 @@ func (p *lmrMarkerPublisher) pass() {
 	}
 
 	for agency, ms := range want {
-		for id, m := range ms {
-			if !p.deliver(agency, lmrMarkerCoT(m, server, now, lmrMarkerStale)) {
-				continue // not connected: a reconnect triggers a pass
+		if p.resendAll {
+			for id, it := range ms {
+				if !p.deliver(agency, it.markerCoT(now, p.stale)) {
+					continue // not connected: a reconnect triggers a pass
+				}
+				p.markShown(agency, id, it, now, true)
 			}
-			if p.shown[agency] == nil {
-				p.shown[agency] = map[string]lmrMarker{}
+			continue
+		}
+		if down[agency] {
+			continue
+		}
+		if p.wasDown[agency] {
+			// Back after a failed delivery (a reconnect, say): everything
+			// shown there is due again, so the TAK server has it all.
+			for id, sh := range p.shown[agency] {
+				sh.sentAt = time.Time{}
+				p.shown[agency][id] = sh
 			}
-			if prev, ok := p.shown[agency][id]; !ok || prev != m {
-				log.Printf("LMR: ATAK marker for %q (ch %d) published to %s", m.Name, m.Channel, lmrTargetName(agency))
+		}
+		var fresh, due []string
+		for id, it := range ms {
+			sh, ok := p.shown[agency][id]
+			switch {
+			case !ok || sh.key != it.markerKey():
+				fresh = append(fresh, id)
+			case now.Sub(sh.sentAt) >= p.interval:
+				due = append(due, id)
 			}
-			p.shown[agency][id] = m
+		}
+		sort.Strings(fresh)
+		sort.Slice(due, func(i, j int) bool {
+			a, b := p.shown[agency][due[i]].sentAt, p.shown[agency][due[j]].sentAt
+			if !a.Equal(b) {
+				return a.Before(b)
+			}
+			return due[i] < due[j]
+		})
+		for _, id := range append(fresh, due...) {
+			if !p.take(agency, now, 1) {
+				backlog = true
+				break
+			}
+			it := ms[id]
+			if !p.deliver(agency, it.markerCoT(now, p.stale)) {
+				p.refund(agency, 1)
+				down[agency] = true // not connected: a reconnect triggers a pass
+				break
+			}
+			if prev, ok := p.shown[agency][id]; !ok || prev.key != it.markerKey() {
+				count(agency).published++
+			}
+			p.markShown(agency, id, it, now, false)
 		}
 	}
+	for agency, c := range counts {
+		log.Printf("%s: %s: %d ATAK marker(s) published or changed, %d withdrawn, %d left to another connection to the same TAK server",
+			p.label, lmrTargetName(agency), c.published, c.withdrawn, c.kept)
+	}
+
+	// Remember which targets failed, and forget buckets of targets with
+	// nothing left.
+	if !p.resendAll {
+		for agency := range want {
+			if down[agency] {
+				p.wasDown[agency] = true
+			} else {
+				delete(p.wasDown, agency)
+			}
+		}
+	}
+	for t := range p.wasDown {
+		if want[t] == nil {
+			delete(p.wasDown, t)
+		}
+	}
+	for t := range p.buckets {
+		if want[t] == nil && p.shown[t] == nil && p.pending[t] == nil {
+			delete(p.buckets, t)
+		}
+	}
+	return p.nextWake(now, backlog, down)
+}
+
+func (p *takMarkerPublisher) markShown(agency, id string, it takMarkerItem, now time.Time, logChange bool) {
+	if p.shown[agency] == nil {
+		p.shown[agency] = map[string]takMarkerShown{}
+	}
+	key := it.markerKey()
+	if prev, ok := p.shown[agency][id]; logChange && (!ok || prev.key != key) {
+		log.Printf("%s: %s published to %s", p.label, it.markerLog(), lmrTargetName(agency))
+	}
+	p.shown[agency][id] = takMarkerShown{item: it, key: key, sentAt: now}
+}
+
+// nextWake: how long a paced publisher may sleep: soon while pacing holds
+// markers back, else until the next re-send is due, at most until the next
+// refresh of the wanted set.
+func (p *takMarkerPublisher) nextWake(now time.Time, backlog bool, down map[string]bool) time.Duration {
+	if p.resendAll {
+		return p.interval
+	}
+	if backlog {
+		return time.Second
+	}
+	wake := p.refresh - now.Sub(p.wantAt)
+	for target, ms := range p.shown {
+		if down[target] {
+			continue
+		}
+		for _, sh := range ms {
+			if d := sh.sentAt.Add(p.interval).Sub(now); d < wake {
+				wake = d
+			}
+		}
+	}
+	if wake < time.Second {
+		wake = time.Second
+	}
+	return wake
 }
 
 // --- dashboard state ------------------------------------------------------------

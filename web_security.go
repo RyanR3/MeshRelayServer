@@ -232,6 +232,8 @@ var apiRolePolicy = map[string]int{
 	"PUT /api/my-agency/dir-channels/{id}":           allowAdmins,
 	"DELETE /api/my-agency/dir-channels/{id}":        allowAdmins,
 	"PUT /api/my-agency/dir-channels/{id}/transmit":  allowAdmins,
+	"PUT /api/my-agency/dir-channels/{id}/map":       allowAdmins, // dir_markers.go: owner only
+	"POST /api/my-agency/dir-channels/map-bulk":      allowAdmins, // every line owner-checked
 	"POST /api/my-agency/dir-channels/{id}/share":    allowAdmins,
 	"POST /api/my-agency/dir-channels/{id}/unshare":  allowAdmins,
 	"GET /api/my-agency/lmr-bridges":                 allowAdmins,

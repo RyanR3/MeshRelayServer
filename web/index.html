@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=27">
+    <link rel="stylesheet" href="style.css?v=28">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
@@ -821,13 +821,71 @@
                         <button class="btn-secondary" onclick="dirCreate(true)">Create all</button>
                         <div class="lmr-atak-note">All of them get the owner, service, talk and sharing settings above.</div>
                     </details>
+                    <div class="dir-create-row">
+                        <button class="btn-primary" onclick="mpOpen()" title="Click channels onto a map instead of typing coordinates">Place on map</button>
+                        <span class="ma-hint">Pick a channel, tap the map, and it saves.</span>
+                    </div>
+                    <details class="dir-bulk">
+                        <summary>Paste coordinates for many channels</summary>
+                        <textarea id="dir-map-bulk-lines" rows="6" placeholder="One channel per line: channel number (or id), latitude, longitude&#10;25000, 39.8283, -98.5795&#10;25001, 39.9012, -98.3021"></textarea>
+                        <button class="btn-secondary" onclick="dirMapBulk()">Place all</button>
+                        <div class="lmr-atak-note">Each one is positioned and its map marker switched on. Only channels your agency owns. Anyone on the TAK servers the markers go to sees each channel's name, area and number.</div>
+                    </details>
+                </div>
+
+                <div class="panel super-only-dir" id="dir-map-panel" style="margin-bottom: 16px;">
+                    <h3>Map markers</h3>
+                    <div class="dir-create-row">
+                        <span class="lmr-atak-label">Publish to TAK</span>
+                        <select id="dir-map-mode" class="lmr-tx-policy" onchange="dirMapMode(this)" aria-label="Map marker mode"></select>
+                    </div>
+                    <div id="dir-map-hint"></div>
+                    <div class="lmr-atak-note">Area markers: one marker per area, for every channel in it, where you give the area a position. Statewide servers: use area markers.</div>
+                    <div class="ma-patches" id="dir-areas"></div>
+                    <details class="dir-bulk">
+                        <summary>Place many areas</summary>
+                        <textarea id="dir-area-bulk-lines" rows="6" placeholder="One area per line: area, latitude, longitude&#10;Example County, 39.83, -98.58"></textarea>
+                        <button class="btn-secondary" onclick="dirAreaBulk()">Place all</button>
+                    </details>
                 </div>
 
                 <div class="dir-filter-row">
                     <input type="text" id="dir-search" class="ma-dir-search" placeholder="Search by name, area or owner" oninput="renderDirChannels()">
                     <span class="ma-count" id="dir-count">0</span>
+                    <button class="btn-secondary lmr-atak-save" id="mp-open-btn" onclick="mpOpen()" title="Click channels onto a map instead of typing coordinates">Place on map</button>
                 </div>
                 <div class="ma-patches" id="dir-list"></div>
+
+                <!-- Place on map (app.js mpOpen): channel list left, map right.
+                     A click on the map saves at once through the map routes. -->
+                <div class="mp-overlay" id="mp-overlay" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="mp-title">
+                    <div class="mp-head">
+                        <h3 id="mp-title">Place on map</h3>
+                        <div class="mp-tabs" id="mp-tabs">
+                            <button class="mp-tab active" data-tab="channels" onclick="mpSetTab('channels')">Channels</button>
+                            <button class="mp-tab" data-tab="areas" onclick="mpSetTab('areas')">Areas</button>
+                        </div>
+                        <form class="mp-goto" onsubmit="mpGoto(); return false;">
+                            <input type="text" id="mp-goto" inputmode="decimal" placeholder="Go to: lat, lon" aria-label="Go to coordinates (latitude, longitude)">
+                            <button type="submit" class="btn-secondary lmr-atak-save">Go</button>
+                        </form>
+                        <button class="btn-secondary lmr-atak-save" id="mp-undo" onclick="mpUndo()" disabled>Undo</button>
+                        <button class="btn-secondary lmr-atak-save" onclick="mpClose()">Done</button>
+                    </div>
+                    <div class="mp-msg" id="mp-msg" aria-live="polite"></div>
+                    <div class="mp-body">
+                        <div class="mp-side">
+                            <div class="mp-mode" id="mp-mode"></div>
+                            <div class="mp-search-row">
+                                <input type="text" id="mp-search" class="ma-dir-search" placeholder="Search" oninput="mpRenderList()" aria-label="Search the list">
+                                <span class="mp-count" id="mp-count"></span>
+                            </div>
+                            <div class="mp-selected" id="mp-selected"></div>
+                            <div class="mp-list" id="mp-list"></div>
+                        </div>
+                        <div class="mp-map" id="mp-map"></div>
+                    </div>
+                </div>
             </div>
 
             <div class="page" id="page-settings">
@@ -1494,6 +1552,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=57"></script>
+    <script src="app.js?v=59"></script>
 </body>
 </html>

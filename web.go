@@ -239,6 +239,8 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/dir-channels", s.requireAdmin(s.handleGetDirChannels)).Methods("GET")
 	api.HandleFunc("/my-agency/dir-channels", s.requireAdmin(s.handleCreateDirChannel)).Methods("POST")
 	api.HandleFunc("/my-agency/dir-channels/bulk", s.requireAdmin(s.handleBulkCreateDirChannels)).Methods("POST")
+	api.HandleFunc("/my-agency/dir-channels/map-bulk", s.requireAdmin(s.handleDirChannelMapBulk)).Methods("POST")
+	api.HandleFunc("/my-agency/dir-channels/{id}/map", s.requireAdmin(s.handleDirChannelMap)).Methods("PUT")
 	api.HandleFunc("/my-agency/dir-channels/{id}", s.requireAdmin(s.handleUpdateDirChannel)).Methods("PUT")
 	api.HandleFunc("/my-agency/dir-channels/{id}", s.requireAdmin(s.gcImagesAfter(s.handleDeleteDirChannel))).Methods("DELETE")
 	api.HandleFunc("/my-agency/dir-channels/{id}/transmit", s.requireAdmin(s.handleDirChannelTransmit)).Methods("PUT")
@@ -280,6 +282,14 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/dir-channels", s.requireSuperAdmin(s.handleGetDirChannels)).Methods("GET")
 	api.HandleFunc("/dir-channels", s.requireSuperAdmin(s.handleCreateDirChannel)).Methods("POST")
 	api.HandleFunc("/dir-channels/bulk", s.requireSuperAdmin(s.handleBulkCreateDirChannels)).Methods("POST")
+	// Map markers (dir_markers.go). map-settings before {id}: same method and depth.
+	api.HandleFunc("/dir-channels/map-settings", s.requireSuperAdmin(s.handleDirMapSettings)).Methods("PUT")
+	api.HandleFunc("/dir-channels/map-bulk", s.requireSuperAdmin(s.handleDirChannelMapBulk)).Methods("POST")
+	api.HandleFunc("/dir-channels/{id}/map", s.requireSuperAdmin(s.handleDirChannelMap)).Methods("PUT")
+	api.HandleFunc("/dir-areas", s.requireSuperAdmin(s.handleGetDirAreas)).Methods("GET")
+	api.HandleFunc("/dir-areas", s.requireSuperAdmin(s.handleSetDirArea)).Methods("POST")
+	api.HandleFunc("/dir-areas/bulk", s.requireSuperAdmin(s.handleBulkDirAreas)).Methods("POST")
+	api.HandleFunc("/dir-areas/remove", s.requireSuperAdmin(s.handleRemoveDirArea)).Methods("POST")
 	api.HandleFunc("/dir-channels/{id}", s.requireSuperAdmin(s.handleUpdateDirChannel)).Methods("PUT")
 	api.HandleFunc("/dir-channels/{id}", s.requireSuperAdmin(s.gcImagesAfter(s.handleDeleteDirChannel))).Methods("DELETE")
 	api.HandleFunc("/dir-channels/{id}/transmit", s.requireSuperAdmin(s.handleDirChannelTransmit)).Methods("PUT")
@@ -2138,9 +2148,9 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Zello: failed to save bridges after deleting agency %s: %v", id, err)
 		}
 	}
-	if bridgesChanged || zelloChanged {
-		s.lmrMarkersChanged()
-	}
+	// Map markers follow: bridges, shared channels (a share-all channel
+	// reached the deleted agency without any file changing).
+	s.takMarkersChanged()
 
 	log.Printf("Deleted agency: %s", id)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})

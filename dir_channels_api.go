@@ -51,6 +51,19 @@ type dirView struct {
 	TxUsers     []map[string]string `json:"tx_users,omitempty"`
 	TxReach     []map[string]string `json:"tx_reach,omitempty"`
 	TxHidden    int                 `json:"tx_hidden,omitempty"`
+
+	// Map marker (dir_markers.go), owners only: a channel merely shared
+	// with the caller gets no position beyond what the catalog gives.
+	ShowOnMap bool                `json:"show_on_map,omitempty"`
+	Lat       *float64            `json:"lat,omitempty"`
+	Lon       *float64            `json:"lon,omitempty"`
+	MapBy     string              `json:"map_by,omitempty"`
+	MapState  string              `json:"map_state,omitempty"`  // "off", "disabled", "mode", "capped" or "on"
+	MapMarker *lmrAtakAgencyState `json:"map_marker,omitempty"` // agency admin: its own TAK link
+	MapCounts map[string]int      `json:"map_counts,omitempty"` // server admin: agencies by where their copy goes
+
+	mapListed   []string
+	mapShareAll bool
 }
 
 func (s *Server) dirAgencyName(id string) string {
@@ -127,13 +140,17 @@ func (s *Server) handleGetDirChannels(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RLock()
 	dup := s.dirDupCountsLocked()
+	pl := s.dirMapPlanLocked()
 	out := make([]dirView, 0)
 	for _, d := range s.dirChannels {
 		if isSuper || d.OwnerAgencyID == mine || (d.Enabled && d.servesAgency(mine)) {
-			out = append(out, s.dirViewLocked(d, mine, isSuper, dup))
+			v := s.dirViewLocked(d, mine, isSuper, dup)
+			v.fillMap(d, pl)
+			out = append(out, v)
 		}
 	}
 	s.mu.RUnlock()
+	s.dirMapDeliveryFill(out, mine, isSuper) // takes TAK locks: after s.mu
 	sort.Slice(out, func(i, j int) bool {
 		ki := strings.ToLower(out[i].Area) + "\x00" + strings.ToLower(out[i].Name) + "\x00" + out[i].ID
 		kj := strings.ToLower(out[j].Area) + "\x00" + strings.ToLower(out[j].Name) + "\x00" + out[j].ID

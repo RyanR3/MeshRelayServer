@@ -103,6 +103,12 @@ type DirChannel struct {
 	// Image: its own channel image (stored hash, channel_images.go).
 	Image string `json:"image,omitempty"`
 
+	// Map marker (dir_markers.go): switched on, position, who last set it.
+	MapOn bool     `json:"map_on,omitempty"`
+	Lat   *float64 `json:"lat,omitempty"`
+	Lon   *float64 `json:"lon,omitempty"`
+	MapBy string   `json:"map_by,omitempty"`
+
 	// recAgencies: agencies that have a channel record for this number now
 	// (made lazily). Partner fan-out walks this set, not every agency.
 	recAgencies map[string]bool
@@ -119,6 +125,10 @@ type dirRetired struct {
 type dirChannelFile struct {
 	Channels []*DirChannel `json:"channels"`
 	Retired  []dirRetired  `json:"retired"`
+	// Map markers (dir_markers.go). Both are left out until used, so a file
+	// stays readable by older servers (which drop them if they save it).
+	Areas      []*dirArea `json:"areas,omitempty"`
+	MarkerMode string     `json:"marker_mode,omitempty"`
 }
 
 func (d *DirChannel) listsAgency(agencyID string) bool { return containsString(d.Agencies, agencyID) }
@@ -230,7 +240,8 @@ func (s *Server) loadDirChannels() {
 		seen[r.Number] = true
 		s.dirRetired = append(s.dirRetired, r)
 	}
-	log.Printf("Shared channels: loaded %d (%d retired numbers)", len(s.dirChannels), len(s.dirRetired))
+	s.dirLoadAreasLocked(f.Areas, f.MarkerMode)
+	log.Printf("Shared channels: loaded %d (%d retired numbers, %d area map markers)", len(s.dirChannels), len(s.dirRetired), len(s.dirAreas))
 }
 
 // dirCheckLoadedLocked validates one loaded channel (see loadDirChannels).
@@ -265,6 +276,7 @@ func (s *Server) dirCheckLoadedLocked(d *DirChannel) {
 	d.Agencies = dedupeNonEmpty(d.Agencies)
 	d.TxAgencies = dedupeNonEmpty(d.TxAgencies)
 	d.TxUsers = dedupeNonEmpty(d.TxUsers)
+	dirCheckMapLoaded(d)
 }
 
 var dirNumberScan = regexp.MustCompile(`"number"\s*:\s*(\d{5})`)
@@ -313,9 +325,17 @@ func (s *Server) dirInitLocked() {
 }
 
 // saveDirChannelsLocked writes the file. Caller holds s.mu for writing.
+// Every shared-channel change passes through here, so it also asks the map
+// marker publishers for a pass (never blocks).
 func (s *Server) saveDirChannelsLocked() error {
-	s.catalogChanged() // catalogs are built from this (catalog.go)
-	f := dirChannelFile{Channels: make([]*DirChannel, 0, len(s.dirChannels)), Retired: s.dirRetired}
+	s.catalogChanged()    // catalogs are built from this (catalog.go)
+	s.takMarkersChanged() // and the map markers (dir_markers.go)
+	f := dirChannelFile{Channels: make([]*DirChannel, 0, len(s.dirChannels)), Retired: s.dirRetired,
+		MarkerMode: s.dirMarkerMode}
+	for _, a := range s.dirAreas {
+		f.Areas = append(f.Areas, a)
+	}
+	sort.Slice(f.Areas, func(i, j int) bool { return dirAreaKey(f.Areas[i].Name) < dirAreaKey(f.Areas[j].Name) })
 	now := dirStamp()
 	for _, d := range s.dirChannels {
 		syncDirGrantsLocked(d, now)
