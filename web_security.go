@@ -63,7 +63,8 @@ func (ws *WebSession) expired(now time.Time) bool {
 // sessionFor resolves a session token to a snapshot of the session with the
 // account's CURRENT role and agency, and records the activity. It returns nil
 // (and forgets the token) when the session has expired, the account was
-// deleted or renamed, its password changed, or its role or agency changed.
+// deleted, renamed or disabled, its password changed, or its role or agency
+// changed.
 func (s *Server) sessionFor(token string) *WebSession {
 	if token == "" {
 		return nil
@@ -76,7 +77,8 @@ func (s *Server) sessionFor(token string) *WebSession {
 		admin := s.webAdmins[sess.adminKey]
 		if sess.adminKey != "" && admin != nil &&
 			admin.PasswordHash == sess.pwHash &&
-			admin.Role == sess.Role && admin.AgencyID == sess.AgencyID {
+			admin.Role == sess.Role && admin.AgencyID == sess.AgencyID &&
+			!s.accountDisabledLocked(sess.adminKey) {
 			sess.lastSeen.Store(now.UnixNano())
 			out = &WebSession{
 				Username:  admin.Username,
@@ -191,6 +193,11 @@ var apiRolePolicy = map[string]int{
 	"POST /api/users/{username}/sign-out-phones": allowAdmins,
 	"GET /api/server-identity":                   allowAdmins,
 	"POST /api/users/{username}/enroll":          allowAdmins,
+	// identity_api.go: scoped to the admin's agency, never super admins or
+	// oneself. Setting external IDs is super admin only (not listed).
+	"POST /api/users/{username}/disable":               allowAdmins,
+	"POST /api/users/{username}/enable":                allowAdmins,
+	"POST /api/users/{username}/former-logins/release": allowAdmins,
 
 	"GET /api/my-agency/discovery":                   allowAdmins,
 	"GET /api/my-agency/emergency":                   allowAdmins,
@@ -370,9 +377,25 @@ func checkNameText(kind, v string, max int, extraBanned string) error {
 	return nil
 }
 
-// validateAccountName checks a new username / callsign.
+// validateAccountName checks a username / callsign as stored (also an
+// imported one, which an older version may have allowed more of).
 func validateAccountName(v string) error {
 	return checkNameText("username", v, maxAccountNameLen, "/:")
+}
+
+// validateNewAccountName checks the name of a NEW or RENAMED login. On top
+// of validateAccountName it refuses '|' and '=': a sign-in reply carries
+// "|key=value" parts (the login hint "|login=<name>|agency=<id>",
+// identity.go), and apps split it on those characters. Existing accounts
+// that already contain them keep working (loginHint leaves them out).
+func validateNewAccountName(v string) error {
+	if err := validateAccountName(v); err != nil {
+		return err
+	}
+	if i := strings.IndexAny(v, "|="); i >= 0 {
+		return fmt.Errorf("username must not contain %q", v[i])
+	}
+	return nil
 }
 
 // validateDisplayName checks a free-text label (person, agency, event name).
@@ -410,5 +433,7 @@ func (s *Server) accountNameTakenLocked(agencyID, username, skipKey string) bool
 			return true
 		}
 	}
-	return false
+	// A former login name of another account, kept for its phones
+	// (identity.go), is not given out either.
+	return s.formerLoginOwnerLocked(agencyID, username, s.users[skipKey]) != nil
 }

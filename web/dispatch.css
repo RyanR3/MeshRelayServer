@@ -144,6 +144,7 @@ kbd { background: var(--surface3); border: 1px solid var(--border2); border-radi
 .ch-sub { grid-column: 1 / 2; font-size: 11px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ch-sub .talker { color: var(--red); font-weight: 600; }
 .ch-units { font-size: 11px; color: var(--text2); font-variant-numeric: tabular-nums; }
+.ch-heard { color: var(--text2); font-variant-numeric: tabular-nums; }
 .ch-mon {
     background: none; border: 1px solid var(--border2); border-radius: 6px; width: 28px; height: 24px;
     cursor: pointer; font-size: 12px; opacity: 0.45; color: var(--text);
@@ -382,6 +383,7 @@ kbd { background: var(--surface3); border: 1px solid var(--border2); border-radi
 .shared-group .agency-head { gap: 6px; }
 .shared-find { margin-left: 6px; padding: 2px 8px; font-size: 10px; }
 .ch-kind.ch-listen { color: var(--accent2); background: rgba(88,166,255,0.12); }
+.ch-kind.ch-radio { color: var(--accent2); background: transparent; border: 1px solid rgba(88,166,255,0.5); padding: 0 4px; }
 .picker-backdrop {
     position: fixed; inset: 0; z-index: 5000; background: rgba(0,0,0,0.55);
     display: flex; align-items: center; justify-content: center; padding: 16px;

@@ -109,6 +109,17 @@ type DirChannel struct {
 	Lon   *float64 `json:"lon,omitempty"`
 	MapBy string   `json:"map_by,omitempty"`
 
+	// Radio link (lmr_shared_link.go): the id of one LMR bridge of the same
+	// owner agency whose radio is heard on this channel; RadioTx lets people
+	// talking here key that radio (everyone this channel lets talk: the
+	// bridge's own transmit rules govern only the bridge's own channel);
+	// RadioKeepMarker keeps the bridge's own ATAK marker on the map next to
+	// this channel's. All left out when unset, so older files load unchanged
+	// (an older server drops them if it saves the file: the link is gone).
+	RadioBridge     string `json:"radio_bridge,omitempty"`
+	RadioTx         bool   `json:"radio_tx,omitempty"`
+	RadioKeepMarker bool   `json:"radio_keep_marker,omitempty"`
+
 	// recAgencies: agencies that have a channel record for this number now
 	// (made lazily). Partner fan-out walks this set, not every agency.
 	recAgencies map[string]bool
@@ -241,6 +252,11 @@ func (s *Server) loadDirChannels() {
 		s.dirRetired = append(s.dirRetired, r)
 	}
 	s.dirLoadAreasLocked(f.Areas, f.MarkerMode)
+	// Radio links: checked against the bridges (loaded first) and each
+	// other; a link that does not hold is dropped and logged.
+	if s.syncRadioLinksLocked("on load") {
+		migrated = true
+	}
 	log.Printf("Shared channels: loaded %d (%d retired numbers, %d area map markers)", len(s.dirChannels), len(s.dirRetired), len(s.dirAreas))
 }
 
@@ -328,6 +344,9 @@ func (s *Server) dirInitLocked() {
 // Every shared-channel change passes through here, so it also asks the map
 // marker publishers for a pass (never blocks).
 func (s *Server) saveDirChannelsLocked() error {
+	// A change of owner, or a bridge gone, can break a radio link: it is
+	// dropped (and logged) before the file is written.
+	s.syncRadioLinksLocked("")
 	s.catalogChanged()    // catalogs are built from this (catalog.go)
 	s.takMarkersChanged() // and the map markers (dir_markers.go)
 	f := dirChannelFile{Channels: make([]*DirChannel, 0, len(s.dirChannels)), Retired: s.dirRetired,

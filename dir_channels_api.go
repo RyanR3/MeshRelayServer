@@ -62,6 +62,15 @@ type dirView struct {
 	MapMarker *lmrAtakAgencyState `json:"map_marker,omitempty"` // agency admin: its own TAK link
 	MapCounts map[string]int      `json:"map_counts,omitempty"` // server admin: agencies by where their copy goes
 
+	// Radio link (lmr_shared_link.go). Every agency that sees the channel:
+	// whether a radio is behind it and whether talking there can reach it.
+	// The owner and the server admin also get the link and the bridges it
+	// may pick.
+	RadioLinked  bool             `json:"radio_linked,omitempty"`
+	RadioTx      bool             `json:"radio_tx,omitempty"`
+	Radio        *dirRadioView    `json:"radio,omitempty"`
+	RadioChoices []dirRadioChoice `json:"radio_choices,omitempty"`
+
 	mapListed   []string
 	mapShareAll bool
 }
@@ -82,6 +91,7 @@ func (s *Server) dirViewLocked(d *DirChannel, mine string, isSuper bool, dup map
 	if mine != "" {
 		v.TxSummary = d.txRule().summary(mine, "channel")
 	}
+	s.fillRadioLocked(&v, d, owner, mine)
 	if !owner {
 		return v
 	}
@@ -396,6 +406,10 @@ func (s *Server) handleUpdateDirChannel(w http.ResponseWriter, r *http.Request) 
 		Enabled     *bool   `json:"enabled"`
 		AllowGuests *bool   `json:"allow_guests"`
 		Owner       *string `json:"owner_agency_id"` // server admin: reassign (an ownerless channel, say)
+		// Letting guests talk lets them key a linked radio with transmit
+		// on (radio_keyers.go): confirmed first.
+		ConfirmRadio       bool `json:"confirm_radio"`
+		ConfirmEveryAgency bool `json:"confirm_every_agency"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
@@ -407,6 +421,16 @@ func (s *Server) handleUpdateDirChannel(w http.ResponseWriter, r *http.Request) 
 		s.mu.Unlock()
 		writeJSONError(w, code, msg)
 		return
+	}
+	before := s.radioKeyersLocked(d)
+	if req.AllowGuests != nil && *req.AllowGuests && !d.AllowGuests {
+		nd := *d
+		nd.AllowGuests = true
+		if ask := s.radioWidenCheckLocked(before, &nd, req.ConfirmRadio, req.ConfirmEveryAgency); ask != nil {
+			s.mu.Unlock()
+			writeRadioConfirm(w, ask)
+			return
+		}
 	}
 	var changes []string
 	if req.Owner != nil && *req.Owner != d.OwnerAgencyID {
@@ -483,9 +507,10 @@ func (s *Server) handleUpdateDirChannel(w http.ResponseWriter, r *http.Request) 
 			withdrawn = s.withdrawDirLocked(d, false)
 		}
 	}
+	err := s.saveDirChannelsLocked() // validates the link (an owner change drops it)
+	s.noteRadioKeyersLocked(d, before, by)
 	dup := s.dirDupCountsLocked()
 	v := s.dirViewLocked(d, mine, isSuper, dup)
-	err := s.saveDirChannelsLocked()
 	owner := d.OwnerAgencyID
 	s.mu.Unlock()
 	s.sendDirWithdrawals(withdrawn)
@@ -539,11 +564,16 @@ func (s *Server) handleShareDirChannel(w http.ResponseWriter, r *http.Request) {
 	mine, isSuper, by := dirCaller(r, s)
 	var req struct {
 		AgencyID string `json:"agency_id"`
+		// A linked radio with transmit on (radio_keyers.go): an agency that
+		// may then talk here may key it too, so that is confirmed first.
+		ConfirmRadio       bool `json:"confirm_radio"`
+		ConfirmEveryAgency bool `json:"confirm_every_agency"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.AgencyID == "" {
 		writeJSONError(w, http.StatusBadRequest, "agency_id is required")
 		return
 	}
+	var ask *radioConfirm
 	code, msg := func() (int, string) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -563,12 +593,23 @@ func (s *Server) handleShareDirChannel(w http.ResponseWriter, r *http.Request) {
 				return http.StatusForbidden, "make your agency discoverable before sharing a channel"
 			}
 		}
+		before := s.radioKeyersLocked(d)
+		nd := *d
+		nd.Agencies = append(append([]string(nil), d.Agencies...), req.AgencyID)
+		if ask = s.radioWidenCheckLocked(before, &nd, req.ConfirmRadio, req.ConfirmEveryAgency); ask != nil {
+			return http.StatusConflict, ask.msg
+		}
 		d.Agencies = append(d.Agencies, req.AgencyID)
+		s.noteRadioKeyersLocked(d, before, by)
 		if err := s.saveDirChannelsLocked(); err != nil {
 			return http.StatusInternalServerError, "failed to save: " + err.Error()
 		}
 		return 0, ""
 	}()
+	if ask != nil {
+		writeRadioConfirm(w, ask)
+		return
+	}
 	if code != 0 {
 		writeJSONError(w, code, msg)
 		return
@@ -612,9 +653,11 @@ func (s *Server) handleUnshareDirChannel(w http.ResponseWriter, r *http.Request)
 			}
 			return http.StatusNotFound, "that agency does not have access"
 		}
+		before := s.radioKeyersLocked(d)
 		d.Agencies = filterStrings(d.Agencies, func(a string) bool { return a != target })
 		s.pruneDirTxLocked(d)
 		withdrawn = s.withdrawDirLocked(d, false)
+		s.noteRadioKeyersLocked(d, before, by)
 		if err := s.saveDirChannelsLocked(); err != nil {
 			return http.StatusInternalServerError, "failed to save: " + err.Error()
 		}
@@ -660,6 +703,7 @@ func (s *Server) handleDirChannelTransmit(w http.ResponseWriter, r *http.Request
 		withdrawn []dirWithdrawal
 		v         dirView
 		owner     string
+		ask       *radioConfirm
 	)
 	code, msg := func() (int, string) {
 		s.mu.Lock()
@@ -668,6 +712,7 @@ func (s *Server) handleDirChannelTransmit(w http.ResponseWriter, r *http.Request
 		if d == nil {
 			return code, msg
 		}
+		before := s.radioKeyersLocked(d)
 		policy := dirPolicy(d)
 		if req.TxPolicy != nil {
 			policy = strings.TrimSpace(*req.TxPolicy)
@@ -697,6 +742,14 @@ func (s *Server) handleDirChannelTransmit(w http.ResponseWriter, r *http.Request
 				return http.StatusBadRequest, m
 			}
 		}
+		// Everyone who may talk here keys a linked radio with transmit on:
+		// a change that lets more people key it is confirmed first.
+		nd := *d
+		nd.TxPolicy, nd.TxAgencies, nd.TxUsers, nd.ShareAll = policy, agencies, users, shareAll
+		s.pruneDirTxLocked(&nd)
+		if ask = s.radioWidenCheckLocked(before, &nd, req.ConfirmRadio, req.ConfirmEveryAgency); ask != nil {
+			return http.StatusConflict, ask.msg
+		}
 		if old := dirPolicy(d); old != policy {
 			changes = append(changes, "who can talk: "+txPolicyLabel(old)+" -> "+txPolicyLabel(policy))
 		}
@@ -709,12 +762,17 @@ func (s *Server) handleDirChannelTransmit(w http.ResponseWriter, r *http.Request
 		d.TxPolicy, d.TxAgencies, d.TxUsers, d.ShareAll = policy, agencies, users, shareAll
 		s.pruneDirTxLocked(d)
 		withdrawn = s.withdrawDirLocked(d, false)
+		s.noteRadioKeyersLocked(d, before, by)
 		v, owner = s.dirViewLocked(d, mine, isSuper, s.dirDupCountsLocked()), d.OwnerAgencyID
 		if err := s.saveDirChannelsLocked(); err != nil {
 			return http.StatusInternalServerError, "failed to save: " + err.Error()
 		}
 		return 0, ""
 	}()
+	if ask != nil {
+		writeRadioConfirm(w, ask)
+		return
+	}
 	if code != 0 {
 		writeJSONError(w, code, msg)
 		return

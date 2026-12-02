@@ -612,7 +612,9 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	authMessage := secHash([]byte("MRS1-auth"), k.th1[:], []byte(username))
 
 	// Who could this be, and what could they hold? (Read under the lock;
-	// the slow verifier work happens outside it.)
+	// the slow verifier work happens outside it.) A name the account had
+	// before a rename resolves to it for the device keys enrolled under that
+	// name only (identity.go).
 	type candCred struct {
 		user     *UserAccount
 		hash     string
@@ -622,22 +624,20 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	var creds []candCred
 	var accts []string
 	s.mu.RLock()
-	var candidates []*UserAccount
-	if agency != "" {
-		if u := s.users[userKey(agency, username)]; u != nil {
-			candidates = append(candidates, u)
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = s.findUsersByUsername(username)
-	}
-	for _, u := range candidates {
+	candidates := s.signInCandidatesLocked(agency, username)
+	for _, c := range candidates {
+		u := c.user
 		accts = append(accts, strings.ToLower(userKey(u.AgencyID, u.Username)))
-		if u.PasswordHash != "" {
+		if c.through == nil && u.PasswordHash != "" {
 			creds = append(creds, candCred{user: u, hash: u.PasswordHash})
 		}
 		for _, d := range u.Devices {
-			creds = append(creds, candCred{user: u, hash: d.Hash, deviceID: d.ID})
+			if c.through == nil || c.through[d.ID] {
+				creds = append(creds, candCred{user: u, hash: d.Hash, deviceID: d.ID})
+			}
+		}
+		if c.through != nil {
+			continue // never a QR token through a former login
 		}
 		for t, et := range s.enrollmentTokens {
 			if et.Username == u.Username && et.AgencyID == u.AgencyID && enrollTokenUsable(et, addr, now) {
@@ -679,24 +679,31 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 		return
 	}
 
+	if s.testSecAfterVerify != nil {
+		s.testSecAfterVerify() // test-only: an admin acts while the lock is released
+	}
 	s.mu.Lock()
-	// The account may have changed while the lock was released.
-	user := s.users[userKey(match.user.AgencyID, match.user.Username)]
-	stillGood := user == match.user
+	// The account may have changed while the lock was released (deleted,
+	// renamed, disabled, its password reset or its phone signed out): the
+	// name must still lead to it, with this credential.
+	user := match.user
+	stillGood, former := s.credStillValidLocked(agency, username, user, match.hash, match.token, match.deviceID)
 	if stillGood && match.token != "" {
 		et := s.enrollmentTokens[match.token]
 		stillGood = et != nil && enrollTokenUsable(et, addr, now)
 	}
-	if stillGood && match.deviceID != "" {
-		stillGood = false
-		for _, d := range user.Devices {
-			stillGood = stillGood || (d.ID == match.deviceID && d.Hash == match.hash)
-		}
-	}
-	if stillGood && match.token == "" && match.deviceID == "" {
-		stillGood = user.PasswordHash == match.hash
-	}
 	if !stillGood {
+		s.mu.Unlock()
+		fail("Invalid username or password")
+		return
+	}
+	if s.userDisabledLocked(user) {
+		// The right credential for a disabled account (or a guest whose
+		// inviter is disabled). The caller is told what a wrong password is
+		// told (nothing about the account), but it is not counted as a wrong
+		// password: the phone of a disabled user retrying must not lock out
+		// the other phones behind its address.
+		s.logDisabledSignInLocked(user, username, addr, true)
 		s.mu.Unlock()
 		fail("Invalid username or password")
 		return
@@ -707,6 +714,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 			sess.client = clientName
 			s.authSessions[addr.String()] = sess
 		}
+		msg += s.afterDeviceSignInLocked(user, agency, match.deviceID, former)
 	}
 	s.mu.Unlock()
 	if err != nil {

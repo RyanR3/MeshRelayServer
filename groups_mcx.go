@@ -122,6 +122,14 @@ func (gm *GroupManager) CreateAdhoc(key string, channel int, name, groupType, cr
 		a.expireAt = time.Now().Add(autoExpire)
 	}
 	gm.adhoc[key] = a
+	gm.changed()
+}
+
+// changed: group membership decides who hears whom (channel_counts.go).
+func (gm *GroupManager) changed() {
+	if gm.server != nil {
+		gm.server.countsMarkAll()
+	}
 }
 
 // adhocInfo returns the ad-hoc channel for a key (or nil).
@@ -191,6 +199,7 @@ func (gm *GroupManager) addMember(key, user string) bool {
 		return false
 	}
 	a.members[user] = true
+	gm.changed()
 	return true
 }
 
@@ -204,6 +213,7 @@ func (gm *GroupManager) removeMember(key, user string) (int, string, bool) {
 		return 0, "", false
 	}
 	delete(a.members, user)
+	gm.changed()
 	empty := len(a.members) == 0
 	if empty {
 		delete(gm.adhoc, key)
@@ -482,6 +492,7 @@ func (gm *GroupManager) removeAdhoc(key string) *adhocChannel {
 	defer gm.mu.Unlock()
 	a := gm.adhoc[key]
 	delete(gm.adhoc, key)
+	gm.changed()
 	return a
 }
 
@@ -536,6 +547,7 @@ func (s *Server) dissolveAdhocChannel(key string, channel int, name string) {
 	if i := indexByteLast(key, ':'); i >= 0 {
 		agencyID = key[:i]
 	}
+	s.countsMarkAll() // channel_counts.go
 	pkt := SerializeChannelSwitch(&ChannelSwitchPacket{Channel: channel, ChannelName: name, Active: false})
 	s.mu.RLock()
 	var addrs []*net.UDPAddr

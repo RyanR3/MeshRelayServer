@@ -239,10 +239,16 @@ func (s *Server) bridgeTalkAllowed(client *Client, now time.Time) bool {
 	if a := s.agencies[client.AgencyID]; a != nil && a.Name != "" {
 		agencyName = a.Name
 	}
+	// A shared channel whose linked radio this talker would key: the
+	// radio's slot too, both or neither (lmr_shared_link.go).
+	radio := ""
+	if t.dir != nil {
+		radio = s.radioSlotLocked(client)
+	}
 	s.mu.RUnlock()
 
 	id := lmrTalkerID(client.AgencyID, acct, client.Username)
-	ok, holder := s.lmrTalk.take(t.slot, lmrTalkSlot{id: id, callsign: client.Username,
+	ok, holder := s.lmrTalk.takeAll([]string{t.slot, radio}, lmrTalkSlot{id: id, callsign: client.Username,
 		agency: client.AgencyID, agencyName: agencyName}, now)
 	if !ok && s.lmrTalkNote.note(id+"#"+t.slot, now) {
 		what := "this radio"

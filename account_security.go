@@ -75,6 +75,10 @@ type authSession struct {
 	// client: the client name the secure sign-in carried ("android 4.0.4",
 	// "ios", "atak-plugin", ...; "" for the older challenge-response sign-in).
 	client string
+	// sid numbers sign-ins (one per recordAuthLocked); joined: the session
+	// has JOINed once (emergency_sync.go).
+	sid    uint64
+	joined bool
 }
 
 func deviceCred(id string) string { return "dev:" + id }
@@ -222,7 +226,8 @@ func (s *Server) recordAuthLocked(addr string, agencyID, key, cred string) {
 	if s.authSessions == nil {
 		s.authSessions = make(map[string]authSession)
 	}
-	s.authSessions[addr] = authSession{at: time.Now(), cred: cred}
+	s.authSeq++
+	s.authSessions[addr] = authSession{at: time.Now(), cred: cred, sid: s.authSeq}
 }
 
 // forgetAddrAuthLocked removes every sign-in record for addr.
@@ -330,6 +335,7 @@ func (s *Server) SignOutDevices(agencyID, username string) (int, error) {
 	}
 	n := len(user.Devices)
 	user.Devices = nil
+	user.FormerLogins = nil // no phone is left to use them (identity.go)
 	for t, et := range s.enrollmentTokens {
 		if !et.IsGuest && et.Username == user.Username && et.AgencyID == user.AgencyID {
 			delete(s.enrollmentTokens, t)
@@ -393,6 +399,12 @@ func (s *Server) callsignOwnerLocked(agencyID, callsign string) string {
 		if u.AgencyID == agencyID && strings.EqualFold(u.Username, callsign) {
 			return userKey(agencyID, u.Username)
 		}
+	}
+	// A login name an account had before a rename stays that account's
+	// while its phones may still use it (identity.go): those phones keep
+	// joining under it, and nobody else may take it over.
+	if u := s.formerLoginOwnerLocked(agencyID, callsign, nil); u != nil {
+		return userKey(u.AgencyID, u.Username)
 	}
 	return ""
 }

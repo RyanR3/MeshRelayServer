@@ -560,6 +560,29 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	key := userKey(agency, username)
 	s.mu.Lock()
 	admin := s.webAdmins[key]
+	// A disabled account (its MeshRelay account at this agency and name, or
+	// this person's SSO login) is not let in by the provider either
+	// (identity.go). The caller is signed in at the provider, so it is told.
+	//
+	// Every SSO login this person already has counts, with its EFFECTIVE
+	// state (an SSO login that shares its key with a phone account is
+	// disabled on that account, a super admin's through its linked phone
+	// account), and it is checked BEFORE those logins are dropped or
+	// re-keyed below: when the provider changes the person's groups or
+	// username, the new key must not let a disabled person back in. A
+	// refused sign-in keeps the old login, so the state stays with it.
+	disabled := s.accountDisabledLocked(key)
+	for k, a := range s.webAdmins {
+		if a.SSO && a.Subject == claims.Sub && s.accountDisabledLocked(k) {
+			disabled = true
+		}
+	}
+	if disabled {
+		s.mu.Unlock()
+		s.oidcFail(w, r, "Your MeshRelay account is disabled. Contact your administrator.",
+			fmt.Sprintf("%s [%s] is disabled", username, agency))
+		return
+	}
 	if admin != nil && !admin.SSO {
 		s.mu.Unlock()
 		s.oidcFail(w, r, "A MeshRelay password account with your name already exists. Sign in with its password, or ask an administrator.",
@@ -567,9 +590,15 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// One SSO identity, one account: drop this person's SSO account in another
-	// agency/role key (their groups changed).
+	// agency/role key (their groups changed). The phone account the dropped
+	// login belonged to stays linked to this person (identity.go): carried
+	// to the new login unless a phone account sits at its own key.
+	carried := ""
 	for k, a := range s.webAdmins {
 		if a.SSO && a.Subject == claims.Sub && k != key {
+			if u := s.linkedUserLocked(a); u != nil {
+				carried = userKey(u.AgencyID, u.Username)
+			}
 			delete(s.webAdmins, k)
 		}
 	}
@@ -580,9 +609,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		s.webAdmins[key] = admin
 	}
 	admin.Role, admin.AgencyID, admin.Subject, admin.MustChangePassword = role, agency, claims.Sub, false
+	if carried != "" && s.users[key] == nil {
+		admin.PhoneAccount = carried
+	}
 	snap := *admin
 	s.mu.Unlock()
-	s.saveWebAdmins()
+	s.saveWebAdminsUnlocked()
 
 	token := s.createWebSession(key, &snap)
 	http.SetCookie(w, &http.Cookie{Name: "oidc_state", Value: "", Path: "/api/oidc/", MaxAge: -1, HttpOnly: true, Secure: true})

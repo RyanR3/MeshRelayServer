@@ -8,6 +8,8 @@ window.addEventListener('unhandledrejection', (e) => window.__errors.push('rejec
 window.Chart = function () { return { update() {}, destroy() {}, data: { labels: [], datasets: [{ data: [] }, { data: [] }] }, options: {} }; };
 window.QRCode = function () {};
 window.confirm = () => true;
+window.__alerts = [];
+window.alert = (m) => { window.__alerts.push(String(m)); };
 const json = (v, status) => new Response(JSON.stringify(v), { status: status || 200, headers: { 'Content-Type': 'application/json' } });
 const PLAN = {
   source: { server_version: 'v4.8.0', exported_at: '2026-11-26T01:00:00Z', exported_by: 'root', scope: '', has_identity_key: true },
@@ -32,30 +34,41 @@ const snap = (v) => JSON.parse(JSON.stringify(v));
 window.__lmr = [
   { id: 'b1', name: 'County VHF', channel: 100, channel_name: 'VHF A', username: 'gw1', agencies: ['fire', 'ems'], agency_names: ['Fire Dept', 'EMS'],
     enabled: true, online: true, show_in_atak: true, lat: 41.1, lon: -74.1,
+    feeds_shared: { id: 'd2', name: 'Open <b>County</b>', number: 25001, transmit: true, enabled: true, every_agency: true,
+                    keyed_by: 'every agency on <i>this</i> server' },
     atak_marker: [{ agency_id: 'fire', name: 'Fire Dept', tak: 'none', master: 'connected', sent: 'master' },
                   { agency_id: 'ems', name: 'EMS', tak: 'connected', master: 'same_server', sent: 'own' }],
     owner_agency_id: 'fire', tx_policy: 'owner', reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }] },
   { id: 'b2', name: 'Fire UHF', channel: 101, channel_name: 'UHF B', username: 'gw2', agencies: ['fire'], agency_names: ['Fire Dept'],
-    enabled: true, online: false, show_in_atak: false, owner_agency_id: 'fire', reach: [{ id: 'fire', name: 'Fire Dept' }] }
+    enabled: true, online: true, show_in_atak: false, owner_agency_id: 'fire', reach: [{ id: 'fire', name: 'Fire Dept' }],
+    gateway_on_shared: { number: 25000, name: 'County <b>1</b>', id: 'd1' } }
 ];
 window.__myLmr = [
   { id: 'a1', name: 'County VHF', channel: 100, channel_name: 'VHF A', enabled: true, allow_guests: false, access: 'owner', username: 'gw1',
     online: true, shared_with: [], show_in_atak: true, lat: 41.1, lon: -74.1, atak_tak: 'none', atak_master: 'connected', atak_sent: 'master',
     tx_policy: 'selected', share_all: true, tx_summary: 'You can transmit', tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'E<b>MS</b>' }],
-    tx_agencies: [{ id: 'fire', name: 'Fire Dept' }], tx_users: [{ key: 'fire:bob', username: 'bob', agency_id: 'fire' }], tx_hidden: 2 },
+    tx_agencies: [{ id: 'fire', name: 'Fire Dept' }], tx_users: [{ key: 'fire:bob', username: 'bob', agency_id: 'fire' }], tx_hidden: 2,
+    gateway_on_shared: { number: 25009 } },
   { id: 'a2', name: 'Bravo VHF', channel: 102, channel_name: 'VHF C', enabled: true, allow_guests: false, access: 'shared', owner_name: 'Bravo',
     show_in_atak: false, tx_policy: 'owner', share_all: true, tx_summary: 'Listen only: only the owning agency can transmit' }
 ];
 window.__txBodies = [];
+window.__idBodies = [];
 // Shared channels (server admin list): one listen only, one open to everyone.
 window.__dir = [
   { id: 'd1', number: 25000, name: 'County <b>1</b>', area: 'North', service: 'fire', enabled: true, owner_agency_id: 'fire', image_id: 'ffeeddccbbaa99887766554433221100',
     owner_name: 'Fire Dept', access: 'owner', share_all: false, allow_guests: false, tx_policy: 'none', agencies: [],
     tx_reach: [{ id: 'fire', name: 'Fire Dept' }], tx_agencies: [], tx_users: [],
-    show_on_map: true, lat: 39.8283, lon: -98.5795, map_state: 'on', map_counts: { own: 2, master: 1, both: 0, none: 3 } },
+    show_on_map: true, lat: 39.8283, lon: -98.5795, map_state: 'on', map_counts: { own: 2, master: 1, both: 0, none: 3 },
+    radio_choices: [{ id: 'b1', name: 'VHF <i>A</i>', channel: 100, linked_to: 'Open County (25001)' }, { id: 'b2', name: 'UHF B', channel: 101 }] },
   { id: 'd2', number: 25001, name: 'Open County', area: 'South', service: '', enabled: true, owner_agency_id: 'fire',
     owner_name: 'Fire Dept', access: 'owner', share_all: true, allow_guests: false, tx_policy: 'everyone', agencies: [], duplicate: true,
-    tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }], tx_agencies: [], tx_users: [] }
+    tx_reach: [{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }], tx_agencies: [], tx_users: [],
+    radio_linked: true, radio_tx: true,
+    radio_choices: [{ id: 'b1', name: 'VHF <i>A</i>', channel: 100 }, { id: 'b2', name: 'UHF B', channel: 101 }],
+    radio: { bridge_id: 'b1', bridge_name: 'VHF <i>A</i>', channel: 100, transmit: true, keep_bridge_marker: false, state: 'online',
+             bridge_tx: 'only chosen agencies and users', bridge_shared: 'your agency and 1 other agency',
+             can_key: 'every agency on this server', can_key_if_on: 'every agency on this server', key_every_agency: true } }
 ];
 window.__dirBodies = [];
 // Map markers (dir_markers.go): the plan and the areas found in the channels.
@@ -99,6 +112,15 @@ window.fetch = async (url, opts) => {
   const method = (opts && opts.method) || 'GET';
   window.__calls.push(method + ' ' + url);
   let m;
+  // Identity (identity_api.go): disable / enable / release / external IDs.
+  if (/^\/api\/users\/[^/?]+\/(disable|enable|former-logins\/release)/.test(url) || /\/external-id/.test(url)) {
+    window.__idBodies.push(method + ' ' + url + ' ' + (opts && opts.body || ''));
+    if (/former-logins/.test(url)) return json({ status: 'ok', phones_removed: 1 });
+    if (/guest-eve\/enable/.test(url)) return json({ status: 'ok', disabled: false, guests: 0, still_disabled_by_inviter: 'bob' });
+    if (/bob\/disable/.test(url)) return json({ status: 'ok', disabled: true, guests: 2, invites_cancelled: 1 });
+    if (/external-id/.test(url) && JSON.parse(opts.body).external_id === 'dup') return json({ error: 'conflict: already linked' }, 409);
+    return json({ status: 'ok' });
+  }
   if (url === '/api/my-agency/channels' && method === 'GET') return json(window.__chans);
   if (url === '/api/channel-images' && method === 'POST') {
     const f = {}; for (const [k, v] of opts.body.entries()) f[k] = typeof v === 'string' ? v : 'file:' + v.name;
@@ -130,6 +152,24 @@ window.fetch = async (url, opts) => {
     url: 'https://tiles.example.org/{z}/{x}/{y}.png', max_zoom: 18 }]);
   if (url.startsWith('/api/dir-channels') && method !== 'GET') {
     window.__dirBodies.push(method + ' ' + url + ' ' + (opts.body || ''));
+    // A linked radio with transmit on (radio_keyers.go): a change that lets
+    // more people key it is answered 409 until it is confirmed.
+    if ((m = url.match(/^\/api\/dir-channels\/([^/]+)(\/transmit|\/share|)$/)) && method !== 'DELETE') {
+      const d = window.__dir.find(x => x.id === m[1]); const req = JSON.parse(opts.body || '{}');
+      const r = d && d.radio;
+      if (r && r.transmit) {
+        const radio = r.bridge_name + ' (channel ' + r.channel + ')';
+        if (m[2] === '/transmit' && req.share_all === true && !d.share_all && !req.confirm_every_agency) {
+          return json({ error: 'This lets people of every agency on this server key the radio ' + radio + ': everyone who can talk on this channel can key it.',
+            confirm: 'confirm_every_agency', radio_keyers: 'every agency on this server' }, 409);
+        }
+        const widens = (m[2] === '/share') || (m[2] === '' && req.allow_guests === true) || (m[2] === '/transmit' && req.tx_policy === 'everyone');
+        if (widens && !req.confirm_radio && !req.confirm_every_agency) {
+          return json({ error: 'This also lets them key the radio ' + radio + ': everyone who can talk on this channel can key it, which would then be your agency and <b>EMS</b>.',
+            confirm: 'confirm_radio', radio_keyers: 'your agency and <b>EMS</b>' }, 409);
+        }
+      }
+    }
     if ((m = url.match(/^\/api\/dir-channels\/([^/]+)\/transmit$/))) {
       const d = window.__dir.find(x => x.id === m[1]); const req = JSON.parse(opts.body);
       if (req.tx_policy !== undefined) d.tx_policy = req.tx_policy;
@@ -176,7 +216,7 @@ window.fetch = async (url, opts) => {
   }
   if (url.startsWith('/api/my-agency/discovery')) return json({ discoverable: true, agency_name: 'Fire Dept' });
   if (url.startsWith('/api/session')) return json({ authenticated: true, valid: true, role: 'super_admin', agency_id: '', username: 'root', ptt_port: 5000 });
-  if (url.startsWith('/api/agencies')) return json([{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }]);
+  if (url.startsWith('/api/agencies')) return json([{ id: 'fire', name: 'Fire Dept', external_source: 'directory', external_id: 'g-<b>7</b>' }, { id: 'ems', name: 'EMS' }]);
   if (url.startsWith('/api/user-migration/export')) {
     window.__exportBody = JSON.parse(opts.body);
     return new Response('{"format":"meshrelay-user-export"}', { status: 200, headers: { 'Content-Disposition': 'attachment; filename="meshrelay-users-all-test.mrusers"' } });
@@ -212,8 +252,22 @@ window.fetch = async (url, opts) => {
     return json({ agency_id: 'fire', configured: true, host: 'tak.example.org', stream_port: 8089, enrolled: false, status: 'connected',
       share_master: false, master: { configured: true, status: 'connected', home_agency_name: 'EMS' }, same_server_as_master: true, master_home: false });
   }
-  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user' },
+  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1 },
+    // Guests bob invited from the app (identity.go): one cut off only through
+    // its inviter, one also disabled directly. They are in police: bob has
+    // moved to fire since (the guests stay, still tied to him).
+    { username: 'guest-dan', name: 'Dan (guest of bob)', agency_id: 'police', role: 'user', invited_by: 'bob', guest_expires_at: '2026-12-31T10:00:00Z',
+      disabled: true, disabled_direct: false, disabled_by_inviter: 'b<i>o</i>b', disabled_by_inviter_agency: 'fire' },
+    { username: 'guest-eve', name: 'Eve (guest of bob)', agency_id: 'police', role: 'user', invited_by: 'bob', guest_expires_at: '2026-12-31T10:00:00Z',
+      disabled: true, disabled_direct: true, disabled_at: '2026-11-29T11:00:00Z', disabled_by: 'chief', disabled_reason: 'misuse',
+      disabled_by_inviter: 'bob', disabled_by_inviter_agency: 'fire' },
+    { username: 'carol', name: 'Carol', agency_id: 'police', role: 'user', disabled: true, disabled_at: '2026-11-29T10:00:00Z', disabled_by: 'root',
+      disabled_reason: 'left <b>agency</b>', former_logins: [{ name: 'caro<i>l</i>', agency_id: 'police', phones: 1, changed_at: '2026-11-28T10:00:00Z' }],
+      external_id: 'u-<b>1</b>', external_source: 'directory' },
     { username: 'gw1', agency_id: 'fire', role: 'user' }, { username: '<i>x</i>', agency_id: 'ems', role: 'user' },
+    // Another person with the super admin's username (root), and root's own
+    // phone account (self): only that one has no Disable button.
+    { username: 'root', agency_id: 'police', role: 'user' }, { username: 'root', agency_id: 'sar', role: 'super_admin', self: true },
     { username: 'desk', agency_id: 'fire', role: 'dispatch' }]);
   if (url.startsWith('/api/activity')) return json([]);
   return json({});

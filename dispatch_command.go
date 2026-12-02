@@ -130,6 +130,16 @@ type dispatchChannel struct {
 	// Image: the effective channel image id (32 hex), for the row's icon
 	// (channel_images.go).
 	Image string `json:"image,omitempty"`
+	// Radio: a shared channel with an LMR radio linked into it; RadioTx:
+	// this console's talk there also goes out over that radio
+	// (lmr_shared_link.go). Older consoles ignore both.
+	Radio   bool `json:"radio,omitempty"`
+	RadioTx bool `json:"radio_tx,omitempty"`
+	// Listening: phones that would hear talk on this row now, the phones'
+	// listener count (channel_counts.go); ListenRadio: a radio gateway or
+	// Zello session is on it too. Left out on the EMERGENCY row.
+	Listening   *int `json:"listening,omitempty"`
+	ListenRadio bool `json:"listen_radio,omitempty"`
 }
 
 // dispatchDirectory lists the channels a console can see: every agency for a
@@ -160,13 +170,15 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 
 	agencies := make([]map[string]string, 0, len(agencyIDs))
 	var out []dispatchChannel
+	lp := s.newCountsPassLocked(time.Now()) // listener counts (channel_counts.go)
 	for _, id := range agencyIDs {
 		a := s.agencies[id]
 		agencies = append(agencies, map[string]string{"id": id, "name": a.Name})
 		n := a.talkgroupCount()
 		for ch := 0; ch < n; ch++ {
+			listening, radio := lp.consoleListening(id, ch)
 			out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: a.talkgroupName(ch), Kind: "talkgroup", Units: units(id, ch),
-				Image: imageIDHex(s.effTalkgroupImageLocked(a, ch))})
+				Image: imageIDHex(s.effTalkgroupImageLocked(a, ch)), Listening: listening, ListenRadio: radio})
 		}
 		// Listen-only, always heard (emergency_channel.go).
 		out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: EmergencyChannel, Name: a.emergencyChannelName(), Kind: "emergency"})
@@ -176,7 +188,9 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 				return
 			}
 			seen[ch] = true
-			out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: name, Kind: kind, Units: units(id, ch), Image: imageIDHex(img)})
+			listening, radio := lp.consoleListening(id, ch)
+			out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: name, Kind: kind, Units: units(id, ch), Image: imageIDHex(img),
+				Listening: listening, ListenRadio: radio})
 		}
 		for _, l := range s.mutualAidLinks {
 			if l.Active && containsString(l.Agencies, id) {

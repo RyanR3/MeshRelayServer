@@ -1,0 +1,403 @@
+# Accounts and identity (v4.14)
+
+This page describes how MeshRelay Server identifies a person, and the three
+pieces of groundwork added in v4.14 for a later sync from an outside directory
+(Authentik, TAK Portal, ...): external IDs, renames that keep enrolled phones
+working, and disabled accounts. The sync itself is not part of v4.14.
+
+Code: `identity.go` (rules), `identity_api.go` (dashboard API), the sign-in
+paths in `secure.go` and `server.go`. Tests: `identity_test.go` and the
+headless dashboard test (`webtest/headless/`).
+
+## The model
+
+| Term | What it is | Where |
+|---|---|---|
+| **Login name** (username) | What a phone signs in with, together with an agency. An account is keyed `agencyID:username`. Unique per agency, compared without letter case when a name is given out. | `users.json` (phone accounts), `web_admins.json` (dashboard logins) |
+| **Callsign** | What a phone JOINs a channel as after signing in. It can differ from the login name. A callsign that is the login name of an account in the agency (or a former login name, below) belongs to that account: nobody else may join under it. | in memory |
+| **Device key** | A per-phone secret issued by a one-time enrollment QR. The phone stores it instead of the QR token. It signs in with the login name **it was enrolled under** plus this key. | `users.json`, `devices` |
+| **External ID** | "This record is object X in outside system S": `external_source` + `external_id`. Optional. | `users.json`, `agencies.json` |
+
+The secure sign-in (docs/SECURE_PROTOCOL.md) salts the password verifier with
+the login name exactly as the phone sends it, and the phone keeps the name it
+was enrolled with. So a phone cannot simply "follow" a rename: it keeps
+sending its old name.
+
+Phone accounts and dashboard logins are two stores. An agency admin normally
+has both (same `agency:username`). Their passwords are separate hashes and are
+never copied onto each other.
+
+### Which phone account a dashboard login belongs to
+
+Disable, the "your own account" rules and the Users list's `self` flag all
+need to know which phone account a dashboard login belongs to
+(`linkedUserLocked`, identity.go):
+
+1. the account its `phone_account` names (an explicit link, `users.json`
+   key), when set; else
+2. the account at the login's own `agency:username` key (an agency admin);
+   else
+3. for a super admin login with no link (saved before v4.14, or a single
+   sign-on super admin): the super-admin phone account of that name.
+
+A **super admin's** dashboard login has no agency and is always keyed
+`:name` (in memory exactly as in `web_admins.json`); when it belongs to a
+phone account it stores `phone_account`. Older files are linked at start-up
+where one super-admin phone account has that exact name. A rename, password
+reset, role change or delete of the phone account finds the login through
+this link. Super admin login names are unique (any letter case): a second
+super admin of the same name in another agency is refused (409), because
+its login would have the same key. At the login page a super admin may
+leave the agency empty or type the agency of its phone account.
+
+A **single sign-on** login is named by the provider (its groups give the
+agency and role, its username the name). It belongs to the phone account at
+the same key, or to the account its `phone_account` names: a rename or move
+of the phone account here stores the link on its SSO logins, and when the
+provider changes the person's key (new groups or username) the link is
+carried from the dropped SSO login to the new one. An SSO super admin
+belongs to the super-admin phone account of the same name (rule 3): the
+person whose phone account an admin disables loses the SSO dashboard too.
+Deleting a phone account drops every link to it, so a new account later
+made under that key is someone else.
+
+## External IDs
+
+- Optional on accounts (`users.json`) and agencies (`agencies.json`):
+  `external_source` (1-32 lowercase letters, digits, `.`, `_`, `-`; stored
+  lowercase) and `external_id` (1-256 characters of plain text). Both or none.
+- Unique per (source, id) among accounts, and separately among agencies (a
+  directory's user and group IDs are different namespaces). A duplicate is
+  refused with HTTP 409 naming the record that holds it.
+- Set and cleared by a **super admin** only. Agency admins see the value of
+  their own agency's accounts on the Users page, read-only. Never sent to a
+  phone, a console or TAK.
+- It stays with the record: a rename or a move to another agency keeps it (it
+  names the person, not the login); an agency rename keeps it; deleting the
+  record deletes it. Export/import carries it (an import whose external ID
+  already belongs to another record on the new server is skipped, with the
+  reason shown in the preview).
+- Lookups for sync code: `LookupUserByExternalID(source, id)` and
+  `LookupAgencyByExternalID(source, id)` (identity.go).
+
+## Renaming a login (and moving it to another agency)
+
+**Before v4.14** a rename or move deleted every device key of the account
+(`user.Devices = nil` in `handleUpdateUser`) and ended its sessions. Every QR
+enrolled phone then failed with "Invalid username or password" under the old
+name and the new one, and needed a new QR code.
+
+**From v4.14** a rename keeps the phones working without an app update or a
+new QR code:
+
+- The old `(agency, name)` becomes a **former login** of the account, listing
+  the device keys enrolled under it (`former_logins` in `users.json`).
+- A sign-in (secure or the older challenge-response) under a former login is
+  accepted **only with one of those device keys**. Never with the password,
+  never with a QR token, never for another account. (A stolen password plus
+  an old name gets nothing; a device key is a 256-bit random secret only that
+  phone holds.)
+- No other account can take a former login name while it exists: not by
+  creating an account (any letter case), not by renaming another account into
+  it, not by an LMR bridge's gateway account or a guest invite, not as a JOIN
+  callsign. The renamed account's own phones keep joining under it.
+- A former login disappears on its own when no listed phone is left (Sign out
+  phones, the device key removed). An admin sees them in the user's Edit
+  dialog and can **Release** one: its phones are signed out and need a new QR
+  code, and the name is free again.
+- Renaming back to a former login makes it the current name again.
+- At most 10 former logins per account.
+
+What happens at the moment of the rename:
+
+| | Same agency (rename) | Other agency (move, with or without rename) |
+|---|---|---|
+| Phone signed in with a device key | stays connected; its session now belongs to the new name | session ends ("Your account was moved to another agency — connect again"); it connects again with its key, no QR |
+| Phone signed in with the password | session ends ("Your login name was changed to X — sign in with the new name") | session ends; the password works with the new name. A phone that still sends the old agency and the same name keeps working with the password (as before 4.14) |
+| Unused QR codes for the old name | void | void |
+| Dashboard login of the account | re-keyed, sessions end (sign in with the new name) | the same |
+| Lockout counters | the old name's counters expire on their own (minutes); the new name starts clean | the same |
+| LMR / Zello / shared-channel transmit grants | follow the rename | dropped (as before) |
+| Guests the account invited from the app | follow the rename (still tied to it) | stay in the old agency, still tied to it (`invited_by_agency`) |
+| Recordings, transcripts, activity log | unchanged (they are by callsign and by the name at that time); the log gets a `user_renamed` entry | the same |
+| External ID, disabled state | stay with the account | the same |
+
+A refused rename or move (409) changes nothing: every check runs before the
+name or password in the same edit is applied.
+
+**New and renamed login names** may not contain `|` or `=` (the reply format
+below splits on them). Accounts that already have such a name (allowed
+before v4.14) keep signing in and can be edited; the import still accepts
+them; a sign-in reply simply carries no login hint for them.
+
+### A move with a rename: the callsign
+
+The phones of a moved account still JOIN under their old callsign (usually
+the old login name). A callsign that is the name of an account (or a former
+login) in the agency belongs to that account, and a phone never takes
+another account's identity: so when the old name is another account's in
+the new agency (unit1 [A] moved to B as unit1-a because B has a unit1, or a
+unit1 created in B later), the JOIN is refused there. The phone is told
+which name is its own: "The callsign "unit1" belongs to another account
+here. Your login is now "unit1-a": change your callsign to unit1-a
+(Profile)." The Edit reply carries a `warning` in that case, and the
+dashboard asks before such a move and shows the warning after it. The
+server does not rewrite the callsign itself: the app keys every later
+packet (audio, heartbeats, messages) by the callsign it joined with, so a
+silent server-side substitution would break the session.
+
+Not renamable (HTTP 409): an **LMR bridge's gateway login** (the bridge names
+its account and the gateway box or Pi bridge signs in with it; renaming it
+would cut the radio off), **guests** invited from the app and a **guest
+event's** login (they sign in with the password their QR carried). Dispatch
+logins have no phone account and are not renamed here either. Dashboard
+logins have no former names: after a rename the admin signs in to the
+dashboard with the new name.
+
+### Telling the phone its new name (server half only)
+
+A successful sign-in through a former login (or with a stale agency after a
+move) ends its reply message (not for a name that contains `|` or `=`) with:
+
+```
+Authenticated[|domain=<d>]|login=<current name>|agency=<current agency id>
+```
+
+Existing apps (Android, iOS, ATAK plugins, Gateway) read the reply's `|key=value`
+parts by name and ignore unknown ones, so nothing changes for them. **Client
+half (future work):** an app that reads `login=` / `agency=` may store them in
+place of its old name and agency (the device key is unchanged, but the secure
+protocol's cached verifier must be derived again for the new name). Once a
+device key signs in with the current name and agency, the server drops it from
+the former login by itself, and the old name is freed when no phone needs it.
+
+## Disabled accounts
+
+- A super admin or an agency admin (own agency only, never super admins,
+  never itself) can **Disable** an account with an optional reason, and
+  **Enable** it again. A super admin cannot disable itself or the last super
+  admin who can sign in with a password (single sign-on super admins are not
+  counted: they depend on the provider).
+- Works on phone accounts (the state is stored on the phone account, so it
+  covers its dashboard logins too, including single sign-on ones, see
+  "Which phone account a dashboard login belongs to") and on dispatch-only
+  logins. A disabled record found on the dashboard login of a phone account
+  (an older import, a hand-edited file) is cleared by Enable.
+- Stored as `disabled: {at, by, by_agency, reason}`. Phones, device keys,
+  settings, grants and history are kept. Enabling needs no new QR code.
+- Disabling ends at once: every phone session of the account, whatever
+  callsign it joined under (the phone is told "Your account is disabled —
+  contact your administrator" through the existing session-ended notice, so
+  current apps show it and stop retrying); every dashboard and /command session;
+  the account's unused QR codes. A new QR is refused while disabled.
+- No sign-in path accepts a disabled account: secure sign-in, the older
+  challenge-response, device keys, QR tokens, former logins, guest event
+  logins, dashboard password login, existing dashboard sessions, and single
+  sign-on (a provider login is refused when the MeshRelay account with the same
+  agency and name is disabled, or when ANY SSO login of that person, by the
+  provider's subject, is disabled in effect: directly, or through the phone
+  account it belongs to. This is checked before an old SSO login is dropped
+  or re-keyed, and a refused sign-in keeps the old login, so a change of
+  groups or username at the provider never lets a disabled person back in).
+  The managed-TAK endpoint (infra-TAK) and the SIP gateway stub do not act as
+  a user, so there is nothing to refuse there.
+- What an unauthenticated caller sees: exactly the wrong-password answer
+  ("Invalid username or password" on the phone protocols, HTTP 401 "invalid
+  username or password" on the dashboard). The server log says it was a
+  disabled account.
+- Lockout: a sign-in of a disabled account with the **right** credential is not
+  counted as a wrong password, and not as a success either. A disabled phone
+  that keeps retrying therefore cannot lock out the other phones behind the
+  same address (a fire station, a carrier NAT), and it cannot clear the
+  failure counters of the address. Wrong passwords count as always.
+- An **LMR bridge gateway** login that is disabled stops its bridge: the
+  gateway is disconnected and cannot sign in. The bridge lists show
+  `gateway_disabled`, and the activity log says the bridge stopped.
+- Sign-ins already past the slow password check when an admin disables,
+  renames or releases are checked again under the lock and refused.
+- The activity log records `user_disabled` (with who and why) and
+  `user_enabled`.
+
+### Guests invited from the app follow their inviter
+
+Disabling an account also disables the guests it invited from the app (the
+QR a member makes on the phone, `guest_invites.go`). Only those guests: an
+account with `guest_expires_at` and `invited_by`. A **guest event's** login
+(made by an admin on the dashboard's guest events) has neither and is not
+affected by anyone's disable; it can be disabled on its own.
+
+**How it is stored: it is not.** The guest's state is derived when it is
+checked: a guest may not sign in while it is disabled itself (`disabled` on
+the guest, set only by an admin) **or** while the account that invited it is
+disabled (`userDisabledLocked`, identity.go). Nothing is stamped on the
+guest by the cascade, so:
+
+- enabling the inviter lets its guests back in with nothing to undo;
+- a guest an admin disabled directly stays disabled when the inviter is
+  enabled (the two causes never share a field);
+- nothing can drift: users.json, a restart and an export/import carry only
+  the facts (who invited whom, who is disabled), and every sign-in path
+  applies the same rule to them.
+
+The link is `invited_by` (the inviter's login name) in the guest's agency,
+or in `invited_by_agency` once the inviter has moved to another agency. A
+rename updates `invited_by`; a move sets `invited_by_agency` (and clears it
+when the inviter moves back). A new account that later takes the inviter's
+old name is not the inviter.
+
+While the inviter is disabled, its unexpired guests:
+
+- cannot sign in by any path (the same paths as above); the caller gets the
+  wrong-password answer and the server log says `account "a1:guest-x" is a
+  guest invited by "a1:alice", which is disabled`;
+- lose their live sessions at the moment of the disable, with the same
+  "Your account is disabled" notice;
+- fall under the same lockout rule: the right password of a cut-off guest is
+  counted neither as a wrong password nor as a success;
+- get no new enrollment QR from the dashboard (HTTP 409).
+
+Invites **nobody has used yet** (the guest never signed in and has no phone
+key) are cancelled by the disable: the account is deleted and its QR never
+works again, even after the inviter is enabled. A disabled inviter cannot
+invite: its sessions end, so a request queued behind the disable gets no
+answer (as for any address that is not signed in), and one already past that
+check is refused under the lock ("Your account is disabled").
+
+**Deleting** the inviter deletes its unexpired guests and cancels its unused
+invites (their sessions end; the reply has `guests_removed`, the activity
+log names them, and the dashboard's Delete confirmation says how many go
+with it). A guest with nobody responsible for it must not exist, and a new
+account later given the inviter's name must not become its inviter. The
+same for an LMR bridge's gateway login removed with its bridge. As defence
+in depth, a guest whose inviter record is missing (left by an older
+version, for example) is cut off like the guest of a disabled inviter
+(shown as `inviter_missing`), and is deleted at start-up and by the
+once-a-minute expiry sweep. An import skips a guest whose inviter is
+neither on the server nor in the file, and an import that replaces an
+inviter under another letter case re-keys its guests with it.
+
+**Enable** on a guest that is cut off only through its inviter is refused
+(HTTP 409, "...enable alice [a1], who invited this guest, to let it back
+in"): it would change nothing. On a guest that is also disabled directly,
+Enable clears the direct disable and the reply says it stays cut off
+(`still_disabled_by_inviter`). A guest that expires while its inviter is
+disabled is deleted as usual.
+
+**Chains:** guests cannot invite guests (refused with "Guests can't invite
+other guests"), so the chain is one step. The check still walks a longer
+chain (as an imported file could hold) up to 8 steps and stops on a loop.
+
+Dashboard: such a guest shows the Disabled badge with "Disabled: inviter
+alice is disabled" (and is counted by the Disabled filter). Its Enable
+button reads "Enable…" and explains that the inviter must be enabled, without
+calling the server. The Disable dialog of an account with invited guests says
+how many are cut off and how many unused invites are cancelled. The activity
+log adds to `user_disabled` "N guest(s) it invited cut off too; M unused
+guest invite(s) cancelled (names)" and to `user_enabled` "N guest(s) it
+invited can sign in again".
+
+## API
+
+All routes need a dashboard session. An agency admin's `?agency=` is ignored:
+it always means its own agency.
+
+| Route | Who | Body | Result |
+|---|---|---|---|
+| `POST /api/users/{username}/disable?agency=ID` | super admin, agency admin | `{"reason": "optional text"}` | `{"status":"ok","disabled":true,"unchanged":false,"guests":1,"invites_cancelled":1}` |
+| `POST /api/users/{username}/enable?agency=ID` | super admin, agency admin | none | `{"status":"ok","disabled":false,"unchanged":false,"guests":1}` (`still_disabled_by_inviter` when a guest stays cut off) |
+| `POST /api/users/{username}/former-logins/release?agency=ID` | super admin, agency admin | `{"agency_id": "ID", "name": "oldname"}` | `{"status":"ok","phones_removed":1}` |
+| `PUT /api/users/{username}/external-id?agency=ID` | super admin | `{"external_source": "directory", "external_id": "8c1f..."}` (both `""` clears) | `{"status":"ok",...}` |
+| `PUT /api/agencies/{id}/external-id` | super admin | the same | the same |
+| `PUT /api/users/{username}?agency=ID` (existing) | as before | `{"new_username": "...", "new_agency_id": "..."}` | rename/move now keeps phones (above); `warning` on a move whose old name is another account's there |
+| `DELETE /api/users/{username}?agency=ID` (existing) | as before | none | `{"status":"ok","guests_removed":1}`; 409 for the last super admin who can sign in with a password |
+
+Errors: 400 bad input, 403 not allowed (another agency's super admin, oneself),
+404 no such account (also for another agency's account), 409 conflict (a name
+or external ID in use, the last super admin, a gateway or guest rename, a QR
+for a disabled account, Enable on a guest cut off through its inviter).
+
+`GET /api/users` adds, per account: `self` (the caller's own account: the
+phone account its dashboard login belongs to, or its own dispatch login),
+`disabled` (always; true also for a
+guest cut off through its inviter), `disabled_direct` (disabled itself),
+`disabled_at`, `disabled_by`, `disabled_reason` (the direct disable);
+`disabled_by_inviter` / `disabled_by_inviter_agency` (a guest cut off
+through its inviter); `inviter_missing` (a guest whose inviter no longer
+exists); `invited_guests` / `unused_guest_invites` (an
+inviter's unexpired guests, used and not used yet); `former_logins` (`name`, `agency_id`,
+`phones`, `changed_at`, `changed_by`); `external_id` / `external_source`;
+`lmr_gateway` (the bridge name, for a gateway login). `GET /api/agencies`
+(super admin) adds `external_id` / `external_source`. The bridge lists add
+`gateway_disabled`.
+
+Example:
+
+```sh
+curl -b session=... -X POST 'https://meshrelay.example.org/api/users/unit12/disable?agency=county' \
+     -H 'Content-Type: application/json' -d '{"reason":"left the agency"}'
+curl -b session=... -X PUT 'https://meshrelay.example.org/api/users/unit12/external-id?agency=county' \
+     -H 'Content-Type: application/json' -d '{"external_source":"directory","external_id":"4f2a9c"}'
+```
+
+## Data files and downgrade
+
+New fields are written only when used: `external_id`, `external_source`
+(users, agencies), `former_logins`, `disabled`, `invited_by_agency` (users),
+`disabled`, `phone_account` (dashboard logins). A file without them is byte-for-byte what v4.13 writes, and v4.13
+reads a file with them (it ignores unknown fields). **A downgrade to v4.13
+loses them on its next save, and before that ignores them:** disabled accounts
+and the guests they invited can sign in again, phones of renamed accounts that still use a former login
+stop signing in (they need a new QR code), and external IDs are gone. Enable
+or release before downgrading if that matters.
+
+The user export (Settings, Move users) carries external IDs, former logins,
+the disabled state and the guest-to-inviter link (`invited_by`,
+`invited_by_agency`; guests are imported only with "import guests" on).
+After an import, a guest whose inviter is disabled there is cut off, and its
+sessions end. On import, a former login whose name is in use on the
+new server is not kept (the preview says so), and an account whose external ID
+or name is held by another record there is skipped.
+
+An import never locks its importer out: the phone account the importer's
+dashboard login belongs to is skipped ("your own account is never changed by
+an import"), and a plan after which the importer could no longer sign in, or
+no super admin could sign in with a password (while one can now), is
+refused with the reason (the rules of a Disable). An imported dashboard
+login keeps a `disabled` record only when it is a dispatch-only login (the
+one place it can be managed; it is validated like the account record), and
+its `phone_account` link is mapped to the agency here.
+
+## Security notes
+
+- Former logins never accept a password or QR token, only device keys
+  enrolled under them; they are scoped to the account and listed devices, and
+  the name stays reserved while any listed phone may use it.
+- Disabled checks are made after the credential is verified, so a stranger
+  learns nothing about which accounts exist or are disabled; only the log says.
+- Every new route is in the role table (`web_security.go`): disable, enable and
+  release for admins (scoped to the agency in the handler), external IDs super
+  admin only.
+- Re-checks after the lock-free part of a secure sign-in cover deletion,
+  rename, release, password reset, sign-out and disable (of the account or
+  of the inviter of a guest).
+- The stores are saved while `s.mu` is held (the savers iterate the server
+  maps; saving after the unlock could stop the process on a concurrent
+  agency create or delete). `TestAgencySavesHoldTheLock` checks it under
+  `go test -race`.
+- Derived state is never left pointing at a record that can go away: a
+  guest's state comes from its inviter (deleting the inviter deletes the
+  guest), a dashboard login's from its linked phone account (the link
+  follows a rename or move and is dropped on delete).
+
+## What a directory sync would call
+
+A sync job (future work) would, per directory object:
+
+1. `LookupAgencyByExternalID` / `LookupUserByExternalID` to find the record;
+   create it (`AddUser`, agency create) and link it (`SetUserExternalID`,
+   `SetAgencyExternalID`) when missing.
+2. Rename with the same code path as `PUT /api/users/{username}` (phones keep
+   working through former logins); move between agencies the same way.
+3. `SetAccountDisabled` when the person is deactivated in the directory, and
+   again to enable; never delete on the first missed run (history and phones
+   are kept while disabled).

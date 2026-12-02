@@ -182,7 +182,8 @@ of agencies by where their copy goes (`map_counts`: `own`, `master`, `both`,
 
 ### Placing markers from the map
 
-The Shared Channels page has a **Place on map** button: a split view with the
+The Shared Channels page has a **Place on map** button (and a channel's Map
+tab has **Pick the position on a map**, which opens it on that channel): a split view with the
 list on the left (unplaced first, a search box and "N of M placed") and the
 console's map on the right (same base maps, plus the agency's custom maps from
 the Maps page). It uses only the routes above; nothing new on the server.

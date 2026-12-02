@@ -93,6 +93,11 @@ type Config struct {
 	// gateway app recognise bridge channels by the original ranges only.
 	// Channels already stored on extension numbers keep working either way.
 	ExtendedChannels bool `json:"extended_channels,omitempty"`
+	// CrossAgencyEmergency: an emergency also reaches the phones and consoles
+	// of other agencies that share an active mutual-aid or shared channel
+	// with the caller (emergency_cross.go, docs/EMERGENCY.md). Unset = on;
+	// false turns it off (the emergency stays within the caller's agency).
+	CrossAgencyEmergency *bool `json:"cross_agency_emergency,omitempty"`
 	// DirChannelFile holds the shared ("directory") channels
 	// (dir_channels.go); default dir_channels.json.
 	DirChannelFile string `json:"dir_channel_file,omitempty"`

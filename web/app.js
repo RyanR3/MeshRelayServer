@@ -10,6 +10,7 @@ let editingUsername = '';
 // Current session info
 let currentRole = '';
 let currentAgencyId = '';
+let currentUsername = ''; // the signed-in dashboard account (identity: no Disable on oneself)
 let pttPort = 5000;
 let agenciesList = []; // cached for dropdowns
 let connectedClients = []; // updated by WebSocket for online status
@@ -1297,6 +1298,7 @@ function getFilteredUsers() {
     if (usersFilter === 'online') list = list.filter(u => isUserOnline(u));
     else if (usersFilter === 'offline') list = list.filter(u => !isUserOnline(u));
     else if (usersFilter === 'new') list = list.filter(u => userTime(u.created_at) > weekAgo);
+    else if (usersFilter === 'disabled') list = list.filter(u => u.disabled);
     if (query) list = list.filter(u => u.username.toLowerCase().includes(query) || (u.name || '').toLowerCase().includes(query) || (u.agency_id || '').toLowerCase().includes(query));
     return sortUsers(list);
 }
@@ -1439,6 +1441,26 @@ function renderUsersTable(items) {
         const phonesBadge = devs.length
             ? `<div><span class="guest-badge" title="${escapeHtml(devs.map(d => `Enrolled ${d.created_at ? new Date(d.created_at).toLocaleString() : '?'} from ${d.enrolled_from || '?'}${d.legacy ? ' (older app)' : ''}`).join('\n'))}">${devs.length} ${devs.length === 1 ? 'phone' : 'phones'}${legacyDevs ? ` · ${legacyDevs} older app` : ''}</span></div>`
             : '';
+        // Identity (identity.go): disabled state, former login names kept
+        // for enrolled phones.
+        const disabledBadge = user.disabled
+            ? `<div><span class="disabled-badge" title="${escapeHtml(disabledTitle(user))}">Disabled</span></div>`
+            : '';
+        const former = user.former_logins || [];
+        const formerBadge = former.length
+            ? `<div><span class="former-badge" title="${escapeHtml('Phones enrolled before a rename still sign in with: ' + former.map(f => f.name + (f.agency_id !== user.agency_id ? ' [' + f.agency_id + ']' : '')).join(', '))}">Formerly ${escapeHtml(former.map(f => f.name).join(', '))}</span></div>`
+            : '';
+        // The server marks the caller's own account (identity.go): the same
+        // username in another agency is someone else.
+        const self = user.self === true;
+        const canToggle = !self && (currentRole === 'super_admin' || role !== 'super_admin');
+        // A guest cut off only through the account that invited it: Enable
+        // here would change nothing, so the button explains instead.
+        const toggleBtn = !canToggle ? '' : (user.disabled && (user.disabled_by_inviter || user.inviter_missing) && !user.disabled_direct)
+            ? `<button class="btn-action edit inviter-disabled-btn" title="${escapeHtml(inviterDisabledText(user))}" onclick="explainInviterDisabled(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Enable…</button>`
+            : user.disabled
+            ? `<button class="btn-action edit" onclick="enableUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Enable</button>`
+            : `<button class="btn-action delete" onclick="showDisableUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Disable</button>`;
         const roleCell = isDispatch
             ? `<span class="link-status" style="background:rgba(31,111,235,0.15);color:#58A6FF;border-color:rgba(31,111,235,0.3);">Dispatch</span>`
             : `<select class="role-select" onchange="updateUserRole(${jsArg(user.username)}, this.value, ${jsArg(user.agency_id || 'default')})" data-current="${escapeHtml(role)}">
@@ -1447,16 +1469,17 @@ function renderUsersTable(items) {
                     ${superAdminOpt}
                </select>`;
         const actionButtons = isDispatch
-            ? `<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`
+            ? `${toggleBtn}<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`
             : `<button class="btn-action qr" onclick="showQRCode(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">QR Code</button>
                <button class="btn-action edit" onclick="showEditUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Edit</button>
                ${devs.length || online ? `<button class="btn-action edit" title="Remove this account's QR phone keys and disconnect every phone signed in to it" onclick="signOutPhones(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Sign out phones</button>` : ''}
+               ${toggleBtn}
                <button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`;
         return `
-            <tr>
+            <tr class="${user.disabled ? 'user-disabled' : ''}">
                 <td><div class="user-avatar" style="background: ${avatarColor};">${escapeHtml(initial)}</div></td>
                 <td class="user-name-cell">${safeName || '<span style="color:#8B949E;">—</span>'}</td>
-                <td class="nowrap"><strong>${safeUsername}</strong>${guestBadge}${phonesBadge}</td>
+                <td class="nowrap"><strong>${safeUsername}</strong>${disabledBadge}${guestBadge}${phonesBadge}${formerBadge}</td>
                 <td style="text-align: center;">${statusDot}</td>
                 ${agencyCol}
                 <td>${roleCell}</td>
@@ -1523,8 +1546,10 @@ function updateUsersPageStats() {
     const onlineEl = document.getElementById('users-online');
     const offlineEl = document.getElementById('users-offline');
     const newEl = document.getElementById('users-new');
+    const disabledEl = document.getElementById('users-disabled');
 
     if (!totalEl) return; // not on users page
+    if (disabledEl) disabledEl.textContent = allUsers.filter(u => u.disabled).length;
 
     const total = allUsers.length;
     const online = allUsers.filter(u => isUserOnline(u)).length;
@@ -2081,6 +2106,12 @@ function showEditUser(username, agency) {
     document.getElementById('editName').value = editingUserData ? (editingUserData.name || '') : '';
     document.getElementById('editUsername').value = username;
     document.getElementById('editNewPassword').value = '';
+    // An LMR gateway login and guests keep their name (the server refuses).
+    const fixedName = editingUserData && (editingUserData.lmr_gateway || editingUserData.guest_expires_at);
+    document.getElementById('editUsername').disabled = !!fixedName;
+    document.getElementById('editUsername').title = fixedName
+        ? (editingUserData.lmr_gateway ? 'The gateway login of an LMR bridge cannot be renamed' : 'Guest accounts cannot be renamed') : '';
+    renderEditIdentity();
 
     // Populate agency dropdown for super admins
     if (currentRole === 'super_admin') {
@@ -2116,6 +2147,10 @@ function saveUserEdits() {
     if (password) {
         body.password = password;
     }
+    // A move with a rename: the phones keep joining under the old name, which
+    // may be another account's in the new agency (identity.go).
+    const clash = moveCallsignClash(editingUsername, body.new_username, body.new_agency_id);
+    if (clash && !confirm(clash + '\n\nMove anyway?')) return;
 
     const agencyParam = editingAgency ? `?agency=${encodeURIComponent(editingAgency)}` : '';
     fetch(`/api/users/${encodeURIComponent(editingUsername)}${agencyParam}`, {
@@ -2137,14 +2172,202 @@ function saveUserEdits() {
         }
 
         closeModal('editUserModal');
-        showStatus('user-status', `User "${editingUsername}" updated`, 'success');
-        addLog(`User "${editingUsername}" updated`, 'success');
+        if (data.warning) {
+            showStatus('user-status', `User "${editingUsername}" updated. ${data.warning}`, 'warning');
+            addLog(`User "${editingUsername}" updated. ${data.warning}`, 'warning');
+        } else {
+            showStatus('user-status', `User "${editingUsername}" updated`, 'success');
+            addLog(`User "${editingUsername}" updated`, 'success');
+        }
         fetchUsers();
     })
     .catch(err => {
         showStatus('user-status', `Failed to update user: ${err.message}`, 'error');
         addLog(`Failed to update user: ${err.message}`, 'error');
     });
+}
+
+// --- Identity: disabled state, former logins, external IDs (identity.go) ---
+
+// moveCallsignClash: the warning for moving oldName to newAgency as newName
+// when oldName is another account's name there ('' when there is nothing to
+// say). Its phones still join under oldName; the server refuses that there
+// and tells them the new name.
+function moveCallsignClash(oldName, newName, newAgency) {
+    if (!newAgency || !newName || newName.toLowerCase() === oldName.toLowerCase()) return '';
+    const other = (allUsers || []).find(u => (u.agency_id || 'default') === newAgency && u.role !== 'dispatch'
+        && u.username.toLowerCase() === oldName.toLowerCase());
+    if (!other) return '';
+    return `"${oldName}" is the name of another account in ${newAgency}. Phones of this account that still join as "${oldName}" are refused there and told to use "${newName}" (an admin can also change their callsign).`;
+}
+
+function disabledTitle(u) {
+    // Cut off through the account that invited this guest (identity.go).
+    const viaInviter = u.disabled_by_inviter ? `inviter ${u.disabled_by_inviter} is disabled`
+        : u.inviter_missing ? `the account that invited it no longer exists` : '';
+    if (viaInviter && !u.disabled_direct) return 'Disabled: ' + viaInviter;
+    const parts = ['Disabled'];
+    if (u.disabled_at) parts.push(new Date(u.disabled_at).toLocaleString());
+    if (u.disabled_by) parts.push('by ' + u.disabled_by);
+    let t = parts.join(' ');
+    if (u.disabled_reason) t += ': ' + u.disabled_reason;
+    if (viaInviter) t += '; also ' + viaInviter;
+    return t;
+}
+
+function inviterDisabledText(u) {
+    if (u.inviter_missing && !u.disabled_by_inviter) {
+        return `"${u.username}" is a guest whose inviter no longer exists, so nobody is responsible for it: it cannot sign in, and the server removes it.`;
+    }
+    const inv = u.disabled_by_inviter + (u.disabled_by_inviter_agency && u.disabled_by_inviter_agency !== (u.agency_id || 'default') ? ` [${u.disabled_by_inviter_agency}]` : '');
+    return `"${u.username}" is a guest invited by ${inv}, and ${inv} is disabled. Its guests are cut off until ${inv} is enabled again: enable ${inv} to let this guest back in (unless it expires first).`;
+}
+
+function explainInviterDisabled(username, agency) {
+    const u = (allUsers || []).find(x => x.username === username && (x.agency_id || 'default') === (agency || 'default'));
+    if (u) alert(inviterDisabledText(u));
+}
+
+// The identity part of the Edit modal. Every value is escaped.
+function renderEditIdentity() {
+    const box = document.getElementById('editIdentity');
+    if (!box) return;
+    const u = editingUserData;
+    if (!u) { box.innerHTML = ''; return; }
+    let html = '';
+    if (u.disabled) {
+        html += `<div class="identity-label">Status</div><div class="identity-row"><span><span class="disabled-badge">Disabled</span> ${escapeHtml(disabledTitle(u).replace(/^Disabled ?/, ''))}</span></div>`;
+    }
+    const former = u.former_logins || [];
+    if (former.length) {
+        html += '<div class="identity-label">Former login names (still accepted for phones enrolled under them)</div>';
+        html += former.map(f => `<div class="identity-row"><span><strong>${escapeHtml(f.name)}</strong>${f.agency_id !== u.agency_id ? ' [' + escapeHtml(f.agency_id) + ']' : ''} · ${escapeHtml(String(f.phones || 0))} ${f.phones === 1 ? 'phone' : 'phones'}${f.changed_at ? ' · since ' + escapeHtml(shortDateTime(f.changed_at)) : ''}</span>
+            <button class="btn-action delete" onclick="releaseFormerLogin(${jsArg(u.username)}, ${jsArg(u.agency_id || 'default')}, ${jsArg(f.agency_id)}, ${jsArg(f.name)})">Release</button></div>`).join('');
+    }
+    if (u.external_id || currentRole === 'super_admin') {
+        html += '<div class="identity-label">External ID</div><div class="identity-row">';
+        html += u.external_id
+            ? `<span class="ext-id">${escapeHtml(u.external_source)}/${escapeHtml(u.external_id)}</span>`
+            : '<span style="color:#8B949E;">None</span>';
+        if (currentRole === 'super_admin') {
+            html += `<button class="btn-action edit" onclick="showExternalIdModal('user', ${jsArg(u.username)}, ${jsArg(u.agency_id || 'default')}, ${jsArg(u.external_source || '')}, ${jsArg(u.external_id || '')})">Change</button>`;
+        }
+        html += '</div>';
+    }
+    box.innerHTML = html;
+}
+
+let disablingUser = null;
+
+function showDisableUser(username, agency) {
+    disablingUser = { username, agency };
+    const u = (allUsers || []).find(x => x.username === username && (x.agency_id || 'default') === (agency || 'default'));
+    document.getElementById('disableUserTitle').textContent = username;
+    document.getElementById('disableUserReason').value = '';
+    const gw = document.getElementById('disableUserGateway');
+    if (u && u.lmr_gateway) {
+        gw.textContent = `This is the gateway login of the LMR bridge "${u.lmr_gateway}": the bridge stops until the account is enabled again.`;
+        gw.style.display = '';
+    } else {
+        gw.textContent = '';
+        gw.style.display = 'none';
+    }
+    // Guests it invited from the app are cut off with it (identity.go).
+    const gu = document.getElementById('disableUserGuests');
+    const n = (u && u.invited_guests) || 0;
+    const unused = (u && u.unused_guest_invites) || 0;
+    if (gu) {
+        const parts = [];
+        if (n) parts.push(`${n} ${n === 1 ? 'guest' : 'guests'} this account invited from the app will also be cut off until it is enabled again.`);
+        if (unused) parts.push(`${unused} guest ${unused === 1 ? 'invite' : 'invites'} nobody has used yet ${unused === 1 ? 'is' : 'are'} cancelled.`);
+        gu.textContent = parts.join(' ');
+        gu.style.display = parts.length ? '' : 'none';
+    }
+    showModal('disableUserModal');
+    document.getElementById('disableUserReason').focus();
+}
+
+function identityPost(url, body) {
+    return fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {})
+    }).then(r => r.json().catch(() => ({})).then(data => {
+        if (!r.ok) throw new Error(data.error || `Server error (${r.status})`);
+        return data;
+    }));
+}
+
+function confirmDisableUser() {
+    if (!disablingUser) return;
+    const { username, agency } = disablingUser;
+    const reason = document.getElementById('disableUserReason').value.trim();
+    identityPost(`/api/users/${encodeURIComponent(username)}/disable?agency=${encodeURIComponent(agency)}`, { reason })
+        .then(data => {
+            closeModal('disableUserModal');
+            const g = data.guests ? ` (${data.guests} invited ${data.guests === 1 ? 'guest' : 'guests'} cut off too)` : '';
+            showStatus('user-status', `User "${username}" disabled${g}`, 'success');
+            addLog(`User "${username}" disabled${g}`, 'success');
+            fetchUsers();
+        })
+        .catch(err => showStatus('user-status', `Failed to disable user: ${err.message}`, 'error'));
+}
+
+function enableUser(username, agency) {
+    if (!confirm(`Enable "${username}" again?\n\nIts phones sign in again with the keys they have; no new QR code is needed.`)) return;
+    identityPost(`/api/users/${encodeURIComponent(username)}/enable?agency=${encodeURIComponent(agency)}`)
+        .then(data => {
+            let msg = `User "${username}" enabled`;
+            if (data.guests) msg += ` (${data.guests} invited ${data.guests === 1 ? 'guest' : 'guests'} can sign in again)`;
+            if (data.still_disabled_by_inviter) msg += `, but it stays cut off while its inviter ${data.still_disabled_by_inviter} is disabled`;
+            showStatus('user-status', msg, data.still_disabled_by_inviter ? 'error' : 'success');
+            addLog(msg, 'success');
+            fetchUsers();
+        })
+        .catch(err => showStatus('user-status', `Failed to enable user: ${err.message}`, 'error'));
+}
+
+function releaseFormerLogin(username, agency, formerAgency, formerName) {
+    if (!confirm(`Release the former login name "${formerName}"?\n\nPhones that still sign in with it are signed out and need a new QR code, and the name can be given to another account.`)) return;
+    identityPost(`/api/users/${encodeURIComponent(username)}/former-logins/release?agency=${encodeURIComponent(agency)}`, { agency_id: formerAgency, name: formerName })
+        .then(data => {
+            closeModal('editUserModal');
+            showStatus('user-status', `Released "${formerName}" (${data.phones_removed || 0} phone(s) signed out)`, 'success');
+            fetchUsers();
+        })
+        .catch(err => showStatus('user-status', `Failed to release: ${err.message}`, 'error'));
+}
+
+let externalIdTarget = null;
+
+function showExternalIdModal(kind, id, agency, source, value) {
+    externalIdTarget = { kind, id, agency };
+    document.getElementById('externalIdTitle').textContent = kind === 'agency' ? `Agency ${id}` : `User ${id} (${agency})`;
+    document.getElementById('externalIdSource').value = source || '';
+    document.getElementById('externalIdValue').value = value || '';
+    showModal('externalIdModal');
+}
+
+function saveExternalId() {
+    const t = externalIdTarget;
+    if (!t) return;
+    const body = {
+        external_source: document.getElementById('externalIdSource').value.trim(),
+        external_id: document.getElementById('externalIdValue').value.trim()
+    };
+    const url = t.kind === 'agency'
+        ? `/api/agencies/${encodeURIComponent(t.id)}/external-id`
+        : `/api/users/${encodeURIComponent(t.id)}/external-id?agency=${encodeURIComponent(t.agency)}`;
+    const statusId = t.kind === 'agency' ? 'agency-status' : 'user-status';
+    fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(r => r.json().catch(() => ({})).then(data => { if (!r.ok) throw new Error(data.error || `Server error (${r.status})`); return data; }))
+        .then(() => {
+            closeModal('externalIdModal');
+            showStatus(statusId, body.external_id ? 'External ID saved' : 'External ID removed', 'success');
+            if (t.kind === 'agency') fetchAgencies();
+            else { closeModal('editUserModal'); fetchUsers(); }
+        })
+        .catch(err => showStatus(statusId, `Failed to save external ID: ${err.message}`, 'error'));
 }
 
 // --- Sign out phones ---
@@ -2165,8 +2388,22 @@ function signOutPhones(username, agency) {
 
 // --- Delete User ---
 
+// deleteUserPrompt is the Delete confirmation: the guests the account
+// invited from the app are deleted with it (identity.go).
+function deleteUserPrompt(u, username) {
+    let msg = `Delete user "${username}"? This cannot be undone.`;
+    const n = (u && u.invited_guests) || 0;
+    const unused = (u && u.unused_guest_invites) || 0;
+    const parts = [];
+    if (n) parts.push(`${n} ${n === 1 ? 'guest' : 'guests'} it invited from the app ${n === 1 ? 'is' : 'are'} deleted too and signed out.`);
+    if (unused) parts.push(`${unused} guest ${unused === 1 ? 'invite' : 'invites'} nobody has used yet ${unused === 1 ? 'is' : 'are'} cancelled.`);
+    if (parts.length) msg += '\n\n' + parts.join(' ');
+    return msg;
+}
+
 function deleteUser(username, agency) {
-    if (!confirm(`Delete user "${username}"? This cannot be undone.`)) return;
+    const u = (allUsers || []).find(x => x.username === username && (x.agency_id || 'default') === (agency || 'default'));
+    if (!confirm(deleteUserPrompt(u, username))) return;
 
     const agencyParam = agency ? `?agency=${encodeURIComponent(agency)}` : '';
     fetch(`/api/users/${encodeURIComponent(username)}${agencyParam}`, { method: 'DELETE' })
@@ -2184,9 +2421,10 @@ function deleteUser(username, agency) {
         }
         return r.json();
     })
-    .then(() => {
-        showStatus('user-status', `User "${username}" deleted`, 'success');
-        addLog(`User "${username}" deleted`, 'success');
+    .then(data => {
+        const g = data && data.guests_removed ? ` (${data.guests_removed} invited ${data.guests_removed === 1 ? 'guest' : 'guests'} deleted too)` : '';
+        showStatus('user-status', `User "${username}" deleted${g}`, 'success');
+        addLog(`User "${username}" deleted${g}`, 'success');
         fetchUsers();
     })
     .catch(err => {
@@ -3320,6 +3558,7 @@ function checkSession() {
             }
             currentRole = data.role || '';
             currentAgencyId = data.agency_id || '';
+            currentUsername = data.username || '';
             pttPort = data.ptt_port || 5000;
             applyRoleUI();
             return true;
@@ -3477,8 +3716,10 @@ function renderAgenciesTable(agencies) {
                         <option value="queue" ${policy === 'queue' ? 'selected' : ''}>Queue and replay</option>
                     </select>
                 </td>
+                <td>${agency.external_id ? `<span class="ext-id">${escapeHtml(agency.external_source)}/${escapeHtml(agency.external_id)}</span>` : '<span style="color:#8B949E;">—</span>'}</td>
                 <td>
                     <div class="actions-cell">
+                        <button class="btn-action edit" onclick="showExternalIdModal('agency', ${jsArg(agency.id)}, '', ${jsArg(agency.external_source || '')}, ${jsArg(agency.external_id || '')})">External ID</button>
                         ${!isDefault ? `<button class="btn-action delete" onclick="deleteAgency(${jsArg(agency.id)})">Delete</button>` : ''}
                     </div>
                 </td>
@@ -4075,6 +4316,8 @@ function renderLmrBridges(bridges) {
                     </button>
                 </div>
                 <div class="chimg-row"><span class="lmr-atak-label">Image</span>${chImgControl({ kind: 'lmr', id: b.id }, b.image_id, b.channel_name || b.name || 'LMR bridge')}</div>
+                ${lmrFeedsLine(b)}
+                ${lmrGatewayOnSharedLine(b)}
                 ${lmrAtakSection(b, '/api/lmr-bridges/', lmrAtakSuperState(b))}
                 ${lmrTxSection(b, '/api/lmr-bridges/', true)}
             </div>`;
@@ -5194,7 +5437,9 @@ function lmrTxKey(id, zch) { return zch === undefined || zch === null ? id : id 
 // b: an LMR bridge, or (zch given) a Zello mapping's transmit view with the
 // bridge's id as b.id, or (zch === DIR_TX) a shared channel.
 const DIR_TX = { dir: true };
-function lmrTxSection(b, base, isSuper, zch) {
+// only (shared channels' detail panel): 'policy' for who can talk alone,
+// 'share' for the "Share with every agency" switch alone.
+function lmrTxSection(b, base, isSuper, zch, only) {
     const dir = zch === DIR_TX;
     if (dir) zch = undefined;
     const zello = zch !== undefined && zch !== null;
@@ -5265,14 +5510,16 @@ function lmrTxSection(b, base, isSuper, zch) {
         </div>
         <div class="lmr-atak-note">${escapeHtml(LMR_SHARE_ALL_NOTE)}${!isSuper && !b.share_all ? ' ' + escapeHtml('Only the server admin can turn this on.') : ''}</div>`;
 
-    return `<div class="lmr-tx" data-bridge="${escapeAttr(b.id)}" data-base="${escapeAttr(base)}" data-super="${isSuper ? '1' : ''}"${zAttr}>
+    const open = `<div class="lmr-tx" data-bridge="${escapeAttr(b.id)}" data-base="${escapeAttr(base)}" data-super="${isSuper ? '1' : ''}"${zAttr}>`;
+    if (only === 'share') return open + shareRow + '</div>';
+    return `${open}
         <div class="lmr-tx-row">
             <span class="lmr-atak-label">${zello ? 'Who can transmit into ' + escapeHtml(zch) : (dir ? 'Who can talk' : 'Who can transmit')}</span>
             <select class="lmr-tx-policy" onchange="lmrTxPolicyChanged(this)">${opts}</select>
         </div>
         ${picker}
-        <div class="lmr-atak-note">Listening is never affected. Guests also need “Guests: can transmit”.</div>
-        ${shareRow}
+        <div class="lmr-atak-note">Listening is never affected. Guests also need ${dir ? '“Guests can talk”' : '“Guests: can transmit”'}.</div>
+        ${only === 'policy' ? '' : shareRow}
     </div>`;
 }
 
@@ -5292,7 +5539,7 @@ function lmrTxIsDir(box) { return box.dataset.dir !== undefined; }
 // Policies stored explicitly ('everyone' / nothing = listen only): Zello and shared channels.
 function lmrTxExplicit(box) { return lmrTxIsZello(box) || lmrTxIsDir(box); }
 function lmrTxDraftKey(box) { return lmrTxKey(box.dataset.bridge, lmrTxIsZello(box) ? box.dataset.zch : undefined); }
-function lmrTxStatusId(box) { return lmrTxIsDir(box) ? 'dir-status' : (lmrTxIsZello(box) ? 'zello-bridges-status' : 'lmr-status'); }
+function lmrTxStatusId(box) { return lmrTxIsDir(box) ? dirStatusId() : (lmrTxIsZello(box) ? 'zello-bridges-status' : 'lmr-status'); }
 
 function lmrTxRefresh(box) {
     if (lmrTxIsDir(box)) { fetchDirChannels(); return; }
@@ -5330,8 +5577,11 @@ function lmrTxPut(box, body, okMsg) {
     })
     .then(r => r.json())
     .then(d => {
+        if (dirRadioConfirmAsk(d, body)) return lmrTxPut(box, body, okMsg);
         if (d.error) { showStatus(status, d.error, 'error'); lmrTxRefresh(box); return; }
-        delete lmrTxDrafts[lmrTxDraftKey(box)];
+        // Only a save of "who can talk" ends its draft: another switch saved
+        // from the same box (share with every agency) keeps unsaved picks.
+        if ('tx_policy' in body || 'tx_agencies' in body || 'tx_users' in body) delete lmrTxDrafts[lmrTxDraftKey(box)];
         showStatus(status, okMsg, 'success');
         lmrTxRefresh(box);
     })
@@ -5416,11 +5666,14 @@ function lmrTxShareAll(el) {
         el.checked = false;
         return;
     }
+    // A shared channel with a linked radio (transmit on): when this lets more
+    // people key it, the server answers 409 and lmrTxPut asks first.
+    const body = { share_all: el.checked };
     if (!el.checked && !confirm('Stop sharing with every agency? Agencies not on the list lose the channel.')) {
         el.checked = true;
         return;
     }
-    lmrTxPut(box, { share_all: el.checked },
+    lmrTxPut(box, body,
         el.checked ? 'Shared with every agency' : 'No longer shared with every agency');
 }
 
@@ -5597,6 +5850,8 @@ function lmrRenderAgencyBridges() {
                 <div class="ma-dropzone-hint ma-edit-hint">Drag an agency here to share this bridge</div>
             </div>
             <div class="chimg-row"><span class="lmr-atak-label">Image</span>${chImgControl({ kind: 'lmr', id: b.id }, b.image_id, b.channel_name || b.name || 'LMR bridge')}</div>
+            ${lmrFeedsLine(b)}
+                ${lmrGatewayOnSharedLine(b)}
             ${lmrAtakSection(b, '/api/my-agency/lmr-bridges/', lmrAtakAgencyState(b))}
             ${lmrTxSection(b, '/api/my-agency/lmr-bridges/', false)}
         </div>`;
@@ -6296,13 +6551,26 @@ function migApply() {
 
 let dirChannels = [];
 let dirDirectory = []; // agencies an agency admin may share with (discoverable)
-const DIR_SERVICES = [['', 'Service (optional)'], ['law', 'Law enforcement'], ['fire', 'Fire'], ['ems', 'EMS'],
+let dirLoaded = false;
+const DIR_SERVICES = [['', 'None'], ['law', 'Law enforcement'], ['fire', 'Fire'], ['ems', 'EMS'],
     ['emergency-management', 'Emergency management'], ['public-works', 'Public works'], ['other', 'Other']];
 const DIR_RENDER_MAX = 300;
 
+// Page state: the filter chip, "Group by area" (remembered), collapsed
+// groups, and the one channel open in the detail panel.
+let dirFilter = 'all';
+let dirGroup = !!loadPref('dirGroupByArea', false);
+const dirCollapsed = new Set();
+let dirOpenId = null;
+let dirTab = 'general';
+const dirGenDrafts = {};   // channel id -> {name, area, service, owner} typed but not saved
+
 function dirBase() { return currentRole === 'super_admin' ? '/api/dir-channels' : '/api/my-agency/dir-channels'; }
 
-function dirServiceLabel(v) { return (DIR_SERVICES.find(o => o[0] === v) || ['', v])[1]; }
+function dirServiceLabel(v) { return v ? (DIR_SERVICES.find(o => o[0] === v) || ['', v])[1] : ''; }
+
+// Messages go to the panel while it is open (it covers the page), else to the page.
+function dirStatusId() { return dirOpenId ? 'dir-panel-status' : 'dir-status'; }
 
 function dirInitForm() {
     const isSuper = currentRole === 'super_admin';
@@ -6312,27 +6580,32 @@ function dirInitForm() {
     }
     document.querySelectorAll('.super-only-dir').forEach(el => { el.style.display = isSuper ? '' : 'none'; });
     const talk = document.getElementById('dir-new-talk');
-    if (talk && !isSuper && talk.options[1]) talk.options[1].textContent = 'Only my agency';
+    if (talk && talk.options[1]) talk.options[1].textContent = isSuper ? 'Only the owning agency' : 'Only my agency';
+    const grp = document.getElementById('dir-group');
+    if (grp) grp.checked = dirGroup;
+    if (isSuper && (dirFilter === 'own' || dirFilter === 'shared')) dirFilter = 'all';
 }
 
 function fetchDirChannels() {
     const isSuper = currentRole === 'super_admin';
     const latest = latestLoad('dir-channels');
     const main = Promise.all([
-        fetch(dirBase()).then(r => r.json()).catch(() => []),
+        fetch(dirBase()).then(r => r.json()).catch(() => null),
         fetch(isSuper ? '/api/agencies' : '/api/agencies/discoverable').then(r => r.json()).catch(() => []),
         fetch('/api/users').then(r => r.json()).catch(() => [])
     ]).then(([list, agencies, users]) => {
         if (!latest()) return;
+        if (list === null && !dirLoaded) showStatus('dir-status', 'Could not load the shared channels. Reload the page to try again.', 'error');
         dirChannels = Array.isArray(list) ? list : [];
         dirDirectory = Array.isArray(agencies) ? agencies : [];
         lmrUsers = Array.isArray(users) ? users : [];
+        dirLoaded = true;
         if (isSuper) {
             agenciesList = dirDirectory;
             const own = document.getElementById('dir-new-owner');
             if (own) {
                 const cur = own.value;
-                own.innerHTML = '<option value="">Owning agency</option>' + dirDirectory
+                own.innerHTML = '<option value="">Choose an agency</option>' + dirDirectory
                     .filter(a => !String(a.id).startsWith('event-'))
                     .map(a => `<option value="${escapeAttr(a.id)}" ${a.id === cur ? 'selected' : ''}>${escapeHtml(a.name || a.id)}</option>`).join('');
             }
@@ -6342,150 +6615,862 @@ function fetchDirChannels() {
     return Promise.all([main, isSuper ? fetchDirAreas() : null]);
 }
 
+// --- The list ---------------------------------------------------------------
+
+// [key, label, test, agency admin only]
+const DIR_FILTERS = [
+    ['all', 'All', () => true, false],
+    ['own', 'Owned by us', d => d.access === 'owner', true],
+    ['shared', 'Shared with us', d => d.access !== 'owner', true],
+    ['map', 'On map', d => !!d.show_on_map, false],
+    ['radio', 'Radio', d => !!(d.radio || d.radio_linked), false],
+    ['disabled', 'Disabled', d => !d.enabled, false]
+];
+
+function dirFiltersForRole() {
+    const isSuper = currentRole === 'super_admin';
+    return DIR_FILTERS.filter(f => !(f[3] && isSuper));
+}
+
+function dirSetFilter(key) {
+    dirFilter = key;
+    renderDirChannels();
+}
+
+function dirSetGroup(on) {
+    dirGroup = !!on;
+    savePref('dirGroupByArea', dirGroup);
+    renderDirChannels();
+}
+
+function dirToggleGroup(area) {
+    if (dirCollapsed.has(area)) dirCollapsed.delete(area); else dirCollapsed.add(area);
+    renderDirChannels();
+}
+
+function dirMatches(d, q) {
+    if (!q) return true;
+    return [d.name, d.area, d.owner_name, dirServiceLabel(d.service), String(d.number)]
+        .some(v => (v || '').toLowerCase().includes(q));
+}
+
+function dirCompare(a, b) {
+    return String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' })
+        || (a.number || 0) - (b.number || 0);
+}
+
+function dirOwnerText(d) {
+    if (d.owner_agency_id) return d.owner_name || d.owner_agency_id;
+    return 'No owner';
+}
+
+// Who can listen, who can talk, in a word or two.
+function dirListenWord(d) {
+    if (d.share_all) return 'Every agency';
+    if (d.access !== 'owner') return 'Shared with us';
+    const n = (d.agencies || []).length;
+    return n ? n + (n === 1 ? ' agency' : ' agencies') : 'Owner only';
+}
+
+function dirTalkWord(d) {
+    if (d.access !== 'owner') {
+        const s = d.tx_summary || '';
+        if (s.indexOf('You can transmit') === 0) return 'You can talk';
+        if (s.indexOf('Only some') === 0) return 'Some can talk';
+        return 'Listen only';
+    }
+    return { everyone: 'Everyone', owner: 'Owner only', selected: 'Chosen', none: 'Listen only' }[d.tx_policy || 'none'] || 'Listen only';
+}
+
+function dirBadge(text, title, cls) {
+    return `<span class="dir-badge${cls ? ' ' + cls : ''}" title="${escapeAttr(title)}">${text}</span>`;
+}
+
+function dirBadges(d) {
+    const out = [];
+    const listen = dirListenWord(d), talk = dirTalkWord(d);
+    out.push(dirBadge(escapeHtml('Listen: ' + listen), 'Who can listen: ' + listen));
+    out.push(dirBadge(escapeHtml('Talk: ' + talk), 'Who can talk: ' + (d.access === 'owner' ? talk : (d.tx_summary || talk))));
+    const radio = d.radio || (d.radio_linked ? { transmit: d.radio_tx } : null);
+    if (radio) {
+        out.push(radio.transmit
+            ? dirBadge('Radio &middot; talk reaches it', radio.can_key ? 'Can key the radio now: ' + radio.can_key
+                : 'A radio is linked: everyone who can talk here also keys it', 'dir-badge-on')
+            : dirBadge('Radio', 'A radio is linked: its traffic is heard here (listen only)', 'dir-badge-on'));
+    }
+    if (d.show_on_map) out.push(dirBadge('On map', d.map_state === 'on' ? 'Map marker on' : 'Map marker switched on, not being sent now'));
+    if (d.duplicate) out.push(dirBadge('Same name', 'Another shared channel has the same name and area'));
+    if (!d.enabled) out.push(dirBadge('Disabled', 'Disabled: nobody hears it', 'dir-badge-off'));
+    return out.join('');
+}
+
+function dirRowHtml(d) {
+    const sub = [String(d.number), d.area, dirOwnerText(d)].filter(Boolean).join(' · ');
+    const sel = d.id === dirOpenId;
+    return `<button type="button" class="dir-row${sel ? ' selected' : ''}${d.enabled ? '' : ' dir-row-off'}" data-dir-id="${escapeAttr(d.id)}"
+            onclick="dirOpen(${jsArg(d.id)})" aria-controls="dir-panel"${sel ? ' aria-current="true"' : ''}>
+        <span class="dir-row-text">
+            <span class="dir-row-name" title="${escapeAttr(d.name)}">${escapeHtml(d.name)}</span>
+            <span class="dir-row-sub" title="${escapeAttr('Channel ' + sub)}">${escapeHtml(sub)}</span>
+        </span>
+        <span class="dir-row-badges">${dirBadges(d)}</span>
+        <span class="dir-row-chev" aria-hidden="true"></span>
+    </button>`;
+}
+
+function renderDirChips(base) {
+    const wrap = document.getElementById('dir-chips');
+    if (!wrap) return;
+    const filters = dirFiltersForRole();
+    if (!filters.some(f => f[0] === dirFilter)) dirFilter = 'all';
+    wrap.innerHTML = filters.map(([k, label, test]) => {
+        const n = base.filter(test).length;
+        const on = k === dirFilter;
+        return `<button type="button" class="dir-chip${on ? ' active' : ''}" aria-pressed="${on}" data-filter="${escapeAttr(k)}"
+            onclick="dirSetFilter(${jsArg(k)})">${escapeHtml(label)}<span class="dir-chip-n">${n}</span></button>`;
+    }).join('');
+}
+
 function renderDirChannels() {
     mpRefreshIfOpen();
     const wrap = document.getElementById('dir-list');
     if (!wrap) return;
-    const isSuper = currentRole === 'super_admin';
     const box = document.getElementById('dir-search');
     const q = (box ? box.value : '').trim().toLowerCase();
-    const shown = q ? dirChannels.filter(d => [d.name, d.area, d.owner_name, d.service].some(v => (v || '').toLowerCase().includes(q)))
-                    : dirChannels;
+    const searched = dirChannels.filter(d => dirMatches(d, q));
+    renderDirChips(searched);
+    const test = (DIR_FILTERS.find(f => f[0] === dirFilter) || DIR_FILTERS[0])[2];
+    const shown = searched.filter(test).sort(dirCompare);
     const count = document.getElementById('dir-count');
-    if (count) count.textContent = shown.length;
-    if (!shown.length) {
-        wrap.innerHTML = `<div class="ma-empty">${q ? 'No shared channel matches.' : 'No shared channels yet.'}</div>`;
-        return;
-    }
-    const base = dirBase() + '/';
-    let html = shown.slice(0, DIR_RENDER_MAX).map(d => {
-        const ownerText = d.owner_agency_id ? 'owned by ' + (d.owner_name || d.owner_agency_id)
-            : 'no owner' + (d.former_owner ? ' (agency ' + d.former_owner + ' was deleted): give it an owner to enable it' : '');
-        const meta = [`Channel ${d.number}`, d.area, dirServiceLabel(d.service), ownerText]
-            .filter(Boolean).map(escapeHtml).join(' &middot; ');
-        const dup = d.duplicate ? '<span class="ma-chip dir-warn" title="Another shared channel has the same name and area">same name as another channel</span>' : '';
-        const off = d.enabled ? '' : '<span class="ma-chip dir-warn">disabled: nobody hears it</span>';
-        if (d.access !== 'owner') {
-            const line = [d.tx_summary || 'Listen only'];
-            if (d.share_all) line.push('shared with every agency by the server admin');
-            const leave = d.share_all ? '' : `<button class="ma-patch-remove" onclick="dirLeave(${jsArg(d.id)})" title="Stop using this channel">&times;</button>`;
-            return `<div class="ma-patch-card ma-patch-existing">
-                <div class="ma-patch-card-head"><span class="ma-patch-title">${escapeHtml(d.name)}</span>${leave}</div>
-                <div class="ma-patch-meta">${meta}</div>
-                <div class="lmr-atak lmr-atak-readonly">${lmrAtakStateLine((d.tx_summary || '').indexOf('You can transmit') === 0 ? true : null, line.join(' · '))}</div>
-            </div>`;
-        }
-        const chips = (d.agencies || []).map(a => `<span class="ma-chip">${escapeHtml(a.name)}<button class="ma-chip-x"
-                onclick="dirUnshare(${jsArg(d.id)},${jsArg(a.id)})" title="Remove access">&times;</button></span>`).join('');
-        const shareOpts = dirDirectory.filter(a => a.id !== d.owner_agency_id && !(d.agencies || []).some(x => x.id === a.id)
-                && !String(a.id).startsWith('event-'))
-            .map(a => `<option value="${escapeAttr(a.id)}">${escapeHtml(a.name || a.id)}</option>`).join('');
-        return `<div class="ma-patch-card${d.enabled ? '' : ' lmr-paused'}" data-dir-id="${escapeAttr(d.id)}">
-            <div class="ma-patch-card-head">
-                <span class="ma-patch-title">${escapeHtml(d.name)} ${dup}${off}</span>
-                <button class="btn-action" style="margin-right:8px" onclick="dirToggle(${jsArg(d.id)}, ${d.enabled ? 'false' : 'true'})">${d.enabled ? 'Disable' : 'Enable'}</button>
-                <button class="btn-action" style="margin-right:8px" onclick="dirGuests(${jsArg(d.id)}, ${d.allow_guests ? 'false' : 'true'})"
-                        title="Guests (invited from a phone, or guest-event logins) can always listen. This decides whether they may talk.">Guests: ${d.allow_guests ? 'can talk' : 'listen only'}</button>
-                <button class="ma-patch-remove" onclick="dirDelete(${jsArg(d.id)},${jsArg(d.name)})" title="Delete this channel">&times;</button>
-            </div>
-            <div class="ma-patch-meta">${meta}</div>
-            <div class="chimg-row"><span class="lmr-atak-label">Image</span>${chImgControl({ kind: 'shared', id: d.id }, d.image_id, d.name)}</div>
-            <div class="dir-edit-row">
-                <input type="text" class="dir-edit-name" value="${escapeAttr(d.name)}" maxlength="32" aria-label="Name">
-                <input type="text" class="dir-edit-area" value="${escapeAttr(d.area || '')}" maxlength="64" placeholder="Area" aria-label="Area">
-                <select class="dir-edit-service lmr-tx-policy">${DIR_SERVICES.map(([v, l]) => `<option value="${escapeAttr(v)}" ${v === (d.service || '') ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('')}</select>
-                ${isSuper ? `<select class="dir-edit-owner lmr-tx-policy" aria-label="Owning agency">${dirDirectory
-                    .filter(a => !String(a.id).startsWith('event-'))
-                    .map(a => `<option value="${escapeAttr(a.id)}" ${a.id === d.owner_agency_id ? 'selected' : ''}>${escapeHtml(a.name || a.id)}</option>`).join('')}
-                    ${d.owner_agency_id ? '' : '<option value="" selected>No owner</option>'}</select>` : ''}
-                <button class="btn-secondary lmr-atak-save" onclick="dirSaveEdit(this, ${jsArg(d.id)})">Save</button>
-            </div>
-            <div class="dir-share-row">
-                <span class="lmr-atak-label">Shared with</span> ${chips || '<span class="lmr-atak-note">only the owning agency</span>'}
-                ${shareOpts ? `<select class="dir-share-pick lmr-tx-policy"><option value="">Add an agency</option>${shareOpts}</select>
-                <button class="btn-secondary lmr-atak-save" onclick="dirShare(this, ${jsArg(d.id)})">Share</button>` : ''}
-            </div>
-            ${lmrAtakSection(d, base, dirMapStateLine(d, isSuper), true)}
-            ${lmrTxSection(d, base, isSuper, DIR_TX)}
+    if (count) count.textContent = shown.length === dirChannels.length
+        ? dirChannels.length + (dirChannels.length === 1 ? ' channel' : ' channels')
+        : shown.length + ' of ' + dirChannels.length;
+
+    if (!dirLoaded) {
+        wrap.innerHTML = '<div class="dir-loading">Loading&hellip;</div>';
+    } else if (!dirChannels.length) {
+        wrap.innerHTML = `<div class="dir-empty">
+            <div class="dir-empty-title">No shared channels yet</div>
+            <p>A shared channel is one talk channel many agencies can use, such as one per county.</p>
+            <button class="btn-primary" onclick="dirOpenNew(false)">New channel</button>
         </div>`;
-    }).join('');
-    if (shown.length > DIR_RENDER_MAX) {
-        html += `<div class="ma-empty">${shown.length - DIR_RENDER_MAX} more: search to narrow the list.</div>`;
+    } else if (!shown.length) {
+        wrap.innerHTML = `<div class="dir-empty dir-empty-quiet">No channel matches.
+            <button type="button" class="dir-link" onclick="dirClearFilters()">Clear search and filters</button></div>`;
+    } else if (dirGroup) {
+        const groups = new Map();
+        for (const d of shown) {
+            const a = (d.area || '').trim();
+            if (!groups.has(a)) groups.set(a, []);
+            groups.get(a).push(d);
+        }
+        const names = [...groups.keys()].sort((a, b) => (a === '') - (b === '') || a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+        let budget = DIR_RENDER_MAX;
+        wrap.innerHTML = names.map(a => {
+            const list = groups.get(a);
+            const open = !dirCollapsed.has(a);
+            const rows = open ? list.slice(0, Math.max(0, budget)).map(dirRowHtml).join('') : '';
+            if (open) budget -= list.length;
+            return `<div class="dir-group">
+                <button type="button" class="dir-group-head" aria-expanded="${open}" onclick="dirToggleGroup(${jsArg(a)})">
+                    <span class="dir-group-caret" aria-hidden="true"></span>
+                    <span class="dir-group-name" title="${escapeAttr(a || 'No area')}">${escapeHtml(a || 'No area')}</span>
+                    <span class="dir-group-n">${list.length}</span>
+                </button>
+                ${open ? `<div class="dir-group-rows">${rows}</div>` : ''}
+            </div>`;
+        }).join('') + (budget < 0 ? `<div class="dir-empty dir-empty-quiet">${-budget} more: search to narrow the list.</div>` : '');
+    } else {
+        let html = shown.slice(0, DIR_RENDER_MAX).map(dirRowHtml).join('');
+        if (shown.length > DIR_RENDER_MAX) {
+            html += `<div class="dir-empty dir-empty-quiet">${shown.length - DIR_RENDER_MAX} more: search to narrow the list.</div>`;
+        }
+        wrap.innerHTML = `<div class="dir-rows">${html}</div>`;
     }
-    wrap.innerHTML = html;
+
+    if (dirOpenId) {
+        if (!dirChannels.some(d => d.id === dirOpenId)) dirClosePanel(true);
+        else renderDirPanel();
+    }
 }
 
-function dirCall(method, path, body, okMsg) {
+function dirClearFilters() {
+    const box = document.getElementById('dir-search');
+    if (box) box.value = '';
+    dirFilter = 'all';
+    renderDirChannels();
+}
+
+// --- The detail panel -------------------------------------------------------
+
+const DIR_TABS = [['general', 'General'], ['access', 'Access'], ['map', 'Map'], ['radio', 'Radio']];
+const DIR_TABS_READONLY = [['summary', 'Summary']];
+
+function dirTabsFor(d) {
+    return d && d.access === 'owner' ? DIR_TABS : DIR_TABS_READONLY;
+}
+
+function dirFind(id) { return dirChannels.find(x => x.id === id) || null; }
+
+// Unsaved edits in the open panel: the General fields, a typed map position,
+// or "who can talk" choices not saved yet.
+function dirPanelDirty() {
+    const id = dirOpenId;
+    if (!id) return false;
+    const d = dirFind(id) || {};
+    const g = dirGenDrafts[id];
+    if (g && (g.name.trim() !== (d.name || '') || g.area.trim() !== (d.area || '') || g.service !== (d.service || '')
+            || (g.owner !== undefined && g.owner !== (d.owner_agency_id || '')))) return true;
+    const m = lmrAtakDrafts['dir:' + id];
+    if (m && (m.lat.trim() !== lmrAtakFmt(d.lat) || m.lon.trim() !== lmrAtakFmt(d.lon))) return true;
+    return !!lmrTxDrafts[id];
+}
+
+function dirDropDrafts(id) {
+    delete dirGenDrafts[id];
+    delete lmrAtakDrafts['dir:' + id];
+    delete lmrTxDrafts[id];
+}
+
+function dirConfirmDiscard() {
+    if (!dirPanelDirty()) return true;
+    if (!confirm('Discard the changes you have not saved?')) return false;
+    dirDropDrafts(dirOpenId);
+    return true;
+}
+
+function dirOpen(id, tab) {
+    if (dirOpenId && dirOpenId !== id && !dirConfirmDiscard()) return;
+    const d = dirFind(id);
+    if (!d) return;
+    const was = dirOpenId;
+    dirOpenId = id;
+    const tabs = dirTabsFor(d);
+    if (tab && tabs.some(t => t[0] === tab)) dirTab = tab;
+    else if (was !== id) dirTab = tabs[0][0];
+    const panel = document.getElementById('dir-panel');
+    panel.hidden = false;
+    document.getElementById('dir-main').classList.add('open');
+    document.getElementById('dir-panel-status').style.display = 'none';
+    document.querySelectorAll('#dir-list .dir-row').forEach(r => {
+        const on = r.dataset.dirId === id;
+        r.classList.toggle('selected', on);
+        if (on) r.setAttribute('aria-current', 'true'); else r.removeAttribute('aria-current');
+    });
+    renderDirPanel();
+    const body = document.getElementById('dir-panel-body');
+    if (body) body.scrollTop = 0;
+    const close = document.getElementById('dir-panel-close');
+    if (close) close.focus({ preventScroll: true });
+    // Narrow screens: the details replace the list; start at their top.
+    if (window.matchMedia && window.matchMedia('(max-width: 1180px)').matches && panel.scrollIntoView) panel.scrollIntoView({ block: 'start' });
+}
+
+// force: close without asking (the channel is gone).
+function dirClosePanel(force) {
+    if (!dirOpenId) return true;
+    if (!force && !dirConfirmDiscard()) return false;
+    const id = dirOpenId;
+    if (force) dirDropDrafts(id);
+    dirOpenId = null;
+    document.getElementById('dir-panel').hidden = true;
+    document.getElementById('dir-main').classList.remove('open');
+    let row = null;
+    document.querySelectorAll('#dir-list .dir-row').forEach(r => {
+        r.classList.remove('selected');
+        r.removeAttribute('aria-current');
+        if (r.dataset.dirId === id) row = r;
+    });
+    if (row) { row.focus({ preventScroll: true }); if (row.scrollIntoView) row.scrollIntoView({ block: 'nearest' }); }
+    return true;
+}
+
+function dirSetTab(tab) {
+    dirTab = tab;
+    renderDirPanel();
+    const btn = document.querySelector('#dir-tabs .dir-tab.active');
+    if (btn) btn.focus();
+    const body = document.getElementById('dir-panel-body');
+    if (body) body.scrollTop = 0;
+}
+
+function dirTabKey(e) {
+    const tabs = [...document.querySelectorAll('#dir-tabs .dir-tab')];
+    const i = tabs.indexOf(document.activeElement);
+    if (i < 0) return;
+    let j = -1;
+    if (e.key === 'ArrowRight') j = (i + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') j = (i - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = tabs.length - 1;
+    if (j < 0) return;
+    e.preventDefault();
+    dirSetTab(tabs[j].dataset.tab);
+}
+
+function renderDirPanel() {
+    const d = dirFind(dirOpenId);
+    if (!d) return;
+    const body = document.getElementById('dir-panel-body');
+    // Keep the scroll position and the focused control across a re-render.
+    const scroll = body.scrollTop;
+    const ctrls = () => [...body.querySelectorAll('input, select, textarea, button')];
+    const before = body.contains(document.activeElement) ? ctrls().indexOf(document.activeElement) : -1;
+    const beforeTag = before >= 0 ? document.activeElement.tagName : '';
+
+    document.getElementById('dir-panel-title').textContent = d.name;
+    document.getElementById('dir-panel-title').title = d.name;
+    const sub = ['Channel ' + d.number, d.area, dirOwnerText(d)].filter(Boolean).join(' · ');
+    const subEl = document.getElementById('dir-panel-subtitle');
+    subEl.textContent = sub;
+    subEl.title = sub;
+
+    const tabs = dirTabsFor(d);
+    if (!tabs.some(t => t[0] === dirTab)) dirTab = tabs[0][0];
+    const tabWrap = document.getElementById('dir-tabs');
+    tabWrap.innerHTML = tabs.map(([k, label]) => `<button type="button" role="tab" class="dir-tab${k === dirTab ? ' active' : ''}" data-tab="${k}"
+        id="dir-tab-${k}" aria-selected="${k === dirTab}" tabindex="${k === dirTab ? 0 : -1}" onclick="dirSetTab('${k}')">${label}</button>`).join('');
+    body.setAttribute('aria-labelledby', 'dir-tab-' + dirTab);
+
+    const isSuper = currentRole === 'super_admin';
+    let html;
+    if (dirTab === 'summary') html = dirReadOnlyHtml(d);
+    else if (dirTab === 'access') html = dirAccessHtml(d, isSuper);
+    else if (dirTab === 'map') html = dirMapHtml(d, isSuper);
+    else if (dirTab === 'radio') html = dirRadioSection(d);
+    else html = dirGeneralHtml(d, isSuper);
+    body.innerHTML = html;
+    body.dataset.tab = dirTab;
+    document.getElementById('dir-panel-foot').innerHTML = dirFootHtml(d);
+
+    body.scrollTop = scroll;
+    if (before >= 0) {
+        const el = ctrls()[before];
+        if (el && el.tagName === beforeTag) el.focus({ preventScroll: true });
+    }
+}
+
+function dirSwitch(cls, checked, onchange, label) {
+    return `<label class="toggle-switch lmr-atak-switch" title="${escapeAttr(label)}">
+        <input type="checkbox" class="${cls}" ${checked ? 'checked' : ''} onchange="${onchange}" aria-label="${escapeAttr(label)}">
+        <span class="toggle-slider"></span>
+    </label>`;
+}
+
+function dirGeneralHtml(d, isSuper) {
+    const g = dirGenDrafts[d.id] || {};
+    const val = (k, v) => (g[k] !== undefined ? g[k] : v);
+    const svc = val('service', d.service || '');
+    const owner = val('owner', d.owner_agency_id || '');
+    const notes = [];
+    if (d.duplicate) notes.push('Another shared channel has the same name and area: same name as another channel.');
+    if (!d.owner_agency_id) notes.push('No owner' + (d.former_owner ? ' (agency ' + d.former_owner + ' was deleted)' : '') + ': give it an owner to enable it.');
+    const ownerSel = isSuper ? `<label class="dir-field"><span class="dir-field-label">Owning agency</span>
+        <select class="dir-edit-owner" oninput="dirGenDraftInput()" aria-label="Owning agency">${dirDirectory
+            .filter(a => !String(a.id).startsWith('event-'))
+            .map(a => `<option value="${escapeAttr(a.id)}" ${a.id === owner ? 'selected' : ''}>${escapeHtml(a.name || a.id)}</option>`).join('')}
+            ${d.owner_agency_id && !dirDirectory.some(a => a.id === d.owner_agency_id)
+                ? `<option value="${escapeAttr(d.owner_agency_id)}" ${owner === d.owner_agency_id ? 'selected' : ''}>${escapeHtml(d.owner_name || d.owner_agency_id)}</option>` : ''}
+            ${d.owner_agency_id ? '' : `<option value="" ${owner === '' ? 'selected' : ''}>No owner</option>`}</select></label>` : '';
+    return `<section class="dir-sec">
+        <div class="dir-fields">
+            <label class="dir-field"><span class="dir-field-label">Name</span>
+                <input type="text" class="dir-edit-name" value="${escapeAttr(val('name', d.name))}" maxlength="32" oninput="dirGenDraftInput()"></label>
+            <label class="dir-field"><span class="dir-field-label">Area</span>
+                <input type="text" class="dir-edit-area" value="${escapeAttr(val('area', d.area || ''))}" maxlength="64" placeholder="Optional, e.g. a county" oninput="dirGenDraftInput()"></label>
+            <label class="dir-field"><span class="dir-field-label">Service</span>
+                <select class="dir-edit-service" oninput="dirGenDraftInput()">${DIR_SERVICES.map(([v, l]) =>
+                    `<option value="${escapeAttr(v)}" ${v === svc ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('')}</select></label>
+            ${ownerSel}
+        </div>
+        ${notes.map(n => `<div class="lmr-atak-state lmr-atak-warn">${escapeHtml(n)}</div>`).join('')}
+    </section>
+    <section class="dir-sec">
+        <div class="dir-sec-title">Picture</div>
+        <div class="chimg-row">${chImgControl({ kind: 'shared', id: d.id }, d.image_id, d.name)}</div>
+        <div class="lmr-atak-note">Shown next to the channel's name on phones and consoles. PNG or JPEG, at most 2 MB.</div>
+    </section>
+    <section class="dir-sec">
+        <div class="dir-switch-line">
+            <div><div class="dir-sec-title">Enabled</div>
+                <div class="lmr-atak-note">${d.enabled ? 'People it is shared with hear and talk on it.' : 'Disabled: nobody hears it or talks on it.'}</div></div>
+            ${dirSwitch('dir-enabled', d.enabled, `dirToggle(${escapeAttr(JSON.stringify(d.id))}, this.checked, this)`, 'Enabled')}
+        </div>
+    </section>
+    <section class="dir-sec dir-danger">
+        <div class="lmr-atak-note">Deleting removes the channel for every agency. Its number is never used again.</div>
+        <button class="btn-action delete dir-btn" onclick="dirDelete(${jsArg(d.id)},${jsArg(d.name)})">Delete channel</button>
+    </section>`;
+}
+
+// The panel's footer: Save for the fields of General and Map; the switches
+// and lists of the other tabs save as soon as they are changed.
+function dirFootHtml(d) {
+    if (dirTab === 'general') {
+        return `<button class="btn-primary dir-btn" id="dir-save" onclick="dirSaveEdit(this, ${jsArg(d.id)})">Save</button>
+            <span class="dir-foot-note">Saves name, area, service${currentRole === 'super_admin' ? ' and owner' : ''}</span>`;
+    }
+    if (dirTab === 'map') {
+        return `<button class="btn-primary dir-btn" id="dir-save" onclick="dirMapSaveBtn()">Save position</button>
+            <span class="dir-foot-note">The switch saves at once</span>`;
+    }
+    if (dirTab === 'summary') return '';
+    return '<span class="dir-foot-note dir-foot-only">Changes on this tab are saved as you make them.</span>';
+}
+
+function dirMapSaveBtn() {
+    const btn = document.querySelector('#dir-panel-body .lmr-atak[data-kind="dir"] .lmr-atak-save');
+    if (btn) lmrAtakSave(btn);
+}
+
+function dirGenDraftInput() {
+    const body = document.getElementById('dir-panel-body');
+    if (!body || !dirOpenId) return;
+    const q = c => body.querySelector(c);
+    const draft = { name: q('.dir-edit-name').value, area: q('.dir-edit-area').value, service: q('.dir-edit-service').value };
+    if (q('.dir-edit-owner')) draft.owner = q('.dir-edit-owner').value;
+    dirGenDrafts[dirOpenId] = draft;
+}
+
+function dirAccessHtml(d, isSuper) {
+    const base = dirBase() + '/';
+    const chips = (d.agencies || []).map(a => `<span class="ma-chip">${escapeHtml(a.name)}<button class="ma-chip-x"
+            onclick="dirUnshare(${jsArg(d.id)},${jsArg(a.id)})" title="${escapeAttr('Remove access for ' + a.name)}" aria-label="${escapeAttr('Remove access for ' + a.name)}">&times;</button></span>`).join('');
+    const shareOpts = dirDirectory.filter(a => a.id !== d.owner_agency_id && !(d.agencies || []).some(x => x.id === a.id)
+            && !String(a.id).startsWith('event-'))
+        .map(a => `<option value="${escapeAttr(a.id)}">${escapeHtml(a.name || a.id)}</option>`).join('');
+    const r = d.radio;
+    const radioNote = r && r.transmit
+        ? `<div class="lmr-atak-note dir-radio-access">${escapeHtml('Radio ' + r.bridge_name + ' is linked with transmit on: everyone who can talk here also keys it. '
+            + 'Can key the radio now: ' + (r.can_key || 'nobody') + '. A change that lets more people talk here asks first.')}</div>` : '';
+    return `<section class="dir-sec">
+        ${radioNote}
+        <div class="dir-sec-title">Listening</div>
+        <div class="lmr-atak-note dir-sec-lead">The owning agency always has the channel. Add the agencies that should have it too.</div>
+        <div class="dir-share-row">
+            <div class="dir-chip-list">${chips || '<span class="lmr-atak-note">Only the owning agency.</span>'}</div>
+            ${shareOpts ? `<div class="dir-inline"><select class="dir-share-pick lmr-tx-policy" aria-label="Agency to share with"><option value="">Add an agency</option>${shareOpts}</select>
+            <button class="btn-secondary lmr-atak-save" onclick="dirShare(this, ${jsArg(d.id)})">Share</button></div>` : ''}
+        </div>
+        ${lmrTxSection(d, base, isSuper, DIR_TX, 'share')}
+    </section>
+    <section class="dir-sec">
+        <div class="dir-sec-title">Talking</div>
+        ${lmrTxSection(d, base, isSuper, DIR_TX, 'policy')}
+        <div class="dir-switch-line dir-switch-sub">
+            <div><div class="lmr-atak-label">Guests can talk</div>
+                <div class="lmr-atak-note">Guests (invited from a phone, or guest-event logins) can always listen. This decides whether they may talk.</div></div>
+            ${dirSwitch('dir-guests', d.allow_guests, `dirGuests(${escapeAttr(JSON.stringify(d.id))}, this.checked, this)`, 'Guests can talk')}
+        </div>
+    </section>`;
+}
+
+function dirMapHtml(d, isSuper) {
+    return `<section class="dir-sec">
+        ${lmrAtakSection(d, dirBase() + '/', dirMapStateLine(d, isSuper), true)}
+        <div class="dir-sec-actions dir-sec-actions-left">
+            <button class="btn-secondary dir-btn" onclick="dirPlaceOnMap(${jsArg(d.id)})">Pick the position on a map</button>
+        </div>
+    </section>`;
+}
+
+function dirReadOnlyHtml(d) {
+    const rows = [
+        ['Channel', String(d.number)],
+        ['Area', d.area || ''],
+        ['Owner', dirOwnerText(d)],
+        ['Service', dirServiceLabel(d.service)],
+        ['Talking', d.tx_summary || 'Listen only'],
+        ['Listening', d.share_all ? 'Shared with every agency by the server admin' : 'Shared with your agency by its owner']
+    ];
+    if (d.radio_linked) rows.push(['Radio', d.radio_tx ? 'A radio is linked: if you can talk here, your talk also goes out over it'
+        : 'A radio is linked: its traffic is heard here (listen only)']);
+    if (!d.enabled) rows.push(['Status', 'Disabled: nobody hears it']);
+    const leave = d.share_all
+        ? '<div class="lmr-atak-note">Shared with every agency by the server admin, so it stays in your list.</div>'
+        : `<div class="lmr-atak-note">Your phones stop seeing it. The owner is not affected.</div>
+           <button class="btn-action delete dir-btn" onclick="dirLeave(${jsArg(d.id)})">Stop using</button>`;
+    return `<section class="dir-sec">
+        <p class="dir-summary">This channel is shared with your agency by ${escapeHtml(dirOwnerText(d))}. Only its owner can change it.</p>
+        <dl class="dir-facts">${rows.filter(r => r[1]).map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>
+    </section>
+    <section class="dir-sec dir-danger">
+        ${leave}
+    </section>`;
+}
+
+// Place on map, focused on this channel (its own pin, or first to place).
+function dirPlaceOnMap(id) {
+    mpTab = 'channels';
+    mpOpen('c:' + id);
+}
+
+// --- Dialogs and the More menu ----------------------------------------------
+
+function dirToggleMenu(force) {
+    const menu = document.getElementById('dir-more-menu');
+    const btn = document.getElementById('dir-more-btn');
+    if (!menu || !btn) return;
+    const open = force !== undefined ? force : menu.hidden;
+    menu.hidden = !open;
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) {
+        const first = [...menu.querySelectorAll('[role="menuitem"]')].find(b => b.style.display !== 'none');
+        if (first) first.focus();
+    }
+}
+
+function dirMenuPick(kind) {
+    dirToggleMenu(false);
+    if (kind === 'many') dirOpenNew(true);
+    else if (kind === 'coords') dirOpenMapBulk();
+    else if (kind === 'markers') dirOpenMarkers();
+}
+
+document.addEventListener('click', e => {
+    const menu = document.getElementById('dir-more-menu');
+    if (menu && !menu.hidden && !e.target.closest('.dir-menu-wrap')) dirToggleMenu(false);
+});
+
+document.addEventListener('keydown', e => {
+    const menu = document.getElementById('dir-more-menu');
+    if (!menu || menu.hidden || !menu.contains(document.activeElement)) return;
+    const items = [...menu.querySelectorAll('[role="menuitem"]')].filter(b => b.style.display !== 'none');
+    const i = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+    else if (e.key === 'Tab') dirToggleMenu(false);
+});
+
+function dirHideStatus(id) { const el = document.getElementById(id); if (el) el.style.display = 'none'; }
+
+function dirOpenNew(many) {
+    dirInitForm();
+    dirHideStatus('dir-new-status');
+    const sw = document.getElementById('dir-new-many');
+    sw.checked = !!many;
+    dirNewManyChanged();
+    showModal('dirNewModal');
+}
+
+function dirNewManyChanged() {
+    const many = document.getElementById('dir-new-many').checked;
+    document.getElementById('dir-new-one').hidden = many;
+    document.getElementById('dir-new-area-wrap').hidden = many;
+    document.getElementById('dir-new-bulk').hidden = !many;
+    document.getElementById('dir-new-create').textContent = many ? 'Create all' : 'Create';
+    const f = document.getElementById(many ? 'dir-bulk-lines' : 'dir-new-name');
+    if (f) f.focus();
+}
+
+function dirOpenMapBulk() {
+    dirHideStatus('dir-mapbulk-status');
+    showModal('dirMapBulkModal');
+    const t = document.getElementById('dir-map-bulk-lines');
+    if (t) t.focus();
+}
+
+function dirOpenMarkers() {
+    if (currentRole !== 'super_admin') return;
+    dirHideStatus('dir-markers-status');
+    renderDirAreas();
+    showModal('dirMarkersModal');
+    fetchDirAreas();
+}
+
+function dirMarkersToMap() {
+    closeModal('dirMarkersModal');
+    mpTab = 'areas';
+    mpOpen();
+}
+
+function dirModalOpen(id) { const el = document.getElementById(id); return !!(el && el.classList.contains('active')); }
+
+// Esc: the More menu, then one of this page's dialogs, then the panel. The
+// Place on map view has its own Esc (it sits above everything).
+document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (typeof mpIsOpen === 'function' && mpIsOpen()) return;
+    const page = document.getElementById('page-shared-channels');
+    if (!page || !page.classList.contains('active')) return;
+    const menu = document.getElementById('dir-more-menu');
+    if (menu && !menu.hidden) { dirToggleMenu(false); document.getElementById('dir-more-btn').focus(); return; }
+    for (const id of ['dirNewModal', 'dirMapBulkModal', 'dirMarkersModal']) {
+        if (dirModalOpen(id)) { closeModal(id); return; }
+    }
+    if (document.querySelector('.modal.active')) return;
+    if (dirOpenId) { e.preventDefault(); dirClosePanel(); }
+}, true);
+
+// Arrow keys, Home and End move between the panel's tabs.
+document.addEventListener('keydown', e => {
+    if (!dirOpenId || !e.target || !e.target.closest || !e.target.closest('#dir-tabs')) return;
+    dirTabKey(e);
+});
+
+// --- A radio behind a shared channel (server lmr_shared_link.go) -------------
+// The owner links one of its own LMR bridges: the radio's traffic is heard
+// on the channel; transmitting over the radio is a separate switch, off by
+// default. With it on, THIS channel's settings decide who keys the radio:
+// everyone who can talk here. The bridge's own sharing and "Who can
+// transmit" govern only the bridge's own channel (radio_keyers.go).
+
+const DIR_RADIO_TX_NOTE = 'This keys a real radio on a licensed frequency. Everyone who can talk on this channel (Access tab) can key it, '
+    + 'whether or not the bridge itself is shared with their agency. One person at a time across this channel and the bridge\'s own channel; '
+    + 'at most 60 seconds per transmission. Text messages and emergencies never go to the radio.';
+
+// A 409 from a change that lets more people key a linked radio: ask with
+// the server's words, then send the same request again confirmed. True when
+// the caller should resend.
+function dirRadioConfirmAsk(d, body) {
+    if (!d || (d.confirm !== 'confirm_radio' && d.confirm !== 'confirm_every_agency') || body[d.confirm]) return false;
+    if (!confirm(d.error + '\n\nContinue?')) {
+        d.error = 'Not changed: ' + d.error;
+        return false;
+    }
+    body[d.confirm] = true;
+    return true;
+}
+
+function dirRadioStateLine(r) {
+    const tx = r.transmit ? ' Everyone who can talk here can transmit over it.' : ' Listen only: talk here does not go out over the radio.';
+    switch (r.state) {
+        case 'online': return lmrAtakStateLine(true, 'Gateway online: the radio is heard on this channel.' + tx);
+        case 'paused': return lmrAtakStateLine(false, 'The bridge is paused: the radio is not heard here and cannot be keyed from here until it is resumed.');
+        case 'gateway_disabled': return lmrAtakStateLine(false, 'The bridge\'s gateway login is disabled: nothing reaches or leaves the radio.');
+        case 'channel_disabled': return lmrAtakStateLine(false, 'This channel is disabled: the radio is not heard here.');
+    }
+    return lmrAtakStateLine(false, 'Gateway not connected: nothing is heard from the radio until it signs in.' + tx);
+}
+
+// "Can key the radio now: ...", from this channel's own settings.
+function dirRadioCanKeyLine(r) {
+    const now = r.transmit ? (r.can_key || 'nobody') : 'nobody (transmit over the radio is off)';
+    return `<div class="lmr-atak-note dir-radio-cankey"><strong>Can key the radio now:</strong> ${escapeHtml(now)}</div>`;
+}
+
+function dirRadioSection(d) {
+    const choices = d.radio_choices || [];
+    const r = d.radio;
+    const cur = r ? r.bridge_id : '';
+    if (!choices.length && !r) {
+        return `<div class="lmr-tx dir-radio"><div class="lmr-tx-row"><span class="lmr-atak-label">Radio</span>
+            <span class="lmr-atak-note">The owning agency has no LMR bridge to link to this channel.</span></div></div>`;
+    }
+    const opts = ['<option value="">None: no radio behind this channel</option>'].concat(choices.map(c =>
+        `<option value="${escapeAttr(c.id)}" ${c.id === cur ? 'selected' : ''} ${c.linked_to ? 'disabled' : ''}>${escapeHtml(
+            c.name + ' (channel ' + c.channel + ')' + (c.linked_to ? ': already feeds ' + c.linked_to : ''))}</option>`)).join('');
+    let more = '';
+    if (r) {
+        more = `<div class="lmr-tx-row">
+                <span class="lmr-atak-label">Everyone who can talk on this channel can transmit over the radio</span>
+                <label class="toggle-switch lmr-atak-switch">
+                    <input type="checkbox" class="dir-radio-tx" ${r.transmit ? 'checked' : ''} onchange="dirRadioTx(this, ${jsArg(d.id)})">
+                    <span class="toggle-slider"></span>
+                </label>
+            </div>
+            ${dirRadioCanKeyLine(r)}
+            <div class="lmr-atak-note">${escapeHtml(DIR_RADIO_TX_NOTE)}</div>
+            ${dirRadioStateLine(r)}
+            <div class="lmr-atak-note dir-radio-bridge-note">${escapeHtml('The bridge ' + r.bridge_name + '\'s own sharing (' + r.bridge_shared
+                + ') and "Who can transmit" (' + r.bridge_tx + ') apply only to the bridge\'s own channel ' + r.channel
+                + ', which keeps working as before. They do not limit who keys the radio from here.')}</div>
+            <div class="lmr-tx-row">
+                <label class="dir-check"><input type="checkbox" class="dir-radio-marker" ${r.keep_bridge_marker ? 'checked' : ''}
+                    onchange="dirRadioMarker(this, ${jsArg(d.id)})"> Keep the bridge's own map marker too</label>
+            </div>
+            <div class="lmr-atak-note">While both markers are on within 100 m of each other, only this channel's marker is shown where it is published, unless this is ticked.</div>`;
+    }
+    return `<div class="lmr-tx dir-radio" data-dir-id="${escapeAttr(d.id)}">
+        <div class="lmr-tx-row">
+            <span class="lmr-atak-label">Radio</span>
+            <select class="lmr-tx-policy dir-radio-pick" onchange="dirRadioPick(this, ${jsArg(d.id)})" aria-label="Radio linked to this channel">${opts}</select>
+        </div>
+        <div class="lmr-atak-note">Everyone who can listen to this channel hears the radio's traffic. Only your agency's own bridges can be linked, one channel per bridge.</div>
+        ${more}
+    </div>`;
+}
+
+function dirRadioPut(id, body, okMsg) {
+    return fetch(dirBase() + '/' + encodeURIComponent(id) + '/radio', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    })
+    .then(r => r.json())
+    .then(d => {
+        if (dirRadioConfirmAsk(d, body)) return dirRadioPut(id, body, okMsg);
+        if (d.error) { showStatus(dirStatusId(), d.error, 'error'); fetchDirChannels(); return null; }
+        showStatus(dirStatusId(), okMsg, 'success');
+        fetchDirChannels();
+        return d;
+    })
+    .catch(e => { showStatus(dirStatusId(), 'Failed: ' + e.message, 'error'); fetchDirChannels(); return null; });
+}
+
+function dirRadioPick(sel, id) {
+    const d = dirChannels.find(x => x.id === id) || {};
+    const v = sel.value;
+    if (v) {
+        const c = (d.radio_choices || []).find(x => x.id === v) || { name: v };
+        const who = d.share_all ? 'every agency on the server' : 'every agency this channel is shared with';
+        // A different radio always starts listen only (the server turns
+        // transmit off and the marker choice back to its default).
+        const swap = !!(d.radio && d.radio.bridge_id && d.radio.bridge_id !== v);
+        const txNote = swap && d.radio.transmit
+            ? ' Transmitting over the radio is turned off for the new radio until you turn it on again.'
+            : ' Transmitting over the radio stays off until you turn it on.';
+        if (!confirm((swap ? 'Replace ' + d.radio.bridge_name + ' with ' : 'Link ') + c.name + ' on "' + d.name + '"? Its radio traffic will be heard by ' + who
+                + '.' + txNote)) { renderDirChannels(); return; }
+        dirRadioPut(id, { bridge_id: v }, swap ? 'Radio changed: listen only' : 'Radio linked: listen only');
+        return;
+    }
+    if (!confirm('Unlink the radio from "' + d.name + '"? Its traffic will no longer be heard on this channel.')) { renderDirChannels(); return; }
+    dirRadioPut(id, { bridge_id: '' }, 'Radio unlinked');
+}
+
+function dirRadioTx(el, id) {
+    const d = dirChannels.find(x => x.id === id) || {};
+    const r = d.radio || {};
+    if (!el.checked) {
+        dirRadioPut(id, { transmit: false }, 'Transmit over the radio: off (listen only)');
+        return;
+    }
+    const who = r.can_key_if_on || 'nobody';
+    if (!confirm('Let people on "' + d.name + '" transmit over the radio ' + (r.bridge_name || '') + '?\n\n'
+            + 'Everyone who can talk on this channel can key this radio: ' + who + '.\n\n' + DIR_RADIO_TX_NOTE)) { el.checked = false; return; }
+    const body = { transmit: true, confirm_radio: true };
+    if (r.key_every_agency) {
+        if (!confirm('This channel is shared with EVERY agency on the server and everyone may talk on it: people of every agency, '
+                + 'including agencies added later, will be able to key this radio. Continue?')) { el.checked = false; return; }
+        body.confirm_every_agency = true;
+    }
+    dirRadioPut(id, body, 'Transmit over the radio is on. Can key it: ' + who);
+}
+
+function dirRadioMarker(el, id) {
+    dirRadioPut(id, { keep_bridge_marker: el.checked }, el.checked ? 'Both map markers kept' : 'Only this channel\'s marker where both are at the same place');
+}
+
+// The "feeds shared channel" line on a bridge's card.
+function lmrFeedsLine(b) {
+    const f = b.feeds_shared;
+    if (!f) return '';
+    let text = 'Feeds shared channel ' + f.name + ' (' + f.number + '): its radio is heard there'
+        + (f.every_agency ? ' by every agency' : '') + '.';
+    text += f.transmit ? ' Also keyed from shared channel ' + f.name + ': ' + (f.keyed_by || 'nobody')
+        + '. That channel\'s own talk settings decide this, not this bridge\'s sharing or "Who can transmit".' : ' Listen only from there.';
+    if (!f.enabled) text += ' That channel is disabled.';
+    return `<div class="lmr-atak lmr-atak-readonly">${lmrAtakStateLine(null, text)}</div>`;
+}
+
+// A bridge's gateway login tuned to a shared channel by hand hears nothing
+// there (a shared channel reaches a radio only through the radio link), so
+// its radio is silent. Say so on the card, with the way to do it properly.
+function lmrGatewayOnSharedLine(b) {
+    const g = b.gateway_on_shared;
+    if (!g) return '';
+    const ch = g.name ? g.name + ' (' + g.number + ')' : String(g.number);
+    const text = 'Its gateway is on shared channel ' + ch + ', where a gateway hears nothing, so the radio is silent. '
+        + 'Set the gateway back to its bridge channel ' + b.channel
+        + ', and link this bridge to the shared channel instead (Shared Channels, the channel, Radio).';
+    const label = g.id ? 'Open that channel\'s Radio tab' : 'Open Shared Channels';
+    return `<div class="lmr-atak lmr-atak-readonly lmr-gw-shared">${lmrAtakStateLine(false, text)}
+        <div class="lmr-atak-state"><a href="#" onclick="lmrOpenSharedRadio(${jsArg(g.id || '')});return false;">${escapeHtml(label)}</a></div></div>`;
+}
+
+// Shared Channels, with the channel's Radio tab open when id is given.
+function lmrOpenSharedRadio(id) {
+    navigateTo('shared-channels');
+    if (!id) return;
+    fetchDirChannels().then(() => { if (dirFind(id)) dirOpen(id, 'radio'); });
+}
+
+// errId: where an error goes (default: the panel when open, else the page);
+// okId: where the success message goes (default: the same place).
+function dirCall(method, path, body, okMsg, errId, okId) {
+    const err = () => errId || dirStatusId();
     return fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
         .then(r => r.json())
         .then(d => {
-            if (d.error) { showStatus('dir-status', d.error, 'error'); return null; }
-            if (okMsg) showStatus('dir-status', typeof okMsg === 'function' ? okMsg(d) : okMsg, 'success');
+            if (body && dirRadioConfirmAsk(d, body)) return dirCall(method, path, body, okMsg, errId, okId);
+            if (d.error) { showStatus(err(), d.error, 'error'); return null; }
+            if (okMsg) showStatus(okId || err(), typeof okMsg === 'function' ? okMsg(d) : okMsg, 'success');
             fetchDirChannels();
             return d;
         })
-        .catch(e => { showStatus('dir-status', 'Failed: ' + e.message, 'error'); return null; });
+        .catch(e => { showStatus(err(), 'Failed: ' + e.message, 'error'); return null; });
 }
 
 function dirCreate(bulk) {
     const isSuper = currentRole === 'super_admin';
+    const st = 'dir-new-status';
     const body = {
         service: document.getElementById('dir-new-service').value,
         tx_policy: document.getElementById('dir-new-talk').value,
         share_all: isSuper && document.getElementById('dir-new-shareall').checked
     };
     if (isSuper) body.owner_agency_id = document.getElementById('dir-new-owner').value;
-    if (isSuper && !body.owner_agency_id) { showStatus('dir-status', 'Choose the owning agency', 'warning'); return; }
+    if (isSuper && !body.owner_agency_id) { showStatus(st, 'Choose the owning agency', 'warning'); return; }
     if (bulk) {
         body.lines = document.getElementById('dir-bulk-lines').value;
-        if (!body.lines.trim()) { showStatus('dir-status', 'Paste at least one channel name', 'warning'); return; }
+        if (!body.lines.trim()) { showStatus(st, 'Paste at least one channel name', 'warning'); return; }
     } else {
         body.name = document.getElementById('dir-new-name').value.trim();
         body.area = document.getElementById('dir-new-area').value.trim();
-        if (!body.name) { showStatus('dir-status', 'Enter a channel name', 'warning'); return; }
+        if (!body.name) { showStatus(st, 'Enter a channel name', 'warning'); return; }
     }
     dirCall('POST', dirBase() + (bulk ? '/bulk' : ''), body, d => {
         const n = (d.channels || []).length;
         let msg = n === 1 ? 'Created channel ' + d.channels[0].number : 'Created ' + n + ' channels';
         if (d.duplicates) msg += ' (' + d.duplicates + ' with the same name as another channel)';
         return msg;
-    }).then(d => {
+    }, st, 'dir-status').then(d => {
         if (!d) return;
         if (bulk) document.getElementById('dir-bulk-lines').value = '';
         else { document.getElementById('dir-new-name').value = ''; document.getElementById('dir-new-area').value = ''; }
+        closeModal('dirNewModal');
     });
 }
 
 function dirSaveEdit(el, id) {
-    const card = el.closest('.ma-patch-card');
+    const body0 = document.getElementById('dir-panel-body');
+    if (!body0 || !body0.querySelector('.dir-edit-name')) return;
+    const q = c => body0.querySelector(c);
     const body = {
-        name: card.querySelector('.dir-edit-name').value.trim(),
-        area: card.querySelector('.dir-edit-area').value.trim(),
-        service: card.querySelector('.dir-edit-service').value
+        name: q('.dir-edit-name').value.trim(),
+        area: q('.dir-edit-area').value.trim(),
+        service: q('.dir-edit-service').value
     };
-    const owner = card.querySelector('.dir-edit-owner');
+    if (!body.name) { showStatus(dirStatusId(), 'Enter a channel name', 'warning'); return; }
+    const owner = q('.dir-edit-owner');
     if (owner && owner.value) body.owner_agency_id = owner.value;
-    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), body, 'Saved');
+    // The draft stays until the save is accepted; the reload that follows shows the saved values.
+    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), body, 'Saved').then(d => { if (d) delete dirGenDrafts[id]; });
 }
 
-function dirToggle(id, enable) {
-    if (!enable && !confirm('Disable this channel? Nobody will hear or talk on it, and phones using it are told it is gone.')) return;
+// el: the switch, when it is the panel's Enabled switch (put back on Cancel).
+function dirToggle(id, enable, el) {
+    if (!enable && !confirm('Disable this channel? Nobody will hear or talk on it, and phones using it are told it is gone.')) {
+        if (el) el.checked = true;
+        return;
+    }
     dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), { enabled: enable }, enable ? 'Channel enabled' : 'Channel disabled');
 }
 
-function dirGuests(id, allow) {
-    if (allow && !confirm('Let guests talk on this channel?')) return;
-    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), { allow_guests: allow }, allow ? 'Guests can now talk' : 'Guests are listen only');
+function dirGuests(id, allow, el) {
+    if (allow && !confirm('Let guests talk on this channel?')) { if (el) el.checked = false; return; }
+    dirCall('PUT', dirBase() + '/' + encodeURIComponent(id), { allow_guests: allow }, allow ? 'Guests can now talk' : 'Guests are listen only')
+        .then(d => { if (!d && el) el.checked = !allow; });
 }
 
 function dirDelete(id, name) {
     if (!confirm('Delete "' + name + '"? Its number is never used again.')) return;
-    dirCall('DELETE', dirBase() + '/' + encodeURIComponent(id), null, 'Channel deleted');
+    dirCall('DELETE', dirBase() + '/' + encodeURIComponent(id), null, 'Channel deleted', null, 'dir-status')
+        .then(d => { if (d && dirOpenId === id) dirClosePanel(true); });
 }
 
 function dirShare(el, id) {
     const pick = el.closest('.dir-share-row').querySelector('.dir-share-pick');
-    if (!pick || !pick.value) { showStatus('dir-status', 'Choose an agency', 'warning'); return; }
+    if (!pick || !pick.value) { showStatus(dirStatusId(), 'Choose an agency', 'warning'); return; }
     dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/share', { agency_id: pick.value }, 'Shared');
 }
 
@@ -6495,7 +7480,8 @@ function dirUnshare(id, agencyId) {
 
 function dirLeave(id) {
     if (!confirm('Stop using this channel? It is removed from your agency.')) return;
-    dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/unshare', {}, 'Left the channel');
+    dirCall('POST', dirBase() + '/' + encodeURIComponent(id) + '/unshare', {}, 'Left the channel', null, 'dir-status')
+        .then(d => { if (d && dirOpenId === id) dirClosePanel(true); });
 }
 
 // --- Shared channels on the ATAK map (server dir_markers.go) ---------------
@@ -6543,13 +7529,13 @@ function dirMapSave(el, box, id, base, sw, latS, lonS) {
         lat = Number(latS);
         lon = Number(lonS);
         if (latS === '' || lonS === '' || !isFinite(lat) || !isFinite(lon)) {
-            showStatus('dir-status', 'Enter both latitude and longitude as decimal degrees (for example 39.8283 and -98.5795)', 'warning');
+            showStatus(dirStatusId(), 'Enter both latitude and longitude as decimal degrees (for example 39.8283 and -98.5795)', 'warning');
             if (el === sw) sw.checked = !sw.checked;
             return;
         }
     }
     if (sw.checked && lat === null) {
-        showStatus('dir-status', 'Set the channel\'s position before showing it on the map', 'warning');
+        showStatus(dirStatusId(), 'Set the channel\'s position before showing it on the map', 'warning');
         sw.checked = false;
         return;
     }
@@ -6560,20 +7546,20 @@ function dirMapSave(el, box, id, base, sw, latS, lonS) {
     })
     .then(r => r.json())
     .then(d => {
-        if (d.error) { showStatus('dir-status', d.error, 'error'); fetchDirChannels(); return; }
+        if (d.error) { showStatus(dirStatusId(), d.error, 'error'); fetchDirChannels(); return; }
         delete lmrAtakDrafts['dir:' + id];
-        showStatus('dir-status', sw.checked ? 'Shown on the map' : (lat === null ? 'Map marker off, position cleared' : 'Map marker off, position saved'), 'success');
+        showStatus(dirStatusId(), sw.checked ? 'Shown on the map' : (lat === null ? 'Map marker off, position cleared' : 'Map marker off, position saved'), 'success');
         fetchDirChannels();
     })
-    .catch(e => { showStatus('dir-status', 'Failed to save the map marker: ' + e.message, 'error'); fetchDirChannels(); });
+    .catch(e => { showStatus(dirStatusId(), 'Failed to save the map marker: ' + e.message, 'error'); fetchDirChannels(); });
 }
 
 function dirMapBulk() {
     const box = document.getElementById('dir-map-bulk-lines');
     const lines = box ? box.value : '';
-    if (!lines.trim()) { showStatus('dir-status', 'Paste one line per channel: channel number, latitude, longitude', 'warning'); return; }
-    dirCall('POST', dirBase() + '/map-bulk', { lines: lines }, d => 'Placed ' + d.updated + ' channel(s) on the map')
-        .then(d => { if (d && box) box.value = ''; });
+    if (!lines.trim()) { showStatus('dir-mapbulk-status', 'Paste one line per channel: channel number, latitude, longitude', 'warning'); return; }
+    dirCall('POST', dirBase() + '/map-bulk', { lines: lines }, d => 'Placed ' + d.updated + ' channel(s) on the map', 'dir-mapbulk-status', 'dir-status')
+        .then(d => { if (d && box) { box.value = ''; closeModal('dirMapBulkModal'); } });
 }
 
 function fetchDirAreas() {
@@ -6606,27 +7592,30 @@ function renderDirAreas() {
     const wrap = document.getElementById('dir-areas');
     if (!wrap) return;
     if (!dirAreas.length) { wrap.innerHTML = '<div class="ma-empty">No areas yet: give shared channels an area.</div>'; return; }
-    wrap.innerHTML = dirAreas.slice(0, DIR_RENDER_MAX).map(a => `<div class="dir-area-row lmr-atak" data-area="${escapeAttr(a.name)}">
-        <span class="ma-patch-title">${escapeHtml(a.name)}</span>
-        <span class="lmr-atak-note">${a.orphaned ? 'no channels' : escapeHtml(a.enabled + ' of ' + a.channels + ' channels enabled')}${a.published ? ' &middot; published' : ''}</span>
+    wrap.innerHTML = dirAreas.slice(0, DIR_RENDER_MAX).map(a => `<div class="dir-area-row" data-area="${escapeAttr(a.name)}">
+        <span class="dir-area-name"><span class="ma-patch-title" title="${escapeAttr(a.name)}">${escapeHtml(a.name)}</span>
+        <span class="lmr-atak-note">${a.orphaned ? 'no channels' : escapeHtml(a.enabled + ' of ' + a.channels + ' channels enabled')}${a.published ? ' &middot; published' : ''}</span></span>
         <input type="text" inputmode="decimal" class="lmr-atak-coord dir-area-lat" placeholder="Latitude" value="${escapeAttr(lmrAtakFmt(a.lat))}" aria-label="Latitude">
         <input type="text" inputmode="decimal" class="lmr-atak-coord dir-area-lon" placeholder="Longitude" value="${escapeAttr(lmrAtakFmt(a.lon))}" aria-label="Longitude">
         <label class="dir-check"><input type="checkbox" class="dir-area-on" ${a.show_on_map ? 'checked' : ''}> Show</label>
         <button class="btn-secondary lmr-atak-save" onclick="dirAreaSave(this)">Save</button>
-        ${a.record ? '<button class="ma-patch-remove" onclick="dirAreaRemove(this)" title="Remove this area\'s marker">&times;</button>' : ''}
+        ${a.record ? '<button class="ma-patch-remove" onclick="dirAreaRemove(this)" title="Remove this area\'s marker" aria-label="Remove this area\'s marker">&times;</button>' : '<span></span>'}
     </div>`).join('') + (dirAreas.length > DIR_RENDER_MAX ? `<div class="ma-empty">${dirAreas.length - DIR_RENDER_MAX} more areas not shown.</div>` : '');
 }
+
+// Area and marker-mode messages: in the Map marker settings dialog while it is open.
+function dirAreaStatusId() { return dirModalOpen('dirMarkersModal') ? 'dir-markers-status' : 'dir-status'; }
 
 function dirAreaCall(method, path, body, okMsg) {
     return fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         .then(r => r.json())
         .then(d => {
-            if (d.error) { showStatus('dir-status', d.error, 'error'); return null; }
-            showStatus('dir-status', typeof okMsg === 'function' ? okMsg(d) : okMsg, 'success');
+            if (d.error) { showStatus(dirAreaStatusId(), d.error, 'error'); return null; }
+            showStatus(dirAreaStatusId(), typeof okMsg === 'function' ? okMsg(d) : okMsg, 'success');
             fetchDirChannels();
             return d;
         })
-        .catch(e => { showStatus('dir-status', 'Failed: ' + e.message, 'error'); return null; });
+        .catch(e => { showStatus(dirAreaStatusId(), 'Failed: ' + e.message, 'error'); return null; });
 }
 
 function dirAreaSave(el) {
@@ -6638,10 +7627,10 @@ function dirAreaSave(el) {
     if (latS !== '' || lonS !== '') {
         lat = Number(latS); lon = Number(lonS);
         if (latS === '' || lonS === '' || !isFinite(lat) || !isFinite(lon)) {
-            showStatus('dir-status', 'Enter both latitude and longitude as decimal degrees', 'warning'); return;
+            showStatus(dirAreaStatusId(), 'Enter both latitude and longitude as decimal degrees', 'warning'); return;
         }
     }
-    if (on && lat === null) { showStatus('dir-status', 'Set the area\'s position before showing it on the map', 'warning'); return; }
+    if (on && lat === null) { showStatus(dirAreaStatusId(), 'Set the area\'s position before showing it on the map', 'warning'); return; }
     dirAreaCall('POST', '/api/dir-areas', { name: row.dataset.area, lat: lat, lon: lon, show_on_map: on }, 'Area saved');
 }
 
@@ -6653,7 +7642,7 @@ function dirAreaRemove(el) {
 
 function dirAreaBulk() {
     const box = document.getElementById('dir-area-bulk-lines');
-    if (!box || !box.value.trim()) { showStatus('dir-status', 'Paste one line per area: area, latitude, longitude', 'warning'); return; }
+    if (!box || !box.value.trim()) { showStatus(dirAreaStatusId(), 'Paste one line per area: area, latitude, longitude', 'warning'); return; }
     dirAreaCall('POST', '/api/dir-areas/bulk', { lines: box.value }, d => 'Placed ' + d.updated + ' area(s) on the map')
         .then(d => { if (d) box.value = ''; });
 }
@@ -6832,7 +7821,8 @@ function mpMsg(text, type) {
     el.className = 'mp-msg' + (text ? ' mp-msg-' + (type || 'info') : '');
 }
 
-function mpOpen() {
+// focus: an item key ('c:<id>') to select instead of the first unplaced one.
+function mpOpen(focus) {
     const o = document.getElementById('mp-overlay');
     if (!o) return;
     const isSuper = currentRole === 'super_admin';
@@ -6848,12 +7838,15 @@ function mpOpen() {
         Promise.resolve(fetchDirChannels()).catch(() => {}),
         mpEnsureLeaflet().then(mpInitMap)
     ]).then(() => {
-        mpSel = mpNextUnplaced(mpItems(), null);
+        const want = typeof focus === 'string' && mpFind(focus) ? focus : null;
+        mpSel = want || mpNextUnplaced(mpItems(), null);
         mpMsg(mpSel ? 'Click the map to place the selected ' + (mpTab === 'areas' ? 'area' : 'channel') + '.' : '', 'info');
         mpRender();
-        mpFit();
+        const f = want && mpFind(want);
+        if (f && mpIsPlaced(f) && mpMap) { mpFitted = true; mpMap.setView([f.lat, f.lon], Math.max(mpMap.getZoom(), 12)); }
+        else mpFit();
     }).catch(e => {
-        mpMsg('The map cannot open: ' + e.message + '. Type positions in the channel cards instead.', 'error');
+        mpMsg('The map cannot open: ' + e.message + '. Type positions in a channel\'s Map tab instead.', 'error');
         mpRender();
     });
 }
@@ -6862,7 +7855,7 @@ function mpClose() {
     const o = document.getElementById('mp-overlay');
     if (o) o.style.display = 'none';
     document.body.classList.remove('mp-noscroll');
-    fetchDirChannels();   // the cards show the new positions
+    fetchDirChannels();   // the list and the open panel show the new positions
 }
 
 function mpRenderTabs() {
@@ -7317,6 +8310,7 @@ function chImgStatusBox() {
                   'page-zello-bridges': 'zello-bridges-status' };
     for (const [page, box] of Object.entries(ids)) {
         const el = document.getElementById(page);
+        if (page === 'page-shared-channels' && el && el.classList.contains('active')) return dirStatusId();
         if (el && el.classList.contains('active') && document.getElementById(box)) return box;
     }
     return 'channels-status';

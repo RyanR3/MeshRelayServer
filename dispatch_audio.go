@@ -85,6 +85,14 @@ func dispatchAudioFrame(channel int, sender, agency string, opus []byte) []byte 
 // console tuned to it. A console with no agency (super_admin) hears that
 // channel number in every agency. The console that sent it never hears itself.
 func (s *Server) fanOutToDispatch(agencyID string, channel int, sender string, opus []byte) int {
+	return s.fanOutToDispatchSkip(agencyID, channel, sender, opus, nil)
+}
+
+// fanOutToDispatchSkip is fanOutToDispatch that leaves out the consoles in
+// skip (connection keys) and adds those it sends to: a linked radio's frame
+// reaches a console once, on one of its two channels (lmr_shared_link.go).
+// skip nil: every console.
+func (s *Server) fanOutToDispatchSkip(agencyID string, channel int, sender string, opus []byte, skip map[string]bool) int {
 	if len(opus) == 0 {
 		return 0
 	}
@@ -92,7 +100,7 @@ func (s *Server) fanOutToDispatch(agencyID string, channel int, sender string, o
 		// A shared channel: consoles of every agency that keep it and
 		// still see it (dispatch_shared.go), never by agency alone.
 		s.mu.RLock()
-		n := s.fanOutDirToDispatchLocked(agencyID, channel, sender, opus)
+		n := s.fanOutDirToDispatchLocked(agencyID, channel, sender, opus, skip)
 		s.mu.RUnlock()
 		return n
 	}
@@ -101,11 +109,14 @@ func (s *Server) fanOutToDispatch(agencyID string, channel int, sender string, o
 	s.mu.RLock()
 	for connKey, dc := range s.dispatchConns {
 		dispClient, ok := s.clients[connKey]
-		if !ok || dispClient.Username == sender || !consoleHears(dispClient, agencyID, channel) {
+		if !ok || dispClient.Username == sender || !consoleHears(dispClient, agencyID, channel) || skip[connKey] {
 			continue
 		}
 		if frame == nil {
 			frame = dispatchAudioFrame(channel, sender, agencyID, opus)
+		}
+		if skip != nil {
+			skip[connKey] = true
 		}
 		select {
 		case dc.Send <- frame:
@@ -335,6 +346,19 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 
 	for _, a := range agencies {
 		src := &Client{Username: username, AgencyID: a, Channel: channel, Addr: c.Addr}
+		radio := "" // a linked radio this console would key (lmr_shared_link.go)
+		if target != nil && target.dir != nil {
+			s.mu.RLock()
+			radio = s.radioSlotLocked(src)
+			s.mu.RUnlock()
+		}
+		// A frame that keys a radio (the bridge's own channel, or a shared
+		// channel's linked radio): the phones' transmit time limit
+		// (bridge_tx.go), before the floor so a queued recording is never
+		// longer than a live transmission may be.
+		if target != nil && (target.radio() || radio != "") && !s.consoleRadioTimeOK(src, c.Addr, time.Now()) {
+			continue
+		}
 		if len(agencies) == 1 && !multiAgency && s.floor != nil && s.floorEnabledForAgency(a) {
 			fkey := channelKey(a, channel)
 			if !s.floor.HasFloor(fkey, username) {
@@ -346,7 +370,7 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 		if target != nil {
 			// One talker per radio / Zello channel across agencies (tx_rule.go).
 			id := lmrTalkerID(a, "", username) + "\x00console"
-			ok, holder := s.lmrTalk.take(target.slot, lmrTalkSlot{id: id, callsign: username, agency: a, agencyName: targetAgencyName}, time.Now())
+			ok, holder := s.lmrTalk.takeAll([]string{target.slot, radio}, lmrTalkSlot{id: id, callsign: username, agency: a, agencyName: targetAgencyName}, time.Now())
 			if !ok {
 				if s.lmrTalkNote.note(id+"#"+target.slot, time.Now()) {
 					log.Printf("Dispatch %q [%s] held off %s ch %d — %q is transmitting there", username, a, target.kind, channel, holder)

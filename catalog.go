@@ -61,6 +61,15 @@ const (
 	// (after the location when there is one). Only ever set for a client
 	// that declared HeartbeatFlagImages (channel_images.go).
 	catalogFlagImage byte = 0x08
+	// catalogFlagRadio: a shared channel with an LMR radio linked into it
+	// (lmr_shared_link.go): the radio's traffic is heard on it. No bytes
+	// follow; clients that do not know the bit ignore it.
+	catalogFlagRadio byte = 0x10
+	// catalogFlagRadioTalk: THIS client's talk on the channel also goes out
+	// over that radio: the channel lets it talk (0x01) and the owner turned
+	// transmitting over the radio on. The shared channel's own rules decide;
+	// the bridge's policy is not consulted. Only with 0x01 and 0x10.
+	catalogFlagRadioTalk byte = 0x20
 )
 
 const (
@@ -184,6 +193,8 @@ type CatalogEntry struct {
 	noTalk     bool
 	guestsOK   bool
 	rule       txRule
+	// radio: a shared channel's linked radio, for catalogFlagRadioTalk.
+	radio *catalogRadio
 }
 
 func (e *CatalogEntry) encode(buf *bytes.Buffer) {
@@ -364,6 +375,10 @@ func (s *Server) catalogCandidatesLocked() []catalogCand {
 		e := CatalogEntry{Kind: catalogKindDir, ID: d.ID, Number: d.Number, Name: d.Name,
 			Owner: agencyName(d.OwnerAgencyID), Area: d.Area, Service: d.Service, Flags: catalogFlagOnline,
 			rule: copyRule(d.txRule()), guestsOK: d.AllowGuests, Image: imageID(s.effDirImageLocked(d))}
+		if r := s.catalogRadioLocked(d); r != nil {
+			e.Flags |= catalogFlagRadio
+			e.radio = r
+		}
 		if d.mapMarkerOn() {
 			// Its map position (dir_markers.go), so a plugin can check a
 			// marker against it.
@@ -467,13 +482,18 @@ func applyCanTalk(list []CatalogEntry, agency, acct string, guest bool) []Catalo
 }
 
 func setCanTalk(e *CatalogEntry, agency, acct string, guest bool) {
-	e.Flags &^= catalogFlagCanTalk
+	e.Flags &^= catalogFlagCanTalk | catalogFlagRadioTalk
 	switch {
 	case e.talkAlways:
 		e.Flags |= catalogFlagCanTalk
 	case e.noTalk:
 	case e.rule.allows(agency, acct) && (!guest || e.guestsOK):
 		e.Flags |= catalogFlagCanTalk
+	}
+	// The linked radio: wherever the channel lets this client talk and the
+	// owner turned transmitting over the radio on (lmr_shared_link.go).
+	if r := e.radio; r != nil && r.tx && e.Flags&catalogFlagCanTalk != 0 {
+		e.Flags |= catalogFlagRadioTalk
 	}
 }
 
@@ -670,6 +690,10 @@ func (s *Server) catalogChanged() {
 	s.catalog.mu.Lock()
 	s.catalog.gen++
 	s.catalog.mu.Unlock()
+	// Links and shared channels decide who shares an emergency.
+	s.emergencyMembersChanged()
+	// And who hears whom, and each phone's channel list (channel_counts.go).
+	s.countsMarkAll()
 }
 
 // catalogTouch is catalogChanged (the name the dashboard handlers use).
@@ -753,6 +777,16 @@ func entryHash(e *CatalogEntry, withImage bool) uint64 {
 			putStr(&buf, v)
 		}
 	}
+	if r := e.radio; r != nil {
+		// What decides catalogFlagRadioTalk beyond the entry's own talk
+		// rule (hashed above): the transmit switch. The bridge's policy is
+		// not part of it, so editing that does not move this version.
+		var rb byte = 0x80
+		if r.tx {
+			rb |= 1
+		}
+		buf.WriteByte(rb)
+	}
 	h.Write(buf.Bytes())
 	return h.Sum64()
 }
@@ -798,6 +832,7 @@ func (s *Server) catalogTick() {
 	if online != st.online {
 		st.online = online
 		st.gen++
+		s.countsMarkAll() // a gateway or Zello session came or went (channel_counts.go)
 	}
 	due := st.gen != st.noticeGen && time.Since(st.lastNotice) >= catalogNoticeGap
 	if due {

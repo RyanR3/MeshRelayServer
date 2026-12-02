@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=28">
+    <link rel="stylesheet" href="style.css?v=30">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
@@ -328,6 +328,7 @@
                             <th>ID</th>
                             <th>Users</th>
                             <th>Busy channel</th>
+                            <th>External ID</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
@@ -398,6 +399,13 @@
                                 <div class="users-stat-content">
                                     <div class="users-stat-value" id="users-new">0</div>
                                     <div class="users-stat-label">New (7 days)</div>
+                                </div>
+                            </div>
+                            <div class="users-stat-card" data-filter="disabled" onclick="setUsersFilter('disabled')" title="Click to filter">
+                                <div class="users-stat-icon icon-disabled"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div>
+                                <div class="users-stat-content">
+                                    <div class="users-stat-value" id="users-disabled">0</div>
+                                    <div class="users-stat-label">Disabled</div>
                                 </div>
                             </div>
                         </div>
@@ -795,66 +803,51 @@
             <!-- Shared channels (dir_channels_api.go): channels in the server's
                  directory, found by phones through the catalog. -->
             <div class="page" id="page-shared-channels">
-                <div class="page-header">
-                    <h2>Shared Channels</h2>
-                    <span class="ma-hint">Channels any number of agencies can use, such as one talk channel per county. Phones find them in their channel list instead of having every one pushed to them.</span>
+                <div class="dir-head">
+                    <div class="dir-head-text">
+                        <h2>Shared Channels</h2>
+                        <p class="dir-sub">Channels any number of agencies can use, such as one talk channel per county. Phones find them in their channel list.</p>
+                    </div>
+                    <div class="dir-actions">
+                        <button class="btn-secondary dir-btn" id="mp-open-btn" onclick="mpOpen()" title="Click channels onto a map instead of typing coordinates">Place on map</button>
+                        <div class="dir-menu-wrap">
+                            <button class="btn-secondary dir-btn dir-more-btn" id="dir-more-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="dir-more-menu" onclick="dirToggleMenu()">More</button>
+                            <div class="dir-menu" id="dir-more-menu" role="menu" hidden>
+                                <button type="button" role="menuitem" onclick="dirMenuPick('many')">Create many at once<small>Paste a list of names and areas</small></button>
+                                <button type="button" role="menuitem" onclick="dirMenuPick('coords')">Paste coordinates<small>Position many channels from a list</small></button>
+                                <button type="button" role="menuitem" class="super-only-dir" onclick="dirMenuPick('markers')">Map marker settings<small>What is published to TAK</small></button>
+                            </div>
+                        </div>
+                        <button class="btn-primary dir-btn" id="dir-new-btn" onclick="dirOpenNew(false)">New channel</button>
+                    </div>
                 </div>
                 <div id="dir-status" class="status-message" style="display: none;"></div>
 
-                <div class="dir-create">
-                    <div class="dir-create-row">
-                        <input type="text" id="dir-new-name" placeholder="Channel name (e.g. County Mutual Aid)" maxlength="32">
-                        <input type="text" id="dir-new-area" placeholder="Area (optional, e.g. a county)" maxlength="64">
-                        <select id="dir-new-service" class="lmr-tx-policy"></select>
-                        <select id="dir-new-owner" class="lmr-tx-policy super-only-dir"></select>
-                        <select id="dir-new-talk" class="lmr-tx-policy">
-                            <option value="none">Nobody — listen only</option>
-                            <option value="owner">Only the owning agency</option>
-                            <option value="everyone">Everyone it is shared with</option>
-                        </select>
-                        <label class="dir-check super-only-dir"><input type="checkbox" id="dir-new-shareall"> Share with every agency</label>
-                        <button class="btn-primary" onclick="dirCreate(false)">Create</button>
-                    </div>
-                    <details class="dir-bulk">
-                        <summary>Create many at once</summary>
-                        <textarea id="dir-bulk-lines" rows="6" placeholder="One channel per line. Add the area after a comma:&#10;County Mutual Aid, Example County&#10;Fire Ground 1, Example County"></textarea>
-                        <button class="btn-secondary" onclick="dirCreate(true)">Create all</button>
-                        <div class="lmr-atak-note">All of them get the owner, service, talk and sharing settings above.</div>
-                    </details>
-                    <div class="dir-create-row">
-                        <button class="btn-primary" onclick="mpOpen()" title="Click channels onto a map instead of typing coordinates">Place on map</button>
-                        <span class="ma-hint">Pick a channel, tap the map, and it saves.</span>
-                    </div>
-                    <details class="dir-bulk">
-                        <summary>Paste coordinates for many channels</summary>
-                        <textarea id="dir-map-bulk-lines" rows="6" placeholder="One channel per line: channel number (or id), latitude, longitude&#10;25000, 39.8283, -98.5795&#10;25001, 39.9012, -98.3021"></textarea>
-                        <button class="btn-secondary" onclick="dirMapBulk()">Place all</button>
-                        <div class="lmr-atak-note">Each one is positioned and its map marker switched on. Only channels your agency owns. Anyone on the TAK servers the markers go to sees each channel's name, area and number.</div>
-                    </details>
+                <div class="dir-toolbar">
+                    <input type="search" id="dir-search" class="dir-search" placeholder="Search by name, number, area or owner" aria-label="Search shared channels" oninput="renderDirChannels()">
+                    <div class="dir-chips" id="dir-chips" role="group" aria-label="Filter"></div>
+                    <label class="dir-group-toggle"><input type="checkbox" id="dir-group" onchange="dirSetGroup(this.checked)"> Group by area</label>
+                    <span class="dir-count" id="dir-count" aria-live="polite"></span>
                 </div>
 
-                <div class="panel super-only-dir" id="dir-map-panel" style="margin-bottom: 16px;">
-                    <h3>Map markers</h3>
-                    <div class="dir-create-row">
-                        <span class="lmr-atak-label">Publish to TAK</span>
-                        <select id="dir-map-mode" class="lmr-tx-policy" onchange="dirMapMode(this)" aria-label="Map marker mode"></select>
-                    </div>
-                    <div id="dir-map-hint"></div>
-                    <div class="lmr-atak-note">Area markers: one marker per area, for every channel in it, where you give the area a position. Statewide servers: use area markers.</div>
-                    <div class="ma-patches" id="dir-areas"></div>
-                    <details class="dir-bulk">
-                        <summary>Place many areas</summary>
-                        <textarea id="dir-area-bulk-lines" rows="6" placeholder="One area per line: area, latitude, longitude&#10;Example County, 39.83, -98.58"></textarea>
-                        <button class="btn-secondary" onclick="dirAreaBulk()">Place all</button>
-                    </details>
+                <!-- The list, and one channel's details beside it (app.js
+                     dirOpen); on narrow screens the details replace the list. -->
+                <div class="dir-main" id="dir-main">
+                    <div class="dir-list" id="dir-list"><div class="dir-loading">Loading&hellip;</div></div>
+                    <aside class="dir-panel" id="dir-panel" role="region" aria-labelledby="dir-panel-title" hidden>
+                        <div class="dir-panel-head">
+                            <div class="dir-panel-titles">
+                                <h3 id="dir-panel-title"></h3>
+                                <div class="dir-panel-subtitle" id="dir-panel-subtitle"></div>
+                            </div>
+                            <button type="button" class="dir-panel-close" id="dir-panel-close" onclick="dirClosePanel()" aria-label="Close details" title="Close (Esc)">&times;</button>
+                        </div>
+                        <div class="dir-tabs" id="dir-tabs" role="tablist" aria-label="Channel settings"></div>
+                        <div id="dir-panel-status" class="status-message dir-panel-status" style="display: none;"></div>
+                        <div class="dir-panel-body" id="dir-panel-body" role="tabpanel"></div>
+                        <div class="dir-panel-foot" id="dir-panel-foot"></div>
+                    </aside>
                 </div>
-
-                <div class="dir-filter-row">
-                    <input type="text" id="dir-search" class="ma-dir-search" placeholder="Search by name, area or owner" oninput="renderDirChannels()">
-                    <span class="ma-count" id="dir-count">0</span>
-                    <button class="btn-secondary lmr-atak-save" id="mp-open-btn" onclick="mpOpen()" title="Click channels onto a map instead of typing coordinates">Place on map</button>
-                </div>
-                <div class="ma-patches" id="dir-list"></div>
 
                 <!-- Place on map (app.js mpOpen): channel list left, map right.
                      A click on the map saves at once through the map routes. -->
@@ -1340,9 +1333,46 @@
                 <option value="">Select Agency</option>
             </select>
             <input type="password" id="editNewPassword" placeholder="New Password (leave blank to keep current)" autocomplete="new-password">
+            <p class="modal-hint" id="editRenameHint">Changing the username keeps phones enrolled by QR code signing in with the old name. Phones signed in with the password must sign in with the new name.</p>
+            <!-- Identity (identity.go): disabled state, former logins, external ID -->
+            <div id="editIdentity" class="identity-panel"></div>
             <div class="modal-actions">
                 <button class="btn-primary" onclick="saveUserEdits()">Save</button>
                 <button class="btn-secondary" onclick="closeModal('editUserModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Disable a user (reason is kept and shown) -->
+    <div id="disableUserModal" class="modal">
+        <div class="modal-content">
+            <h2>Disable User</h2>
+            <p class="modal-subtitle">Disable <strong id="disableUserTitle"></strong>?</p>
+            <p class="modal-hint">The account cannot sign in to the app or the dashboard until it is enabled again.
+                Phones signed in now are disconnected and told the account is disabled. Its phones, settings and history are kept;
+                enabling it again needs no new QR code.</p>
+            <p class="modal-hint" id="disableUserGateway" style="display:none;"></p>
+            <p class="modal-hint" id="disableUserGuests" style="display:none;"></p>
+            <input type="text" id="disableUserReason" maxlength="300" placeholder="Reason (optional, shown to admins)">
+            <div class="modal-actions">
+                <button class="btn-danger" id="disableUserConfirm" onclick="confirmDisableUser()">Disable</button>
+                <button class="btn-secondary" onclick="closeModal('disableUserModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- External ID of a user or an agency (super admin) -->
+    <div id="externalIdModal" class="modal">
+        <div class="modal-content">
+            <h2>External ID</h2>
+            <p class="modal-subtitle"><span id="externalIdTitle"></span></p>
+            <p class="modal-hint">Links this record to an object in an outside identity system (for a later directory sync).
+                Never sent to phones or TAK. Leave both empty to remove the link.</p>
+            <input type="text" id="externalIdSource" maxlength="32" placeholder="Source (for example: directory)">
+            <input type="text" id="externalIdValue" maxlength="256" placeholder="ID in that system">
+            <div class="modal-actions">
+                <button class="btn-primary" onclick="saveExternalId()">Save</button>
+                <button class="btn-secondary" onclick="closeModal('externalIdModal')">Cancel</button>
             </div>
         </div>
     </div>
@@ -1465,6 +1495,94 @@
         </div>
     </div>
 
+    <!-- Shared channels: new channel (one or many) -->
+    <div id="dirNewModal" class="modal dir-modal" role="dialog" aria-modal="true" aria-labelledby="dirNewTitle">
+        <div class="modal-content dir-modal-content">
+            <h2 id="dirNewTitle">New channel</h2>
+            <div id="dir-new-status" class="status-message" style="display: none;"></div>
+            <div id="dir-new-one">
+                <label class="modal-field-label" for="dir-new-name">Name</label>
+                <input type="text" id="dir-new-name" placeholder="County Mutual Aid" maxlength="32">
+            </div>
+            <div class="dir-form-grid">
+                <div id="dir-new-area-wrap">
+                    <label class="modal-field-label" for="dir-new-area">Area (optional)</label>
+                    <input type="text" id="dir-new-area" placeholder="Example County" maxlength="64">
+                </div>
+                <div>
+                    <label class="modal-field-label" for="dir-new-talk">Who can talk</label>
+                    <select id="dir-new-talk">
+                        <option value="none">Nobody — listen only</option>
+                        <option value="owner">Only the owning agency</option>
+                        <option value="everyone">Everyone it is shared with</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="modal-field-label" for="dir-new-service">Service</label>
+                    <select id="dir-new-service"></select>
+                </div>
+                <div class="super-only-dir">
+                    <label class="modal-field-label" for="dir-new-owner">Owning agency</label>
+                    <select id="dir-new-owner"></select>
+                </div>
+            </div>
+            <label class="dir-check super-only-dir dir-new-check"><input type="checkbox" id="dir-new-shareall"> <span>Share with every agency</span></label>
+            <label class="dir-check dir-new-check"><input type="checkbox" id="dir-new-many" onchange="dirNewManyChanged()">
+                <span>Create many at once<span class="dir-check-hint">One channel per line, with the area after a comma. All get the settings above.</span></span></label>
+            <div id="dir-new-bulk" hidden>
+                <textarea id="dir-bulk-lines" class="dir-textarea" rows="6" aria-label="Channels, one per line" placeholder="County Mutual Aid, Example County&#10;Fire Ground 1, Example County"></textarea>
+            </div>
+            <div class="modal-actions">
+                <button class="btn-secondary" onclick="closeModal('dirNewModal')">Cancel</button>
+                <button class="btn-primary" id="dir-new-create" onclick="dirCreate(document.getElementById('dir-new-many').checked)">Create</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Shared channels: paste coordinates for many channels -->
+    <div id="dirMapBulkModal" class="modal dir-modal" role="dialog" aria-modal="true" aria-labelledby="dirMapBulkTitle">
+        <div class="modal-content dir-modal-content">
+            <h2 id="dirMapBulkTitle">Paste coordinates</h2>
+            <p class="modal-subtitle">Position many channels at once. Each one is placed and its map marker switched on. Only channels your agency owns.</p>
+            <div id="dir-mapbulk-status" class="status-message" style="display: none;"></div>
+            <label class="modal-field-label" for="dir-map-bulk-lines">One channel per line: number (or id), latitude, longitude</label>
+            <textarea id="dir-map-bulk-lines" class="dir-textarea" rows="7" placeholder="25000, 39.8283, -98.5795&#10;25001, 39.9012, -98.3021"></textarea>
+            <p class="modal-hint">Anyone on the TAK servers the markers go to sees each channel's name, area and number.</p>
+            <div class="modal-actions">
+                <button class="btn-secondary" onclick="closeModal('dirMapBulkModal')">Cancel</button>
+                <button class="btn-primary" onclick="dirMapBulk()">Place all</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Shared channels: map marker settings (server admin) -->
+    <div id="dirMarkersModal" class="modal dir-modal" role="dialog" aria-modal="true" aria-labelledby="dirMarkersTitle">
+        <div class="modal-content dir-modal-content dir-modal-wide" id="dir-map-panel">
+            <h2 id="dirMarkersTitle">Map marker settings</h2>
+            <p class="modal-subtitle">What this server publishes to TAK for shared channels. Statewide servers: use area markers.</p>
+            <div id="dir-markers-status" class="status-message" style="display: none;"></div>
+            <div class="dir-field-row">
+                <label class="modal-field-label" for="dir-map-mode">Publish to TAK</label>
+                <select id="dir-map-mode" onchange="dirMapMode(this)"></select>
+            </div>
+            <div id="dir-map-hint"></div>
+            <div class="dir-section-head">
+                <span>Areas</span>
+                <button type="button" class="dir-link" onclick="dirMarkersToMap()">Place areas on the map</button>
+            </div>
+            <p class="modal-hint">Area markers: one marker per area, for every channel in it, where you give the area a position.</p>
+            <div class="dir-areas" id="dir-areas"></div>
+            <details class="dir-bulk">
+                <summary>Place many areas</summary>
+                <textarea id="dir-area-bulk-lines" class="dir-textarea" rows="5" placeholder="One area per line: area, latitude, longitude&#10;Example County, 39.83, -98.58"></textarea>
+                <button class="btn-secondary lmr-atak-save" onclick="dirAreaBulk()">Place all</button>
+            </details>
+            <div class="modal-actions">
+                <button class="btn-secondary" onclick="closeModal('dirMarkersModal')">Close</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Update Modal -->
     <!-- Create/Edit Zello Bridge Modal -->
     <div id="zelloBridgeModal" class="modal">
@@ -1552,6 +1670,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=59"></script>
+    <script src="app.js?v=67"></script>
 </body>
 </html>

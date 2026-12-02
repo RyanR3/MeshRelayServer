@@ -382,17 +382,33 @@ type lmrTalkInterlock struct {
 func (l *lmrTalkInterlock) take(bridgeID string, slot lmrTalkSlot, now time.Time) (ok bool, holder string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if name, busy := l.busyLocked(bridgeID, slot, now); busy {
+		return false, name
+	}
+	l.setLocked(bridgeID, slot, now)
+	return true, ""
+}
+
+// busyLocked: is the slot held by someone else, and by whom (take's rule)?
+// Caller holds l.mu.
+func (l *lmrTalkInterlock) busyLocked(bridgeID string, slot lmrTalkSlot, now time.Time) (string, bool) {
+	st := l.m[bridgeID]
+	if st != nil && st.id != slot.id && now.Sub(st.last) < lmrTalkWindow && !(slot.emergency && !st.emergency) {
+		name := st.callsign
+		if st.agency != slot.agency && st.agencyName != "" && st.agencyName != st.callsign {
+			name += " (" + st.agencyName + ")"
+		}
+		return name, true
+	}
+	return "", false
+}
+
+// setLocked gives the slot to slot. Caller holds l.mu.
+func (l *lmrTalkInterlock) setLocked(bridgeID string, slot lmrTalkSlot, now time.Time) {
 	if l.m == nil {
 		l.m = map[string]*lmrTalkSlot{}
 	}
 	st := l.m[bridgeID]
-	if st != nil && st.id != slot.id && now.Sub(st.last) < lmrTalkWindow && !(slot.emergency && !st.emergency) {
-		name := st.callsign
-		if st.agency != slot.agency && st.agencyName != "" {
-			name += " (" + st.agencyName + ")"
-		}
-		return false, name
-	}
 	if st == nil {
 		if len(l.m) > 256 { // bounded: bridges come and go
 			for k, v := range l.m {
@@ -406,7 +422,18 @@ func (l *lmrTalkInterlock) take(bridgeID string, slot lmrTalkSlot, now time.Time
 	}
 	slot.last = now
 	*st = slot
-	return true, ""
+}
+
+// releaseEmergency frees every radio an emergency of agency's callsign holds
+// (the emergency was cleared).
+func (l *lmrTalkInterlock) releaseEmergency(agency, callsign string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for id, st := range l.m {
+		if st.emergency && st.agency == agency && st.callsign == callsign {
+			delete(l.m, id)
+		}
+	}
 }
 
 func lmrTalkerID(agencyID, accountKey, callsign string) string {
@@ -461,6 +488,11 @@ type lmrTxRequest struct {
 	TxAgencies *[]string `json:"tx_agencies"`
 	TxUsers    *[]string `json:"tx_users"`
 	ShareAll   *bool     `json:"share_all"`
+	// Shared channels only (radio_keyers.go): a change that lets more
+	// people key a linked radio (transmit on) needs ConfirmRadio, or
+	// ConfirmEveryAgency when they would be every agency.
+	ConfirmRadio       bool `json:"confirm_radio"`
+	ConfirmEveryAgency bool `json:"confirm_every_agency"`
 }
 
 func (s *Server) handleLMRBridgeTransmit(w http.ResponseWriter, r *http.Request) {

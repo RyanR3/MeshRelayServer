@@ -4,7 +4,7 @@ window.__server = { active: new Map(), sockets: [] };
 // Shared channels the fake server offers this console (dispatch_shared.go).
 // The second name is markup: it must show as text, never run.
 window.__shared = [
-  { id: 'sh1', number: 25000, name: 'County North', area: 'North', service: 'fire', owner: 'Example Fire', can_talk: false, image: '0123456789abcdef0123456789abcdef' },
+  { id: 'sh1', number: 25000, name: 'County North', area: 'North', service: 'fire', owner: 'Example Fire', can_talk: false, image: '0123456789abcdef0123456789abcdef', radio: true, radio_tx: false },
   { id: 'sh2', number: 25001, name: '<img src=x onerror="window.__xss=1">', area: 'South', service: '', owner: 'Example EMS', can_talk: true, image: '../x" onerror="window.__xss=1' },
 ];
 window.__sharedQueries = [];

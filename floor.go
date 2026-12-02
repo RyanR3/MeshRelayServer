@@ -196,6 +196,11 @@ func (s *Server) emergencyAlertPacket(key string, channel int, user string, acti
 	if !ok {
 		return pkt
 	}
+	return appendFix(pkt, lat, lon)
+}
+
+// appendFix appends the optional position tail of a 0x26 set.
+func appendFix(pkt []byte, lat, lon float64) []byte {
 	pkt = binary.BigEndian.AppendUint64(pkt, math.Float64bits(lat))
 	return binary.BigEndian.AppendUint64(pkt, math.Float64bits(lon))
 }

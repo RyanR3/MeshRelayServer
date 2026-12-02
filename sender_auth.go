@@ -96,6 +96,7 @@ func (s *Server) adoptSenderAddr(c *Client, addr *net.UDPAddr, why string) {
 	}
 	log.Printf("Client %q [%s] address changed %v -> %v (%s)", c.Username, c.AgencyID, c.Addr, addr, why)
 	c.Addr = addr
+	s.emergencyMembersChanged()
 }
 
 // findClientInAgencies finds an online client by callsign among the allowed

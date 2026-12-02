@@ -11,7 +11,7 @@ const begin = src.indexOf('// BEGIN emergency-alert-logic');
 const end = src.indexOf('// END emergency-alert-logic');
 assert.ok(begin >= 0 && end > begin, 'logic markers missing from dispatch.js');
 const L = new Function(src.slice(begin, end) +
-    '\nreturn { ALARM_REPEAT_MS, mergeEmergency, emergencyIsOpen, openEmergencies, alarmShouldRun, alarmDue, emergencyKind, emergencyHasPosition };')();
+    '\nreturn { ALARM_REPEAT_MS, mergeEmergency, emergencyIsOpen, openEmergencies, alarmShouldRun, alarmDue, emergencyKind, emergencyHasPosition, emergencyAgencyLabel };')();
 
 // A tiny console: the emergencies map, fed the way handleEmergency feeds it.
 function feed(map, m, now) {
@@ -114,4 +114,24 @@ test('kind and position', () => {
     assert.equal(L.emergencyHasPosition({}, false), false);
     assert.equal(L.emergencyHasPosition({}, true), true);
     assert.equal(L.emergencyHasPosition({ lat: 0, lon: 0 }, false), true);
+});
+
+test('an emergency from another agency names that agency', () => {
+    const map = new Map();
+    const r = feed(map, { agency: 'b', user: 'Medic1 [Agency A]', channel: 51, active: true, at: 1000,
+        foreign: true, from_agency: 'a', from_agency_name: 'Agency A' }, 1000);
+    assert.equal(r.raised, true);
+    assert.equal(r.e.fromAgency, 'Agency A');
+    assert.equal(L.emergencyKind(r.e), 'MeshRelay emergency, other agency');
+    assert.equal(L.emergencyAgencyLabel(r.e, id => 'own ' + id), 'Agency A');
+    // Its clear closes it like any other.
+    feed(map, { agency: 'b', user: 'Medic1 [Agency A]', channel: 99, active: false, foreign: true, from_agency: 'a' }, 2000);
+    assert.equal(L.alarmShouldRun(map.values()), false);
+});
+
+test('an own-agency emergency names the console row agency', () => {
+    const map = new Map();
+    const r = feed(map, { agency: 'b', user: 'Engine1', channel: 2, active: true, at: 1000 }, 1000);
+    assert.equal(r.e.fromAgency, '');
+    assert.equal(L.emergencyAgencyLabel(r.e, id => 'own ' + id), 'own b');
 });

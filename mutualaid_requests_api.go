@@ -112,9 +112,10 @@ func (s *Server) handleUpdateMyDiscovery(w http.ResponseWriter, r *http.Request)
 	}
 	discoverable := a.Discoverable
 	trustedCount := len(a.AutoAcceptFrom)
+	err := s.saveAgencies() // under the lock: it iterates s.agencies
 	s.mu.Unlock()
 
-	if err := s.saveAgencies(); err != nil {
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to save: "+err.Error())
 		return
 	}

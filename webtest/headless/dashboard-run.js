@@ -102,6 +102,17 @@
 
     // Who can transmit / share with every agency, super admin.
     const txBox = (id) => document.querySelector('#lmr-bridges-list .lmr-tx[data-bridge="' + id + '"]');
+    const feeds = document.getElementById('lmr-card-b1');
+    ok(feeds && /Feeds shared channel Open <b>County<\/b> \(25001\): its radio is heard there by every agency\. Also keyed from shared channel Open <b>County<\/b>: every agency on <i>this<\/i> server\. That channel's own talk settings decide this/.test(feeds.textContent)
+       && feeds.innerHTML.indexOf('<b>County</b>') < 0 && feeds.innerHTML.indexOf('<i>this</i>') < 0, 'bridge card names the shared channel it feeds and who keys it from there, escaped');
+    // A gateway tuned to a shared channel by hand: said on its card, escaped,
+    // with the way to do it properly; not on a card whose gateway is fine.
+    const gwLine = (sel) => document.querySelector(sel + ' .lmr-gw-shared');
+    const b2Card = document.querySelectorAll('#lmr-bridges-list .ma-patch-existing')[1];
+    ok(!gwLine('#lmr-card-b1'), 'no gateway-on-shared line when the gateway is on its channel');
+    ok(b2Card && b2Card.querySelector('.lmr-gw-shared') && /Its gateway is on shared channel County <b>1<\/b> \(25000\), where a gateway hears nothing, so the radio is silent\. Set the gateway back to its bridge channel 101, and link this bridge to the shared channel instead/.test(b2Card.querySelector('.lmr-gw-shared').textContent)
+       && !b2Card.querySelector('.lmr-gw-shared b') && /Open that channel's Radio tab/.test(b2Card.querySelector('.lmr-gw-shared a').textContent),
+       'gateway on a shared channel: shown on the card, escaped, with a link');
     ok(txBox('b1') && txBox('b1').querySelector('.lmr-tx-policy').value === 'owner'
        && /Only the owning agency/.test(txBox('b1').textContent), 'super transmit control shows the policy');
     const b2Share = txBox('b2').querySelector('.lmr-tx-share-all');
@@ -169,73 +180,296 @@
        && /Dispatch: Listen only: only the owning agency can transmit/.test(zCards[1].textContent)
        && !zCards[1].querySelector('.lmr-tx'), 'Zello recipient: read-only line, no leave on share-all');
 
-    // Shared channels, server admin.
+    // Shared channels, server admin: a quiet list; details in a panel beside it.
     navigateTo('shared-channels'); await wait(300);
-    const dCards = () => document.querySelectorAll('#dir-list .ma-patch-card');
-    ok(dCards().length === 2 && document.getElementById('dir-count').textContent === '2', 'shared channels listed: ' + dCards().length);
-    ok(document.getElementById('dir-list').innerHTML.indexOf('<b>1</b>') < 0, 'shared channel name escaped');
-    const dBox = (id) => document.querySelector('#dir-list .lmr-tx[data-bridge="' + id + '"][data-dir]');
-    ok(dBox('d1').querySelector('.lmr-tx-policy').value === 'none' && /Who can talk/.test(dBox('d1').textContent), 'listen-only shared channel shows Nobody');
-    ok(dBox('d2').querySelector('.lmr-tx-policy').value === 'everyone' && dBox('d2').querySelector('.lmr-tx-share-all').checked,
-       'open shared channel: everyone + every agency');
-    ok(/same name as another channel/.test(dCards()[1].textContent), 'duplicate name warned');
+    const dRows = () => [...document.querySelectorAll('#dir-list .dir-row')];
+    const rowOfId = (id) => document.querySelector('#dir-list .dir-row[data-dir-id="' + id + '"]');
+    const pnl = () => $('dir-panel');
+    const pbody = () => $('dir-panel-body');
+    const tabNames = () => [...document.querySelectorAll('#dir-tabs .dir-tab')].map(t => t.textContent).join(',');
+    const dbodies = () => window.__dirBodies.join(' | ');
+    const key = (k) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }));
+    ok(dRows().length === 2 && $('dir-count').textContent === '2 channels', 'shared channels listed: ' + dRows().length + ', count ' + $('dir-count').textContent);
+    ok(dRows().map(r => r.dataset.dirId).join(',') === 'd1,d2', 'rows sorted by name');
+    ok(pnl().hidden && !$('dirNewModal').classList.contains('active') && !document.querySelector('#page-shared-channels .dir-edit-name, #page-shared-channels .lmr-tx'),
+       'no forms on the page by default');
+    const r1 = rowOfId('d1');
+    ok($('dir-list').innerHTML.indexOf('<b>1</b>') < 0 && !document.querySelector('#dir-list b') && r1.querySelector('.dir-row-name').textContent === 'County <b>1</b>'
+       && r1.querySelector('.dir-row-name').title === 'County <b>1</b>', 'row name escaped, full name in the tooltip');
+    ok(/25000 · North · Fire Dept/.test(r1.textContent) && /Listen: Owner only/.test(r1.textContent) && /Talk: Listen only/.test(r1.textContent) && /On map/.test(r1.textContent),
+       'row: number, area, owner, badges: ' + r1.textContent.replace(/\s+/g, ' '));
+    const r2 = rowOfId('d2');
+    ok(/Listen: Every agency/.test(r2.textContent) && /Talk: Everyone/.test(r2.textContent) && r2.querySelector('.dir-badge-on') && /Radio · talk reaches it/.test(r2.textContent)
+       && /Same name/.test(r2.textContent) && !r2.querySelector('.dir-badge-off'), 'row badges: every agency, radio talk, duplicate');
+    ok([...document.querySelectorAll('#dir-chips .dir-chip')].map(c => c.dataset.filter).join(',') === 'all,map,radio,disabled', 'server admin filter chips');
+    document.querySelector('#dir-chips .dir-chip[data-filter="radio"]').click();
+    ok(dRows().length === 1 && dRows()[0].dataset.dirId === 'd2' && $('dir-count').textContent === '1 of 2', 'Radio filter');
+    dirSetFilter('map');
+    ok(dRows().length === 1 && dRows()[0].dataset.dirId === 'd1', 'On map filter');
+    dirSetFilter('disabled');
+    ok(dRows().length === 0 && /No channel matches/.test($('dir-list').textContent), 'Disabled filter: empty, with a way back');
+    dirClearFilters();
+    $('dir-search').value = 'south'; renderDirChannels();
+    ok(dRows().length === 1 && dRows()[0].dataset.dirId === 'd2', 'search narrows the list (area)');
+    $('dir-search').value = '25000'; renderDirChannels();
+    ok(dRows().length === 1 && dRows()[0].dataset.dirId === 'd1', 'search by number');
+    $('dir-search').value = ''; renderDirChannels();
+    dirSetGroup(true);
+    ok(document.querySelectorAll('#dir-list .dir-group-head').length === 2 && localStorage.getItem('dirGroupByArea') === 'true', 'group by area, remembered');
+    dirToggleGroup('North');
+    ok(dRows().length === 1 && document.querySelector('#dir-list .dir-group-head[aria-expanded="false"]'), 'a group collapses');
+    dirToggleGroup('North'); dirSetGroup(false);
+    ok(dRows().length === 2 && localStorage.getItem('dirGroupByArea') === 'false', 'group off again');
+
+    // The panel: General.
+    rowOfId('d1').click(); await wait(50);
+    ok(!pnl().hidden && $('dir-main').classList.contains('open') && rowOfId('d1').classList.contains('selected') && tabNames() === 'General,Access,Map,Radio',
+       'row opens the panel beside the list: ' + tabNames());
+    ok($('dir-panel-title').textContent === 'County <b>1</b>' && !pnl().querySelector('b') && /Channel 25000 · North · Fire Dept/.test($('dir-panel-subtitle').textContent),
+       'panel header escaped');
+    const dImg = pbody().querySelector('.chimg img');
+    ok(dImg && dImg.getAttribute('src') === '/api/channel-image/ffeeddccbbaa99887766554433221100' && dImg.getAttribute('width') === '28'
+       && pbody().querySelector('.chimg .btn-action'), 'General: picture thumbnail and Upload');
+    window.__dirBodies = [];
+    pbody().querySelector('.dir-edit-name').value = 'County One'; dirGenDraftInput();
+    $('dir-save').click(); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d1 \{"name":"County One","area":"North","service":"fire","owner_agency_id":"fire"\}/.test(dbodies()), 'General save: ' + dbodies());
+    ok(/Saved/.test($('dir-panel-status').textContent) && $('dir-panel-status').style.display !== 'none', 'message shown in the panel');
+    window.__dirBodies = [];
+    const en = pbody().querySelector('.dir-enabled'); en.checked = false; en.dispatchEvent(new Event('change')); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d1 \{"enabled":false\}/.test(dbodies()), 'Enabled switch: ' + dbodies());
+    // Unsaved edits: Esc and opening another row ask first.
+    pbody().querySelector('.dir-edit-area').value = 'Elsewhere'; dirGenDraftInput();
+    window.confirm = () => false;
+    key('Escape'); await wait(20);
+    ok(!pnl().hidden && dirOpenId === 'd1', 'Esc with unsaved edits, Cancel: panel stays');
+    dirOpen('d2');
+    ok(dirOpenId === 'd1', 'another row with unsaved edits, Cancel: stays on the first');
+    fetchDirChannels(); await wait(300);
+    ok(pbody().querySelector('.dir-edit-area').value === 'Elsewhere', 'a reload keeps what was typed');
+    window.confirm = () => true;
+    key('Escape'); await wait(20);
+    ok(pnl().hidden && !$('dir-main').classList.contains('open') && document.activeElement === rowOfId('d1'), 'Esc closes, focus back on the row');
+    dirOpen('d1');
+    ok(pbody().querySelector('.dir-edit-area').value === 'North', 'discarded edits are gone');
+
+    // Access: who can listen, who can talk.
+    dirSetTab('access');
+    const dBox = (id) => { const p = document.querySelector('#dir-panel .lmr-tx[data-bridge="' + id + '"][data-dir] .lmr-tx-policy'); return p && p.closest('.lmr-tx'); };
+    const shareBox = () => document.querySelector('#dir-panel .lmr-tx-share-all');
+    ok(dBox('d1').querySelector('.lmr-tx-policy').value === 'none' && /Who can talk/.test(dBox('d1').textContent), 'Access: listen-only shared channel shows Nobody');
     window.__dirBodies = [];
     const dSel = dBox('d1').querySelector('.lmr-tx-policy');
     dSel.value = 'everyone'; lmrTxPolicyChanged(dSel); await wait(300);
-    ok(/PUT \/api\/dir-channels\/d1\/transmit \{"tx_policy":"everyone"\}/.test(window.__dirBodies.join(' | ')), 'shared channel talk PUT: ' + window.__dirBodies.join(' | '));
-    const dShare = dBox('d1').querySelector('.lmr-tx-share-all');
-    dShare.checked = true; lmrTxShareAll(dShare); await wait(300);
-    ok(/d1\/transmit \{"share_all":true\}/.test(window.__dirBodies.join(' | ')), 'share-all allowed with everyone talking on a shared channel');
-    document.getElementById('dir-search').value = 'south'; renderDirChannels();
-    ok(dCards().length === 1, 'search narrows the list');
-    document.getElementById('dir-search').value = '';
+    ok(/PUT \/api\/dir-channels\/d1\/transmit \{"tx_policy":"everyone"\}/.test(dbodies()), 'talk PUT: ' + dbodies());
+    shareBox().checked = true; lmrTxShareAll(shareBox()); await wait(300);
+    ok(/d1\/transmit \{"share_all":true\}/.test(dbodies()), 'share-all allowed with everyone talking on a shared channel');
     window.__dirBodies = [];
-    document.getElementById('dir-new-owner').value = 'fire';
-    document.getElementById('dir-bulk-lines').value = 'A, North\nB';
-    dirCreate(true); await wait(300);
-    ok(/POST \/api\/dir-channels\/bulk .*"lines":"A, North\\nB"/.test(window.__dirBodies.join(' | ')) && /"owner_agency_id":"fire"/.test(window.__dirBodies.join(' | ')),
-       'bulk create body: ' + window.__dirBodies.join(' | '));
+    const pick = pbody().querySelector('.dir-share-pick'); pick.value = 'ems';
+    [...pbody().querySelectorAll('button')].find(b => b.textContent === 'Share').click(); await wait(300);
+    ok(/POST \/api\/dir-channels\/d1\/share \{"agency_id":"ems"\}/.test(dbodies()), 'share with an agency: ' + dbodies());
+    window.__dirBodies = [];
+    const gs = pbody().querySelector('.dir-guests'); gs.checked = true; gs.dispatchEvent(new Event('change')); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d1 \{"allow_guests":true\}/.test(dbodies()), 'guests switch: ' + dbodies());
+    ok(/Changes on this tab are saved as you make them/.test($('dir-panel-foot').textContent), 'Access footer says it saves at once');
+    // Unsaved "who can talk" picks survive saving "share with every agency"
+    // from the same box; saving the picks ends the draft.
+    const pSel = dBox('d1').querySelector('.lmr-tx-policy');
+    pSel.value = 'selected'; lmrTxPolicyChanged(pSel); await wait(50);
+    let agPick = dBox('d1').querySelector('.lmr-tx-agency');
+    ok(agPick && lmrTxDrafts['d1'], 'choosing "chosen agencies" opens a draft with agency picks');
+    agPick.checked = !agPick.checked; lmrTxDraftPick(agPick);
+    const picked = agPick.checked;
+    window.__dirBodies = [];
+    shareBox().checked = false; lmrTxShareAll(shareBox()); await wait(300);
+    agPick = dBox('d1').querySelector('.lmr-tx-agency');
+    ok(/d1\/transmit \{"share_all":false\}$/.test(dbodies()) && lmrTxDrafts['d1'] && dBox('d1').querySelector('.lmr-tx-policy').value === 'selected'
+       && agPick && agPick.checked === picked, 'share-all saved, unsaved talk picks kept: ' + dbodies());
+    window.__dirBodies = [];
+    [...dBox('d1').querySelectorAll('button')].find(x => /Save/.test(x.textContent)).click(); await wait(300);
+    ok(/d1\/transmit \{"tx_policy":"selected"/.test(dbodies()) && !lmrTxDrafts['d1'], 'saving the picks ends the draft: ' + dbodies());
+    window.__dir.find(x => x.id === 'd1').tx_policy = 'everyone';
+    shareBox().checked = true; lmrTxShareAll(shareBox()); await wait(300);
+    dirOpen('d2', 'access');
+    ok(dBox('d2').querySelector('.lmr-tx-policy').value === 'everyone' && shareBox().checked, 'open shared channel: everyone + every agency');
+    dirOpen('d2', 'general');
+    ok(/same name as another channel/.test(pbody().textContent), 'duplicate name warned in General');
 
-    // Map markers on shared channels: the owner's card, the server admin's panel.
-    await wait(300);
-    const mBox = (i) => dCards()[i].querySelector('.lmr-atak[data-kind="dir"]');
-    ok(mBox(0) && mBox(0).querySelector('.lmr-atak-on').checked && mBox(0).querySelector('.lmr-atak-lat').value === '39.8283'
-       && /Show on map/.test(mBox(0).textContent) && /even people whose agency cannot use the channel/.test(mBox(0).textContent),
-       'shared channel card: map switch, position and the disclosure warning');
-    ok(/Marker on\. Agencies: 2 on their own TAK server, 1 through the master TAK server, 3 not sent/.test(mBox(0).textContent),
-       'super admin map delivery counts: ' + (mBox(0) && mBox(0).textContent.replace(/\s+/g, ' ')));
-    ok(mBox(1) && !mBox(1).querySelector('.lmr-atak-on').checked && /Off: no marker is sent/.test(mBox(1).textContent), 'channel without a marker: off');
+    // Radio: link, transmit (every-agency confirmation), keep marker, unlink.
+    const rBox = (id) => document.querySelector('#dir-panel .dir-radio[data-dir-id="' + id + '"]');
+    dirOpen('d1', 'radio');
+    ok(rBox('d1') && rBox('d1').querySelector('.dir-radio-pick').value === '' && !rBox('d1').querySelector('.dir-radio-tx'),
+       'unlinked channel: Radio picker on None, no transmit switch');
+    ok(rBox('d1').innerHTML.indexOf('<i>A</i>') < 0 && rBox('d1').querySelector('option[value="b1"]').disabled
+       && /already feeds Open County \(25001\)/.test(rBox('d1').textContent), 'bridge names escaped, a bridge feeding another channel cannot be picked');
     window.__dirBodies = [];
-    mBox(1).querySelector('.lmr-atak-on').checked = true; lmrAtakSave(mBox(1).querySelector('.lmr-atak-on')); await wait(100);
-    ok(window.__dirBodies.length === 0 && !mBox(1).querySelector('.lmr-atak-on').checked, 'switching on without a position refused in the page');
-    mBox(1).querySelector('.lmr-atak-lat').value = '40.5'; mBox(1).querySelector('.lmr-atak-lon').value = '-97.25';
-    lmrAtakDraft(mBox(1).querySelector('.lmr-atak-lat'));
-    mBox(1).querySelector('.lmr-atak-on').checked = true; lmrAtakSave(mBox(1).querySelector('.lmr-atak-on')); await wait(300);
-    ok(/PUT \/api\/dir-channels\/d2\/map \{"show_on_map":true,"lat":40\.5,"lon":-97\.25\}/.test(window.__dirBodies.join(' | ')), 'map PUT body: ' + window.__dirBodies.join(' | '));
-    document.getElementById('dir-map-bulk-lines').value = '25000, 39.1, -98.2';
+    const rPick = rBox('d1').querySelector('.dir-radio-pick');
+    rPick.value = 'b2'; dirRadioPick(rPick, 'd1'); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d1\/radio \{"bridge_id":"b2"\}$/.test(dbodies()), 'link PUT: ' + dbodies());
+    dirOpen('d2', 'radio');
+    ok(rBox('d2').querySelector('.dir-radio-pick').value === 'b1' && rBox('d2').querySelector('.dir-radio-tx').checked
+       && /Gateway online: the radio is heard on this channel\. Everyone who can talk here can transmit/.test(rBox('d2').textContent)
+       && /keys a real radio on a licensed frequency/.test(rBox('d2').textContent)
+       && /Can key the radio now: every agency on this server/.test(rBox('d2').textContent)
+       && /"Who can transmit" \(only chosen agencies and users\) apply only to the bridge's own channel 100/.test(rBox('d2').textContent),
+       'linked channel: state, transmit switch, who can key it now and the bridge note');
+    window.__dirBodies = [];
+    let rTx = rBox('d2').querySelector('.dir-radio-tx');
+    rTx.checked = false; dirRadioTx(rTx, 'd2'); await wait(300);
+    rTx = rBox('d2').querySelector('.dir-radio-tx');
+    let txConfirms = [];
+    window.confirm = (m) => { txConfirms.push(m); return true; };
+    rTx.checked = true; dirRadioTx(rTx, 'd2'); await wait(300);
+    window.confirm = () => true;
+    ok(/d2\/radio \{"transmit":false\} \| PUT \/api\/dir-channels\/d2\/radio \{"transmit":true,"confirm_radio":true,"confirm_every_agency":true\}$/.test(dbodies()),
+       'transmit off, then on with both confirmations: ' + dbodies());
+    ok(txConfirms.length === 2 && /Everyone who can talk on this channel can key this radio: every agency on this server\./.test(txConfirms[0])
+       && /EVERY agency/.test(txConfirms[1]), 'turning transmit on says who can key the radio: ' + txConfirms.join(' / '));
+    window.__dirBodies = [];
+    const rMark = rBox('d2').querySelector('.dir-radio-marker');
+    rMark.checked = true; dirRadioMarker(rMark, 'd2'); await wait(300);
+    ok(/d2\/radio \{"keep_bridge_marker":true\}$/.test(dbodies()), 'keep marker PUT');
+    // Another radio in place of a transmitting one: only the bridge is sent
+    // (the server starts it listen only) and the confirmation says so.
+    let lastConfirm = '';
+    window.confirm = (m) => { lastConfirm = m; return true; };
+    window.__dirBodies = [];
+    const rSwap = rBox('d2').querySelector('.dir-radio-pick');
+    rSwap.value = 'b2'; dirRadioPick(rSwap, 'd2'); await wait(300);
+    ok(/d2\/radio \{"bridge_id":"b2"\}$/.test(dbodies()) && /^Replace VHF <i>A<\/i> with UHF B on "Open County"/.test(lastConfirm)
+       && /turned off for the new radio until you turn it on again/.test(lastConfirm) && /Radio changed: listen only/.test($('dir-panel-status').textContent),
+       'swap: ' + dbodies() + ' / ' + lastConfirm);
+    window.confirm = () => true;
+    window.__dirBodies = [];
+    const r2Pick = rBox('d2').querySelector('.dir-radio-pick');
+    r2Pick.value = ''; dirRadioPick(r2Pick, 'd2'); await wait(300);
+    ok(/d2\/radio \{"bridge_id":""\}$/.test(dbodies()), 'unlink PUT');
+    // Sharing with every agency while people there may key the radio asks first.
+    const rd1 = window.__dir.find(x => x.id === 'd1');
+    rd1.radio = { bridge_id: 'b2', bridge_name: 'UHF B', channel: 101, transmit: true, state: 'offline', bridge_tx: 'only the owning agency', bridge_shared: 'only your agency' };
+    rd1.share_all = false;
+    dirOpen('d1', 'radio'); fetchDirChannels(); await wait(300);
+    ok(/Gateway not connected/.test(rBox('d1').textContent), 'offline gateway shown');
+    window.__dirBodies = [];
+    dirSetTab('access');
+    ok(/Radio UHF B is linked with transmit on: everyone who can talk here also keys it/.test(pbody().textContent), 'Access tab says the radio is keyed from here');
+    let accConfirms = [];
+    window.confirm = (m) => { accConfirms.push(m); return true; };
+    shareBox().checked = true; lmrTxShareAll(shareBox()); await wait(300);
+    ok(/d1\/transmit \{"share_all":true\} \| PUT \/api\/dir-channels\/d1\/transmit \{"share_all":true,"confirm_every_agency":true\}$/.test(dbodies())
+       && accConfirms.some(m => /every agency on this server key the radio UHF B \(channel 101\)/.test(m)), 'share-all asks about the radio, then confirms: ' + dbodies());
+    rd1.share_all = false;
+    // Letting guests talk: the server's question, then the same request confirmed.
+    window.__dirBodies = []; accConfirms = [];
+    dirGuests('d1', true, null); await wait(300);
+    ok(/d1 \{"allow_guests":true\} \| PUT \/api\/dir-channels\/d1 \{"allow_guests":true,"confirm_radio":true\}$/.test(dbodies())
+       && accConfirms.some(m => /This also lets them key the radio UHF B/.test(m)), 'guests: asked about the radio, then confirmed: ' + dbodies());
+    // Declined: nothing is resent and the status says nothing changed.
+    window.__dirBodies = [];
+    window.confirm = (m) => !/key the radio/.test(m);
+    dirCall('POST', '/api/dir-channels/d1/share', { agency_id: 'ems' }, 'Shared'); await wait(300);
+    ok(/d1\/share \{"agency_id":"ems"\}$/.test(dbodies()) && /Not changed: This also lets them key the radio UHF B/.test($('dir-panel-status').textContent)
+       && $('dir-panel-status').innerHTML.indexOf('<b>EMS</b>') < 0, 'declined radio question: not resent, escaped: ' + dbodies());
+    window.confirm = () => true;
+    delete rd1.radio;
+    fetchDirChannels(); await wait(300);
+
+    // Map tab: switch, position and the disclosure warning.
+    const mBox = () => document.querySelector('#dir-panel .lmr-atak[data-kind="dir"]');
+    dirOpen('d1', 'map');
+    ok(mBox() && mBox().querySelector('.lmr-atak-on').checked && mBox().querySelector('.lmr-atak-lat').value === '39.8283'
+       && /Show on map/.test(mBox().textContent) && /even people whose agency cannot use the channel/.test(mBox().textContent),
+       'Map tab: map switch, position and the disclosure warning');
+    ok(/Marker on\. Agencies: 2 on their own TAK server, 1 through the master TAK server, 3 not sent/.test(mBox().textContent),
+       'super admin map delivery counts: ' + mBox().textContent.replace(/\s+/g, ' '));
+    dirOpen('d2', 'map');
+    ok(!mBox().querySelector('.lmr-atak-on').checked && /Off: no marker is sent/.test(mBox().textContent), 'channel without a marker: off');
+    window.__dirBodies = [];
+    mBox().querySelector('.lmr-atak-on').checked = true; lmrAtakSave(mBox().querySelector('.lmr-atak-on')); await wait(100);
+    ok(window.__dirBodies.length === 0 && !mBox().querySelector('.lmr-atak-on').checked && /Set the channel's position/.test($('dir-panel-status').textContent),
+       'switching on without a position refused in the page');
+    mBox().querySelector('.lmr-atak-lat').value = '40.5'; mBox().querySelector('.lmr-atak-lon').value = '-97.25';
+    lmrAtakDraft(mBox().querySelector('.lmr-atak-lat'));
+    ok(dirPanelDirty(), 'a typed position counts as unsaved');
+    $('dir-save').click(); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d2\/map \{"show_on_map":false,"lat":40\.5,"lon":-97\.25\}/.test(dbodies()) && !dirPanelDirty(), 'Save position (footer): ' + dbodies());
+    mBox().querySelector('.lmr-atak-on').checked = true; lmrAtakSave(mBox().querySelector('.lmr-atak-on')); await wait(300);
+    ok(/PUT \/api\/dir-channels\/d2\/map \{"show_on_map":true,"lat":40\.5,"lon":-97\.25\}/.test(dbodies()), 'map switch PUT: ' + dbodies());
+
+    // Delete: from the bottom of General.
+    dirOpen('d2', 'general');
+    window.__dirBodies = [];
+    [...pbody().querySelectorAll('button')].find(b => b.textContent === 'Delete channel').click(); await wait(300);
+    ok(/DELETE \/api\/dir-channels\/d2/.test(dbodies()) && pnl().hidden && /Channel deleted/.test($('dir-status').textContent), 'delete: request, panel closed, page message');
+
+    // New channel dialog: one, then many.
+    $('dir-new-btn').click();
+    ok($('dirNewModal').classList.contains('active') && !$('dir-new-one').hidden && $('dir-new-bulk').hidden, 'New channel opens the dialog');
+    window.__dirBodies = [];
+    $('dir-new-owner').value = 'fire'; $('dir-new-name').value = '';
+    $('dir-new-create').click(); await wait(100);
+    ok(window.__dirBodies.length === 0 && /Enter a channel name/.test($('dir-new-status').textContent), 'empty name refused in the dialog');
+    $('dir-new-name').value = 'Fire Ground 9'; $('dir-new-area').value = 'North'; $('dir-new-talk').value = 'owner';
+    $('dir-new-create').click(); await wait(300);
+    ok(/POST \/api\/dir-channels \{"service":"","tx_policy":"owner","share_all":false,"owner_agency_id":"fire","name":"Fire Ground 9","area":"North"\}/.test(dbodies())
+       && !$('dirNewModal').classList.contains('active') && /Created channel 25002/.test($('dir-status').textContent), 'create one: ' + dbodies());
+    dirToggleMenu();
+    const items = [...document.querySelectorAll('#dir-more-menu [role="menuitem"]')].filter(b => b.style.display !== 'none');
+    ok(!$('dir-more-menu').hidden && items.length === 3 && document.activeElement === items[0], 'More menu: three items for the server admin, first focused');
+    key('Escape');
+    ok($('dir-more-menu').hidden && document.activeElement === $('dir-more-btn'), 'Esc closes the menu');
+    dirMenuPick('many');
+    ok($('dirNewModal').classList.contains('active') && $('dir-new-many').checked && $('dir-new-one').hidden && !$('dir-new-bulk').hidden
+       && $('dir-new-create').textContent === 'Create all', 'Create many: the dialog with the multi-line box');
+    window.__dirBodies = [];
+    $('dir-bulk-lines').value = 'A, North\nB';
+    $('dir-new-create').click(); await wait(300);
+    ok(/POST \/api\/dir-channels\/bulk .*"lines":"A, North\\nB"/.test(dbodies()) && /"owner_agency_id":"fire"/.test(dbodies()), 'bulk create body: ' + dbodies());
+    dirOpenNew(false); key('Escape');
+    ok(!$('dirNewModal').classList.contains('active'), 'Esc closes the dialog');
+
+    // Paste coordinates.
+    dirMenuPick('coords');
+    ok($('dirMapBulkModal').classList.contains('active'), 'Paste coordinates dialog');
+    window.__dirBodies = [];
+    $('dir-map-bulk-lines').value = '25000, 39.1, -98.2';
     dirMapBulk(); await wait(300);
-    ok(/POST \/api\/dir-channels\/map-bulk \{"lines":"25000, 39.1, -98.2"\}/.test(window.__dirBodies.join(' | ')), 'map bulk body');
-    const hint = document.getElementById('dir-map-hint').textContent;
+    ok(/POST \/api\/dir-channels\/map-bulk \{"lines":"25000, 39.1, -98.2"\}/.test(dbodies()) && !$('dirMapBulkModal').classList.contains('active'), 'map bulk body');
+
+    // Map marker settings (server admin).
+    dirMenuPick('markers'); await wait(200);
+    ok($('dirMarkersModal').classList.contains('active'), 'Map marker settings dialog');
+    const hint = $('dir-map-hint').textContent;
     ok(/2101 channel markers are switched on, more than this server allows \(2000/.test(hint) && /consider area markers/.test(hint), 'cap and many-markers hint: ' + hint);
-    ok(document.getElementById('dir-map-mode').value === 'channels', 'marker mode shown');
+    ok($('dir-map-mode').value === 'channels', 'marker mode shown');
     const aRows = document.querySelectorAll('#dir-areas .dir-area-row');
-    ok(aRows.length === 2 && !window.__xss3 && aRows[0].querySelector('.ma-patch-remove') && !aRows[1].querySelector('.ma-patch-remove'),
+    ok(aRows.length === 2 && !window.__xss3 && !document.querySelector('#dir-areas img') && aRows[0].querySelector('.ma-patch-remove') && !aRows[1].querySelector('.ma-patch-remove'),
        'area rows listed, names escaped, remove only for records');
     window.__dirBodies = [];
     aRows[1].querySelector('.dir-area-lat').value = '40'; aRows[1].querySelector('.dir-area-lon').value = '-75';
     aRows[1].querySelector('.dir-area-on').checked = true; dirAreaSave(aRows[1].querySelector('.btn-secondary')); await wait(300);
-    ok(/POST \/api\/dir-areas \{"name":"South <img src=x onerror=window.__xss3=1>","lat":40,"lon":-75,"show_on_map":true\}/.test(window.__dirBodies.join(' | ')),
-       'area save body: ' + window.__dirBodies.join(' | '));
-    const modeSel = document.getElementById('dir-map-mode'); modeSel.value = 'areas'; dirMapMode(modeSel); await wait(300);
-    ok(/PUT \/api\/dir-channels\/map-settings \{"marker_mode":"areas"\}/.test(window.__dirBodies.join(' | ')), 'mode PUT');
-    document.getElementById('dir-area-bulk-lines').value = 'Example County, 39.83, -98.58';
+    ok(/POST \/api\/dir-areas \{"name":"South <img src=x onerror=window.__xss3=1>","lat":40,"lon":-75,"show_on_map":true\}/.test(dbodies())
+       && /Area saved/.test($('dir-markers-status').textContent), 'area save body, message in the dialog: ' + dbodies());
+    const modeSel = $('dir-map-mode'); modeSel.value = 'areas'; dirMapMode(modeSel); await wait(300);
+    ok(/PUT \/api\/dir-channels\/map-settings \{"marker_mode":"areas"\}/.test(dbodies()), 'mode PUT');
+    $('dir-area-bulk-lines').value = 'Example County, 39.83, -98.58';
     dirAreaBulk(); await wait(300);
-    ok(/POST \/api\/dir-areas\/bulk \{"lines":"Example County, 39.83, -98.58"\}/.test(window.__dirBodies.join(' | ')), 'area bulk body');
+    ok(/POST \/api\/dir-areas\/bulk \{"lines":"Example County, 39.83, -98.58"\}/.test(dbodies()), 'area bulk body');
+    closeModal('dirMarkersModal');
 
-    // Channel images on shared channels: the owner's card has the control.
-    const dImg = dCards()[0].querySelector('.chimg img');
-    ok(dImg && dImg.getAttribute('src') === '/api/channel-image/ffeeddccbbaa99887766554433221100' && dImg.getAttribute('width') === '28'
-       && dCards()[0].querySelector('.chimg .btn-action'), 'shared channel card: thumbnail and Upload');
+    // Hostile names: rows, badges, tooltips and the panel stay text.
+    window.__dir.push({ id: 'dx', number: 25009, name: '"><img src=x onerror=window.__xss5=1>', area: '<i>A</i>"', service: '', enabled: false,
+      owner_agency_id: 'fire', owner_name: 'Fire <b>Dept</b>', access: 'owner', share_all: false, tx_policy: 'none',
+      agencies: [{ id: 'ems', name: 'E<b>MS</b>' }], tx_reach: [], tx_agencies: [], tx_users: [] });
+    fetchDirChannels(); await wait(300);
+    const rx = rowOfId('dx');
+    ok(rx && !document.querySelector('#dir-list img, #dir-list i, #dir-list b') && !window.__xss5 && rx.querySelector('.dir-row-name').title === '"><img src=x onerror=window.__xss5=1>'
+       && rx.querySelector('.dir-badge-off') && /Listen: 1 agency/.test(rx.textContent), 'hostile row escaped, Disabled badge');
+    dirOpen('dx', 'access');
+    ok(!pnl().querySelector('img, b, i') && !window.__xss5 && /E<b>MS<\/b>/.test(pbody().textContent), 'hostile panel escaped');
+    dirClosePanel();
+    window.__dir = window.__dir.filter(x => x.id !== 'dx');
+    fetchDirChannels(); await wait(300);
 
     // Channel images on the Channels page.
     navigateTo('channels'); await wait(300);
@@ -278,6 +512,9 @@
     fetchAgencyLmrBridges(); await wait(200);
     const agencyCards = () => document.querySelectorAll('#lmr-agency-list .ma-patch-card').length;
     ok(agencyCards() === 2, 'LMR agency list: ' + agencyCards());
+    const a1Gw = document.querySelector('#lmr-agency-list .ma-patch-card .lmr-gw-shared');
+    ok(a1Gw && /shared channel 25009, where/.test(a1Gw.textContent) && /bridge channel 100,/.test(a1Gw.textContent)
+       && /Open Shared Channels/.test(a1Gw.querySelector('a').textContent), 'agency card: gateway on a shared channel it cannot open: ' + (a1Gw ? a1Gw.textContent.replace(/\s+/g, ' ') : 'none'));
     window.__listDelays = [150, 10];
     lmrToggle('a1', false); await wait(20); lmrToggle('a1', true); await wait(300);
     ok(agencyCards() === 2 && !document.querySelector('#lmr-agency-list .lmr-paused'), 'agency list after pause+resume: ' + agencyCards() + ' cards, not paused');
@@ -399,7 +636,151 @@
     currentRole = 'super_admin'; mpRenderTabs();
     mpClose(); await wait(300);
     ok($('mp-overlay').style.display === 'none' && !document.body.classList.contains('mp-noscroll'), 'Done closes the view');
+    await wait(300);
+    // From a channel's Map tab: the view opens on that channel.
+    dirOpen('d2', 'map');
+    [...$('dir-panel-body').querySelectorAll('button')].find(b => /Pick the position on a map/.test(b.textContent)).click(); await wait(800);
+    ok($('mp-overlay').style.display !== 'none' && mpSel === 'c:d2' && mpTab === 'channels', 'Place on map focused on the open channel: ' + mpSel);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await wait(300);
+    ok($('mp-overlay').style.display === 'none' && dirOpenId === 'd2' && !$('dir-panel').hidden, 'Esc closes the map view only; the panel stays');
+    dirClosePanel();
+
+    // A channel merely shared with the agency: a read-only summary and Stop using.
+    dirOpen('d5');
+    const p5 = $('dir-panel-body');
+    ok([...document.querySelectorAll('#dir-tabs .dir-tab')].map(t => t.textContent).join(',') === 'Summary'
+       && !p5.querySelector('input, select, textarea') && /shared with your agency by EMS/.test(p5.textContent) && /Listen only/.test(p5.textContent)
+       && $('dir-panel-foot').textContent.trim() === '', 'shared-with-us: Summary only, read only');
+    window.__dirBodies = [];
+    [...p5.querySelectorAll('button')].find(b => b.textContent === 'Stop using').click(); await wait(300);
+    ok(/POST \/api\/dir-channels\/d5\/unshare \{\}/.test(bodies()) && $('dir-panel').hidden && /Left the channel/.test($('dir-status').textContent), 'Stop using: ' + bodies());
+    window.__dir.find(x => x.id === 'd5').share_all = true; fetchDirChannels(); await wait(300);
+    dirOpen('d5');
+    ok(![...$('dir-panel-body').querySelectorAll('button')].some(b => b.textContent === 'Stop using') && /stays in your list/.test($('dir-panel-body').textContent),
+       'no Stop using on a channel shared with every agency');
+    dirClosePanel();
+
+    // Agency admin: own and shared filters, no owner field, no marker settings.
+    currentRole = 'agency_admin'; dirInitForm(); renderDirChannels();
+    ok([...document.querySelectorAll('#dir-chips .dir-chip')].map(c => c.dataset.filter).join(',') === 'all,own,shared,map,radio,disabled', 'agency admin filter chips');
+    dirSetFilter('shared');
+    ok([...document.querySelectorAll('#dir-list .dir-row')].map(r => r.dataset.dirId).join(',') === 'd5', 'Shared with us filter');
+    dirSetFilter('own');
+    ok(document.querySelectorAll('#dir-list .dir-row').length === 4, 'Owned by us filter');
+    dirSetFilter('all');
+    ok(document.querySelector('#dir-more-menu .super-only-dir').style.display === 'none' && $('dir-new-owner').closest('.super-only-dir').style.display === 'none',
+       'agency admin: no Map marker settings, no owner choice');
+    dirOpenMarkers();
+    ok(!$('dirMarkersModal').classList.contains('active'), 'marker settings refused for an agency admin');
+    dirOpen('d1');
+    ok(!$('dir-panel-body').querySelector('.dir-edit-owner') && /Saves name, area, service</.test($('dir-panel-foot').innerHTML), 'agency admin General: no owner field');
+    dirClosePanel();
+    currentRole = 'super_admin'; dirInitForm(); renderDirChannels();
     window.__dir = window.__dir.slice(0, 2);
+
+    // Identity: disabled badge and filter, Disable with a reason, Enable,
+    // former logins (release), external IDs on users and agencies.
+    navigateTo('users'); await wait(400);
+    const carolRow = () => [...document.querySelectorAll('#users-table-body tr')].find(r => /carol/.test(r.textContent) && !/user-group-row/.test(r.className));
+    let cr = carolRow();
+    ok(cr && cr.classList.contains('user-disabled') && cr.querySelector('.disabled-badge') && /Disabled/.test(cr.querySelector('.disabled-badge').textContent),
+       'disabled user has the Disabled badge');
+    ok(cr && /left <b>agency<\/b>/.test(cr.querySelector('.disabled-badge').title) && !cr.querySelector('b') && !cr.querySelector('i'),
+       'reason and former login name are escaped');
+    ok(cr && cr.querySelector('.former-badge') && /Formerly caro<i>l<\/i>/.test(cr.querySelector('.former-badge').textContent), 'former login badge');
+    ok($('users-disabled').textContent === '3', 'disabled count (carol and two guests cut off through bob): ' + $('users-disabled').textContent);
+    setUsersFilter('disabled'); await wait(50);
+    const shown = [...document.querySelectorAll('#users-table-body tr')].map(r => r.textContent);
+    ok(shown.length === 3 && shown.some(t => /carol/.test(t)) && shown.some(t => /guest-dan/.test(t)) && !shown.some(t => /Bob/.test(t.replace(/guest of bob/gi, ''))),
+       'Disabled filter shows only disabled users: ' + shown.length);
+    setUsersFilter('disabled'); await wait(50);
+    // A guest cut off through its inviter: Disabled badge with the reason,
+    // and no Enable that would do nothing — the button explains instead.
+    const rowOf = (name) => [...document.querySelectorAll('#users-table-body tr')].find(r => r.textContent.includes(name) && !/user-group-row/.test(r.className));
+    const danRow = rowOf('guest-dan');
+    const danBadge = danRow && danRow.querySelector('.disabled-badge');
+    ok(danBadge && danBadge.title === 'Disabled: inviter b<i>o</i>b is disabled' && !danRow.querySelector('i'), 'guest badge says the inviter is disabled (escaped): ' + (danBadge && danBadge.title));
+    ok(danRow && ![...danRow.querySelectorAll('button')].some(b => b.textContent === 'Enable'), 'no plain Enable on a guest cut off through its inviter');
+    const explain = danRow && [...danRow.querySelectorAll('button')].find(b => b.textContent === 'Enable…');
+    ok(explain && /b<i>o<\/i>b \[fire\] is disabled/.test(explain.title), 'its Enable… button explains in a tooltip');
+    window.__idBodies = []; window.__alerts = [];
+    explain.click(); await wait(100);
+    ok(window.__idBodies.length === 0 && /enable b<i>o<\/i>b \[fire\] to let this guest back in/.test(window.__alerts[0] || ''), 'Enable… explains and posts nothing: ' + window.__alerts[0]);
+    // A guest also disabled directly: Enable is offered (it clears the
+    // direct disable) and the result says it stays cut off.
+    const eveRow = rowOf('guest-eve');
+    ok(/misuse; also inviter bob is disabled/.test(eveRow.querySelector('.disabled-badge').title), 'direct + inviter tooltip: ' + eveRow.querySelector('.disabled-badge').title);
+    [...eveRow.querySelectorAll('button')].find(b => b.textContent === 'Enable').click(); await wait(200);
+    ok(/stays cut off while its inviter bob is disabled/.test($('user-status').textContent), 'enable result says still cut off: ' + $('user-status').textContent);
+    const enableBtn = [...carolRow().querySelectorAll('button')].find(b => b.textContent === 'Enable');
+    ok(!!enableBtn, 'disabled user offers Enable');
+    window.__idBodies = [];
+    enableBtn.click(); await wait(200);
+    ok(/^POST \/api\/users\/carol\/enable\?agency=police/.test(window.__idBodies[0] || ''), 'Enable posts: ' + window.__idBodies[0]);
+    const bobRow = [...document.querySelectorAll('#users-table-body tr')].find(r => /Bob/.test(r.textContent));
+    [...bobRow.querySelectorAll('button')].find(b => b.textContent === 'Disable').click(); await wait(50);
+    ok($('disableUserModal').classList.contains('active') && $('disableUserTitle').textContent === 'bob', 'Disable opens the confirmation with the reason box');
+    ok($('disableUserGuests').style.display !== 'none' && /^2 guests this account invited from the app will also be cut off until it is enabled again\. 1 guest invite nobody has used yet is cancelled\.$/.test($('disableUserGuests').textContent),
+       'Disable dialog says how many invited guests are cut off: ' + $('disableUserGuests').textContent);
+    window.__idBodies = [];
+    $('disableUserReason').value = 'lost phone';
+    confirmDisableUser(); await wait(200);
+    ok(/^POST \/api\/users\/bob\/disable\?agency=fire \{"reason":"lost phone"\}$/.test(window.__idBodies[0] || '') && !$('disableUserModal').classList.contains('active'),
+       'Disable posts the reason: ' + window.__idBodies[0]);
+    const gwRow = [...document.querySelectorAll('#users-table-body tr')].find(r => /gw1/.test(r.textContent));
+    ok(/2 invited guests cut off too/.test($('user-status').textContent), 'disable result counts the guests: ' + $('user-status').textContent);
+    ok(gwRow && [...gwRow.querySelectorAll('button')].some(b => b.textContent === 'Disable'), 'gateway login can be disabled');
+    gwRow.querySelectorAll('button').forEach(b => { if (b.textContent === 'Disable') b.click(); }); await wait(50);
+    ok($('disableUserGuests').style.display === 'none', 'no guest line for an account without invited guests');
+    closeModal('disableUserModal');
+    // Disable is offered for another person with the caller's username, not
+    // for the caller's own account (the server's "self").
+    const rootRows = [...document.querySelectorAll('#users-table-body tr')].filter(r => /\broot\b/.test(r.textContent) && !/user-group-row/.test(r.className));
+    const hasDisable = (r) => [...r.querySelectorAll('button')].some(b => b.textContent === 'Disable');
+    ok(rootRows.length === 2 && rootRows.filter(hasDisable).length === 1, 'Disable on the other "root", not on self: ' + rootRows.map(hasDisable));
+    // Moving with a rename onto another account's name warns first.
+    ok(/"bob" is the name of another account in fire\. Phones of this account that still join as "bob" are refused there and told to use "bob-2"/.test(moveCallsignClash('bob', 'bob-2', 'fire')),
+       'move warning when the old name is taken in the new agency');
+    ok(moveCallsignClash('bob', 'bob-2', 'ems') === '' && moveCallsignClash('bob', 'BOB', 'fire') === '' && moveCallsignClash('bob', undefined, 'fire') === '',
+       'no move warning otherwise');
+    // Delete says the guests it invited go with it.
+    const delMsg = deleteUserPrompt(allUsers.find(u => u.username === 'bob'), 'bob');
+    ok(/2 guests it invited from the app are deleted too and signed out\. 1 guest invite nobody has used yet is cancelled\.$/.test(delMsg), 'Delete confirmation counts the guests: ' + delMsg);
+    ok(!/guest/.test(deleteUserPrompt(allUsers.find(u => u.username === 'gw1'), 'gw1')), 'no guest line when it invited none');
+    // Edit: the identity panel, release, external ID.
+    showEditUser('carol', 'police'); await wait(100);
+    const panel = $('editIdentity');
+    ok(/Former login names/.test(panel.textContent) && /caro<i>l<\/i>/.test(panel.textContent) && /directory\/u-<b>1<\/b>/.test(panel.textContent) && !panel.querySelector('b') && !panel.querySelector('i'),
+       'edit panel shows former logins and external ID, escaped');
+    window.__idBodies = [];
+    [...panel.querySelectorAll('button')].find(b => b.textContent === 'Release').click(); await wait(200);
+    ok(/former-logins\/release\?agency=police \{"agency_id":"police","name":"caro<i>l<\/i>"\}$/.test(window.__idBodies[0] || ''), 'Release posts: ' + window.__idBodies[0]);
+    showEditUser('carol', 'police'); await wait(100);
+    [...$('editIdentity').querySelectorAll('button')].find(b => b.textContent === 'Change').click(); await wait(50);
+    ok($('externalIdSource').value === 'directory' && $('externalIdValue').value === 'u-<b>1</b>', 'external ID form filled');
+    $('externalIdValue').value = 'dup'; window.__idBodies = [];
+    saveExternalId(); await wait(200);
+    ok(/conflict/.test($('user-status').textContent) && $('externalIdModal').classList.contains('active'), 'external ID conflict shown, form stays');
+    $('externalIdValue').value = 'u-2';
+    saveExternalId(); await wait(200);
+    ok(/^PUT \/api\/users\/carol\/external-id\?agency=police \{"external_source":"directory","external_id":"u-2"\}$/.test(window.__idBodies[1] || ''), 'external ID saved: ' + window.__idBodies[1]);
+    closeModal('editUserModal');
+    showEditUser('gw1', 'fire'); await wait(50);
+    ok(!$('editUsername').disabled, 'ordinary account name is editable');
+    closeModal('editUserModal');
+    navigateTo('agencies'); await wait(300);
+    const agRow = [...document.querySelectorAll('#agencies-table-body tr')].find(r => /Fire Dept/.test(r.textContent));
+    ok(agRow && /directory\/g-<b>7<\/b>/.test(agRow.textContent) && !agRow.querySelector('b'), 'agency external ID shown, escaped');
+    [...agRow.querySelectorAll('button')].find(b => b.textContent === 'External ID').click(); await wait(50);
+    $('externalIdValue').value = 'g-8'; window.__idBodies = [];
+    saveExternalId(); await wait(200);
+    ok(/^PUT \/api\/agencies\/fire\/external-id \{"external_source":"directory","external_id":"g-8"\}$/.test(window.__idBodies[0] || ''), 'agency external ID saved: ' + window.__idBodies[0]);
+
+    // The gateway-on-shared link opens the channel's Radio tab.
+    navigateTo('lmr-bridges'); await wait(300);
+    document.querySelectorAll('#lmr-bridges-list .ma-patch-existing')[1].querySelector('.lmr-gw-shared a').click(); await wait(400);
+    ok($('page-shared-channels').classList.contains('active') && dirOpenId === 'd1' && dirTab === 'radio',
+       'gateway-on-shared link: Shared Channels, d1, Radio tab (' + dirOpenId + ', ' + dirTab + ')');
 
     ok(window.__errors.length === 0, 'no script errors: ' + window.__errors.join(' | '));
   }

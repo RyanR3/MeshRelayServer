@@ -104,9 +104,32 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   emergency lasts. When the unit's ATAK raises its own alert, the server does not add a
   second one. (The TAK Server itself repeats a 911 alert to its clients every 3 seconds;
   that is expected.)
+- **Emergencies across agencies (docs/EMERGENCY.md)**: an emergency reaches the whole
+  agency of the unit and, as if they were in that agency, the phones and consoles of other
+  agencies that have a mutual-aid or shared channel on in common with the unit (the unit
+  selected or always-listening to it, they tuned or always-listening to it). They get the
+  alert, named `callsign [Agency]`, and the unit's emergency audio on their own EMERGENCY
+  channel; TAK alerts, LMR bridges and clearing stay with the unit's agency. Server setting
+  `cross_agency_emergency` (default on) turns it off. The `[Agency]` name is fixed for the
+  life of the emergency (renaming the agency does not ring every phone again).
+- **Emergency delivery (docs/EMERGENCY.md section 6)**: every clear a phone gets is sent
+  three times (now, after 1 s and after 3 s; the repeats name the EMERGENCY channel, where
+  nothing is ever raised, so they are harmless and never ring). A phone that signs in during
+  an emergency of its agency is sent it once (at most once per 5 minutes per emergency); a
+  phone of another agency on the common channel likewise. Moving, deleting or disabling the
+  account that raised an emergency ends it (it used to stay up for 30 minutes).
 - **One console entry per person**: a user signed in to MeshRelay whose ATAK also reports
   to TAK is listed once. Texts to them go to the MeshRelay app, or as ATAK chat for users of
   the MeshRelay ATAK plugin.
+
+- **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the
+  phones enrolled by QR code signing in with their old name, with their device key only; the old
+  name stays reserved until no phone uses it (shown and releasable in the user's Edit dialog).
+  Accounts can be **disabled** and enabled again (by a super admin, or an agency admin for its own
+  agency): no sign-in by any path, live sessions end with a notice, phones and history are kept
+  and no new QR is needed afterwards. Guests an account invited from the app are cut off while it
+  is disabled (and let back in when it is enabled). Accounts and agencies can carry an **external ID** (super
+  admin) linking them to an outside directory, for a later sync.
 
 ## Radio (LMR) bridges: who can transmit
 
@@ -146,6 +169,88 @@ or console at a time keys a bridge's radio. While someone is talking, a second t
 the same or another agency, is held off and sent "busy" with the talker's name; the radio is free again
 half a second after they stop. Emergency audio takes the radio over from a normal talker.
 
+### A radio behind a shared channel
+
+The owner of a shared channel can link **one of its own** LMR bridges to it (Shared Channels
+page: open the channel, **Radio** tab). Everyone who can listen to the shared channel then hears the radio's
+traffic there: found in the catalog, statewide if the channel is shared with every agency,
+without the bridge being pushed to every phone and without merging contact lists. The
+bridge keeps its own LMR channel (100-149) and works there exactly as before, for older
+apps, the ATAK plugins and the console; to have the radio only on the shared channel, stop
+sharing the bridge with other agencies. A bridge feeds at most one shared channel, and only
+an admin of the agency that owns **both** (or the server admin, still only within one
+agency) can link them: a bridge an agency merely has shared with it is never linked.
+
+**Transmitting over the radio from the shared channel is off** until the owner switches on
+"Everyone who can talk on this channel can transmit over the radio". With it on, the
+**shared channel's own settings** decide who keys the radio: everyone who may talk there
+(its listen list or every agency, its "Who can talk", its guest setting), whether or not
+the bridge itself is shared with their agency. The bridge's own sharing and "Who can
+transmit" govern only the bridge's own channel. The Radio tab always shows "Can key the
+radio now: ...", turning transmit on says who that will be and asks first, and any later
+change of the shared channel that lets more people key the radio asks again (see below).
+One person at a time across the shared channel and the bridge's own channel: two people on
+the two channels are never put on the radio together. Pausing the bridge, disabling either
+side, or the gateway being offline stops it at once. Text messages and emergencies never
+cross the link. Every keyed transmission from the shared channel is logged with the talker
+and agency (server log per transmission, activity log per talker every ten minutes). Details
+for client implementers: `docs/SHARED_CHANNELS.md` section 13.
+
+### Who can key the radio (for the licensee)
+
+A MeshRelay LMR bridge is controlled by the agency that owns it, the licensee of the radio:
+
+- **Only the owning agency** creates the bridge, holds the gateway login, decides who it is
+  shared with and who may transmit ("Who can transmit": everyone it is shared with, only the
+  owning agency, chosen agencies and users, or nobody), and can **pause** it from the
+  dashboard at any time. Paused, the server sends the gateway nothing and the gateway
+  inhibits its transmitter.
+- **Through its own channel**, the radio is keyed only by phones and consoles of agencies it
+  is shared with that its transmit rule allows; guests only where allowed; one transmission
+  at most 60 seconds; one talker at a time.
+- **There are two separate ways to give another agency the radio, each with its own
+  control.** (A) *Share the bridge*: its channel (100-149) is pushed to every device of
+  that agency, and the bridge's sharing list, "Who can transmit" and guest setting decide
+  who keys it there. (B) *Link the bridge into a shared channel* that people find and add
+  if they want (a mutual-aid channel, say): the shared channel's own settings decide. Use A
+  when an agency should always have the radio; use B for an opt-in channel.
+- **Through a linked shared channel** (B), the radio is keyed only if the owning agency
+  linked it **and** switched transmitting on; then **everyone who may talk on the shared
+  channel** keys it: its listen list (or every agency), its "Who can talk" (everyone who can
+  listen, only the owner, chosen agencies and users, or nobody) and its guest setting. The
+  bridge does **not** have to be shared with those agencies, and the bridge's own "Who can
+  transmit" and guest setting are **not** consulted for them. What the licensee still
+  controls: only the agency that owns **both** the bridge and the shared channel (or the
+  server admin) can link them and turn transmitting on, and only that agency sets the shared
+  channel's listen and talk settings; it can turn transmitting off, unlink, or pause the
+  bridge at any time. The 60-second limit (consoles included) and one talker at a time
+  apply as on the bridge's own channel. Linking a different bridge in place of one always
+  starts listen only.
+- **Confirmations.** Turning transmitting on says who will be able to key the radio and asks
+  first. With transmitting on, any change of the shared channel that lets more people key
+  the radio (adding an agency, a wider "Who can talk", more chosen agencies or users,
+  letting guests talk) asks again ("this also lets them key the radio ..."); when the result
+  would be every agency on the server it is the stronger "every agency" question. Scripted
+  clients get HTTP 409 with `confirm` naming the field to set (`confirm_radio` or
+  `confirm_every_agency`). The bridge's card on the LMR Bridges page shows "Also keyed from
+  shared channel ...: <who>", and the activity log records turning transmitting on or off
+  and every change that widens or narrows who can key it. A gateway login never listens to a shared
+  channel (always-listen or tuned), so a shared channel cannot reach a radio any other way.
+  A gateway someone pointed at a shared channel by hand (allowed up to v4.13) goes silent
+  there: the bridge's card on the dashboard says so, with a link to the channel's Radio tab
+  (link the bridge to the shared channel instead), and the activity log notes it once a day
+  (`gateway_on_shared`).
+- **The 60-second limit and the gateway's own time-out** are set separately. A dispatch
+  console that reaches the limit is told "Transmit limit: 60 seconds on a radio channel.
+  Release, wait 2 seconds and key again." (phones keep their own wording). The Pi bridge's
+  `radio_tx_timeout_s` (default 60) counts from its own key-up, so with both at 60 a
+  transmission cut by the server, or a 60-second emergency segment, may also count as a
+  "tripped" time-out on the Pi. Set the Pi's time-out a few seconds above 60 (for example
+  65) if its counter should show only runaway keying.
+- **Emergencies** reach a radio only through the emergency bridge an agency admin picked
+  for that agency, and only within that bridge's transmit rule (`docs/EMERGENCY.md`).
+- Every change to these settings is in the activity log, with who made it.
+
 ## Shared channels (statewide directory)
 
 A **shared channel** belongs to the server's directory instead of to a list of agencies:
@@ -155,7 +260,16 @@ comma and an area). Each has a name, an optional area and service, an owning age
 can listen (the owner, agencies it is shared with, or, set by the server admin, every agency
 except guest events) and who can talk (everyone who can listen, only the owner, chosen
 agencies and users, or nobody). Unlike a bridge, a shared channel may be open to every agency
-**and** let everyone talk: there is no radio behind it. Guests talk only where allowed.
+**and** let everyone talk: there is no radio behind it unless its owner links one (see "A
+radio behind a shared channel" above). Guests talk only where allowed.
+
+The page lists one row per channel (number, area, owner and a few state badges), with a
+search box and filters (all, owned by us, shared with us, on map, radio, disabled) and an
+optional grouping by area. **New channel** creates one, or many with **Create many at
+once**. Opening a row shows that channel's details beside the list, in tabs: **General**
+(name, area, service, owner, picture, enabled, delete), **Access** (who can listen and who
+can talk, guests), **Map** and **Radio**. A channel another agency owns shows a read-only
+summary and **Stop using**. Rarely used tools are under **More**.
 
 Shared channels use numbers 25000-29999. A deleted channel's number is given out again only
 when no never-used number is left, and only 30 days or more after the delete, so a phone's
@@ -176,17 +290,17 @@ A channel that is disabled, deleted or no longer shared drops off open consoles 
 
 ### Shared channels on the ATAK map
 
-A shared channel can appear on the ATAK map as a marker, like an LMR bridge. On its card
-on the Shared Channels page, the owning agency (or the server admin) enters a position and
-switches on **Show on map**. **Place on map** opens a map of the agency's channels: pick a
-channel, click the map, and it is saved. **Paste coordinates for many channels** takes one
-`channel number, latitude, longitude` per line. The marker goes to the TAK connection of every agency the channel
+A shared channel can appear on the ATAK map as a marker, like an LMR bridge. On the Shared
+Channels page, the owning agency (or the server admin) opens the channel, enters a position
+on its **Map** tab and switches on **Show on map**. **Place on map** opens a map of the
+agency's channels: pick a channel, click the map, and it is saved. **More > Paste
+coordinates** takes one `channel number, latitude, longitude` per line. The marker goes to the TAK connection of every agency the channel
 reaches, and through the master TAK server for agencies that share with it. Anyone on those
 TAK servers sees the channel's name, area and number, even people whose agency cannot use
 it; listening or talking still needs a MeshRelay login whose agency the channel reaches, and
 the ATAK plugins check every marker against the server's catalog before they act on it.
 
-The server admin's **Map markers** panel on the same page picks what is published: channel
+The server admin's **More > Map marker settings** on the same page picks what is published: channel
 markers (the default), area markers (one marker per area, for every channel in it, where the
 area has a position; for statewide servers with many channels), both, or none. Above 2000
 channel markers (`dir_map_markers_max` in `config.json`) no channel marker is published and
@@ -211,6 +325,17 @@ original file's metadata. Phones and consoles fetch an image only while their ag
 see a channel that uses it. Images are kept in `channel_image_dir` (default
 `channel_images`, next to the other data files); a file nothing uses is removed. Protocol
 for app developers: `docs/CHANNEL_IMAGES.md`.
+
+## Listener counts
+
+Apps that support it show, on each channel, how many other people would hear them if
+they talked there now (phones tuned to the channel or always-listening to it, across
+every agency the channel reaches), and whether a radio or Zello channel or a dispatch
+console would hear it too. Numbers only: no names. Counts follow the same rules as the
+audio, are sent at most every 3 seconds, and never wake a phone in low-power mode (they
+ride along with its next keepalive). Transmitting is not changed: an empty channel can
+still be talked on. The dispatch console shows "N listening" on its channel rows. Older
+apps see nothing new. Protocol for app developers: `docs/CHANNEL_COUNTS.md`.
 
 ## Zello channels: listen only until you allow transmit
 
@@ -457,6 +582,7 @@ Not moved, to set up again by hand:
 - mutual-aid patches and requests
 - guest events
 - LMR and Zello bridges
+- shared channels (with their radio links)
 - TAK connections, the master TAK server, and each agency's "Share with the master TAK
   server" switch (imported agencies start with it off)
 - map layers
@@ -523,6 +649,14 @@ The Android app will need modifications to support server mode:
 - `POST /api/admin/change-password` - Change your own dashboard password:
   `{"current_password": "...", "new_password": "..."}`. `current_password` may be left
   out only during the forced change at first sign-in. Ends the account's other sessions.
+
+- `POST /api/users/{username}/disable?agency=ID` (`{"reason": "..."}`) and
+  `POST /api/users/{username}/enable?agency=ID` - disable or enable an account (admins).
+- `POST /api/users/{username}/former-logins/release?agency=ID` (`{"agency_id": "...", "name": "..."}`) -
+  release a former login name kept for enrolled phones (admins).
+- `PUT /api/users/{username}/external-id?agency=ID` and `PUT /api/agencies/{id}/external-id`
+  (`{"external_source": "...", "external_id": "..."}`) - link to an outside directory (super admin).
+  Details and examples: `docs/IDENTITY.md`.
 
 ### WebSocket
 

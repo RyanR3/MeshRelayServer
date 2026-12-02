@@ -156,6 +156,11 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/users/{username}/role", s.handleUpdateRole).Methods("PUT")
 	api.HandleFunc("/users/{username}/enroll", s.handleGenerateEnrollToken).Methods("POST")
 	api.HandleFunc("/users/{username}/sign-out-phones", s.handleSignOutPhones).Methods("POST")
+	// Identity (identity_api.go): disable/enable, former logins, external IDs.
+	api.HandleFunc("/users/{username}/disable", s.requireAdmin(s.handleSetUserDisabled(true))).Methods("POST")
+	api.HandleFunc("/users/{username}/enable", s.requireAdmin(s.handleSetUserDisabled(false))).Methods("POST")
+	api.HandleFunc("/users/{username}/former-logins/release", s.requireAdmin(s.handleReleaseFormerLogin)).Methods("POST")
+	api.HandleFunc("/users/{username}/external-id", s.requireSuperAdmin(s.handleUserExternalID)).Methods("PUT")
 	api.HandleFunc("/server-identity", s.handleServerIdentity).Methods("GET")
 	// Moving users to another server (migration.go). Super admin only: not
 	// in apiRolePolicy, and checked again in the handlers.
@@ -174,6 +179,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/agencies/{id}", s.requireSuperAdmin(s.handleUpdateAgency)).Methods("PUT")
 	api.HandleFunc("/agencies/{id}", s.requireSuperAdmin(s.handleDeleteAgency)).Methods("DELETE")
 	api.HandleFunc("/agencies/{id}/admin", s.requireSuperAdmin(s.handleCreateAgencyAdmin)).Methods("POST")
+	api.HandleFunc("/agencies/{id}/external-id", s.requireSuperAdmin(s.handleAgencyExternalID)).Methods("PUT")
 
 	// Mutual Aid management (super_admin only)
 	api.HandleFunc("/mutual-aid", s.requireSuperAdmin(s.handleGetMutualAid)).Methods("GET")
@@ -244,6 +250,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/dir-channels/{id}", s.requireAdmin(s.handleUpdateDirChannel)).Methods("PUT")
 	api.HandleFunc("/my-agency/dir-channels/{id}", s.requireAdmin(s.gcImagesAfter(s.handleDeleteDirChannel))).Methods("DELETE")
 	api.HandleFunc("/my-agency/dir-channels/{id}/transmit", s.requireAdmin(s.handleDirChannelTransmit)).Methods("PUT")
+	api.HandleFunc("/my-agency/dir-channels/{id}/radio", s.requireAdmin(s.handleDirChannelRadio)).Methods("PUT")
 	api.HandleFunc("/my-agency/dir-channels/{id}/share", s.requireAdmin(s.handleShareDirChannel)).Methods("POST")
 	api.HandleFunc("/my-agency/dir-channels/{id}/unshare", s.requireAdmin(s.handleUnshareDirChannel)).Methods("POST")
 
@@ -293,6 +300,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/dir-channels/{id}", s.requireSuperAdmin(s.handleUpdateDirChannel)).Methods("PUT")
 	api.HandleFunc("/dir-channels/{id}", s.requireSuperAdmin(s.gcImagesAfter(s.handleDeleteDirChannel))).Methods("DELETE")
 	api.HandleFunc("/dir-channels/{id}/transmit", s.requireSuperAdmin(s.handleDirChannelTransmit)).Methods("PUT")
+	api.HandleFunc("/dir-channels/{id}/radio", s.requireSuperAdmin(s.handleDirChannelRadio)).Methods("PUT")
 	api.HandleFunc("/dir-channels/{id}/share", s.requireSuperAdmin(s.handleShareDirChannel)).Methods("POST")
 	api.HandleFunc("/dir-channels/{id}/unshare", s.requireSuperAdmin(s.handleUnshareDirChannel)).Methods("POST")
 	api.HandleFunc("/zello-bridges/{id}/channels", s.requireSuperAdmin(s.handleZelloBridgeChannels)).Methods("GET")
@@ -467,6 +475,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if !exists && req.AgencyID != "" {
+		// A super admin's dashboard login has no agency (keyed ":name");
+		// one who types the agency of its phone account is let in too.
+		if u := s.users[findKeyFold(s.users, userKey(req.AgencyID, req.Username))]; u != nil {
+			if k, a := s.dashboardLoginLocked(u); a != nil && a.Role == "super_admin" && a.AgencyID == "" {
+				admin, exists, adminKey = a, true, k
+			}
+		}
+	}
 	// Work from a copy: the stored entry may be edited concurrently.
 	var snap WebAdmin
 	if exists {
@@ -486,6 +503,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		checkPassword(req.Password, dummyPasswordHash())
 	}
 	<-loginBcryptSlots
+	disabled := false
+	if ok {
+		s.mu.RLock()
+		disabled = s.accountDisabledLocked(adminKey)
+		s.mu.RUnlock()
+	}
+	if disabled {
+		// The right password for a disabled account: the same answer as a
+		// wrong one (nothing about the account to a caller not signed in),
+		// not counted as a wrong password and not as a success (identity.go).
+		log.Printf("Web login refused: account %q [%q] is disabled, from %s", req.Username, req.AgencyID, ip)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":"invalid username or password"}`))
+		return
+	}
 	if !ok {
 		if s.loginLimit.failed(ip, acct) {
 			log.Printf("Web login lockout: too many wrong passwords for %q [%q] from %s", req.Username, req.AgencyID, s.clientIP(r))
@@ -512,7 +545,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			admin.PasswordHash = newHash
 			s.mu.Unlock()
 			snap.PasswordHash = newHash
-			s.saveWebAdmins()
+			s.saveWebAdminsUnlocked()
 			log.Printf("Upgraded password hash to bcrypt for user: %q", req.Username)
 		}
 	}
@@ -995,7 +1028,7 @@ func (s *Server) handleGetUsers(w http.ResponseWriter, r *http.Request) {
 		callerRole = "agency_admin"
 		agencyFilter = session.AgencyID
 	}
-	users := s.GetUsers(agencyFilter, callerRole, callerAgency, callerUsername)
+	users := s.GetUsers(agencyFilter, callerRole, callerAgency, callerUsername, session.adminKey)
 	json.NewEncoder(w).Encode(users)
 }
 
@@ -1026,7 +1059,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := validateAccountName(req.Username); err != nil {
+	if err := validateNewAccountName(req.Username); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1242,7 +1275,7 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 		if role == "" {
 			role = "user"
 		}
-		if err := validateAccountName(username); err != nil {
+		if err := validateNewAccountName(username); err != nil {
 			failed++
 			results = append(results, rowResult{line, username, "error", err.Error(), ""})
 			continue
@@ -1370,6 +1403,12 @@ func (s *Server) handleGenerateEnrollToken(w http.ResponseWriter, r *http.Reques
 		w.Write([]byte(`{"error":"user not found"}`))
 		return
 	}
+	if s.userDisabledLocked(user) {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusConflict, "this account is disabled; enable it first")
+		return
+	}
 
 	token := s.GenerateEnrollmentToken(user.Username, user.AgencyID, user.PasswordHash)
 	s.mu.Unlock()
@@ -1409,7 +1448,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.NewUsername != nil && *req.NewUsername != "" && *req.NewUsername != username {
-		if err := validateAccountName(*req.NewUsername); err != nil {
+		if err := validateNewAccountName(*req.NewUsername); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1431,11 +1470,19 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Phone sessions this edit ends, finished after the lock is released
-	// (deferred first, so it runs after the Unlock below).
-	var kicks []expiredGuestKick
+	// (deferred first, so it runs after the Unlock below), with why.
+	var kicks, renameKicks []expiredGuestKick
+	renameWhy, moveWarning := "", ""
+	ssoRelinked, moved := false, false
 	defer func() {
 		if len(kicks) > 0 {
 			s.finishSessionKicks(kicks, "Your account was changed — sign in again")
+		}
+		if len(renameKicks) > 0 {
+			s.finishSessionKicks(renameKicks, renameWhy)
+		}
+		if moved {
+			s.endOrphanEmergencies() // an emergency it raised in the old agency ends
 		}
 	}()
 
@@ -1468,29 +1515,6 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Update name
-	if req.Name != nil {
-		user.Name = *req.Name
-	}
-
-	// Update password
-	adminPasswordChanged := false
-	if req.Password != nil && *req.Password != "" {
-		user.PasswordHash = hashPassword(*req.Password)
-		// The old password's phone sessions end; QR-enrolled phones keep
-		// their own keys.
-		kicks = append(kicks, s.takeSessionsLocked(oldKey, func(c string) bool { return c == credPassword })...)
-		// Also update web admin password if applicable
-		if admin, ok := s.webAdmins[oldKey]; ok {
-			if bh, err := hashPasswordSecure(*req.Password); err == nil {
-				admin.PasswordHash = bh
-			} else {
-				admin.PasswordHash = hashPassword(*req.Password)
-			}
-			adminPasswordChanged = true
-		}
-	}
-
 	// Determine new key (username or agency may have changed)
 	newUsername := username
 	newAgency := agencyID
@@ -1510,18 +1534,136 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	newKey := userKey(newAgency, newUsername)
 
-	// If key changed, check for conflicts and re-key
+	// The account's dashboard login: at oldKey, or for a super admin with no
+	// agency (keyed ":name" once web_admins.json is reloaded, identity.go).
+	// newAdminKey is where it goes on a rename (a super admin's keeps no
+	// agency).
+	adminKey, admin := s.dashboardLoginLocked(user)
+	newAdminKey := adminKey
+	if admin != nil && newKey != oldKey {
+		newAdminKey = newKey
+		if admin.Role == "super_admin" && admin.AgencyID == "" {
+			newAdminKey = userKey("", newUsername) // no agency, as loaded from the file
+		}
+	}
+
+	// Every check of a rename or move runs before anything is changed: a
+	// refused edit (HTTP 409) must not have replaced the password or ended
+	// sessions first.
 	if newKey != oldKey {
+		if why := s.renameRefusedLocked(user); why != "" {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusConflict, why)
+			return
+		}
 		if _, conflict := s.users[newKey]; conflict || s.accountNameTakenLocked(newAgency, newUsername, oldKey) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
 			w.Write([]byte(`{"error":"a user with that username already exists in the target agency"}`))
 			return
 		}
-		// Renamed or moved: every session of the old account ends, and its
-		// phone keys go (they named the old account).
-		kicks = append(kicks, s.takeAccountSessionsLocked(oldKey)...)
-		user.Devices = nil
+		if k := findKeyFold(s.webAdmins, newAdminKey); admin != nil && k != "" && k != adminKey {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusConflict, "a dashboard login with that username already exists")
+			return
+		}
+		if formerLoginCountAfterRename(user, newAgency, newUsername) > maxFormerLogins {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf(
+				"this account already keeps %d former login names for its phones; release one (Edit) or sign its phones out first", maxFormerLogins))
+			return
+		}
+	}
+
+	// Update name
+	if req.Name != nil {
+		user.Name = *req.Name
+	}
+
+	// Update password
+	adminPasswordChanged := false
+	if req.Password != nil && *req.Password != "" {
+		user.PasswordHash = hashPassword(*req.Password)
+		// The old password's phone sessions end; QR-enrolled phones keep
+		// their own keys.
+		kicks = append(kicks, s.takeSessionsLocked(oldKey, func(c string) bool { return c == credPassword })...)
+		// Also update web admin password if applicable
+		if admin != nil {
+			if bh, err := hashPasswordSecure(*req.Password); err == nil {
+				admin.PasswordHash = bh
+			} else {
+				admin.PasswordHash = hashPassword(*req.Password)
+			}
+			adminPasswordChanged = true
+		}
+	}
+
+	// If key changed, re-key
+	if newKey != oldKey {
+		// Renamed or moved: the phones enrolled under the old name keep
+		// their keys and keep signing in with it (identity.go): it becomes a
+		// former login of this account, for those device keys only.
+		renameKeepsPhonesLocked(user, newAgency, newUsername, session.Username, time.Now())
+		if newAgency == agencyID {
+			// A rename: phones signed in with a device key stay connected
+			// (their sessions now belong to the new name); a phone signed in
+			// with the password must sign in with the new name.
+			renameKicks = s.takeSessionsLocked(oldKey, func(c string) bool { return !strings.HasPrefix(c, "dev:") })
+			for a, k := range s.authAccounts {
+				if k == oldKey {
+					s.authAccounts[a] = newKey
+				}
+			}
+			for _, c := range s.clients {
+				if c.Account == oldKey {
+					c.Account = newKey
+				}
+			}
+			renameWhy = "Your login name was changed to " + newUsername + " — sign in with the new name"
+		} else {
+			// A move: every session ends (the agency is part of a session);
+			// phones with a device key connect again without a new QR code.
+			renameKicks = s.takeAccountSessionsLocked(oldKey)
+			renameWhy = "Your account was moved to another agency — connect again"
+		}
+		// A move with a rename: the phones still join under the old name
+		// (their callsign), which another account may have in the new
+		// agency. They are refused there and told the new name (handleJoin);
+		// the admin is warned now.
+		if newAgency != agencyID && !strings.EqualFold(newUsername, username) {
+			if owner := s.callsignOwnerLocked(newAgency, username); owner != "" {
+				moveWarning = fmt.Sprintf("%q is the name of another account in %s: phones of this account that join as %q there are refused and told to use %q.",
+					username, newAgency, username, newUsername)
+			}
+		}
+		// QR codes shown for the old name are void (a QR names the account).
+		for t, et := range s.enrollmentTokens {
+			if !et.IsGuest && et.Username == username && et.AgencyID == agencyID {
+				delete(s.enrollmentTokens, t)
+			}
+		}
+		// Guests this account invited from the app stay tied to it (they
+		// keep counting against it, and are cut off while it is disabled,
+		// identity.go). On a move they stay in their agency and name the
+		// inviter's new one.
+		for _, g := range s.users {
+			if guestInviterKey(g) == oldKey {
+				g.InvitedBy = newUsername
+				g.InvitedByAgency = newAgency
+				if newAgency == g.AgencyID {
+					g.InvitedByAgency = ""
+				}
+			}
+		}
+		// Single sign-on logins of this account keep the name the
+		// provider gives them; they now name the account explicitly, so
+		// its disabled state still covers them (identity.go).
+		for _, a := range s.webAdmins {
+			if a.SSO && s.linkedUserLocked(a) == user {
+				a.PhoneAccount = newKey
+				ssoRelinked = true
+			}
+		}
 		user.Username = newUsername
 		user.AgencyID = newAgency
 		delete(s.users, oldKey)
@@ -1529,13 +1671,20 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		// A grant to key an LMR radio follows a rename within the agency; a
 		// move to another agency drops it (lmr_tx_policy.go).
 		s.renameLMRTxUserLocked(oldKey, newKey, newAgency == agencyID)
+		// Its emergency follows a rename; a move ends it (below).
+		s.renameEmergencyAccountLocked(oldKey, newKey)
 
-		// Re-key web admin if exists
-		if admin, ok := s.webAdmins[oldKey]; ok {
+		// Re-key its dashboard login. A super admin's keeps no agency and
+		// records the phone account's agency instead (its link).
+		if admin != nil {
 			admin.Username = newUsername
-			admin.AgencyID = newAgency
-			delete(s.webAdmins, oldKey)
-			s.webAdmins[newKey] = admin
+			if admin.AgencyID != "" || admin.Role != "super_admin" {
+				admin.AgencyID = newAgency
+			} else {
+				admin.PhoneAccount = newKey
+			}
+			delete(s.webAdmins, adminKey)
+			s.webAdmins[newAdminKey] = admin
 			adminPasswordChanged = true // force the save below
 		}
 	}
@@ -1548,7 +1697,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if adminPasswordChanged {
 		// A password reset, rename or agency move ends the account's
 		// dashboard sessions (they are keyed to the old account/password).
-		s.revokeWebSessionsLocked(oldKey, "")
+		s.revokeWebSessionsLocked(adminKey, "")
+	}
+	if adminPasswordChanged || ssoRelinked {
 		if err := s.saveWebAdmins(); err != nil {
 			log.Printf("Edit user: failed to save web admins for %q: %v", oldKey, err)
 		}
@@ -1562,14 +1713,30 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("User updated: %q -> %q (agency: %s -> %s)", username, newUsername, agencyID, newAgency)
-	s.activityLog.Add("user_updated", newUsername, fmt.Sprintf("Updated user (was: %s in %s)", username, agencyID), newAgency)
+	moved = newAgency != agencyID
+	if newKey != oldKey {
+		kept := 0
+		for _, f := range user.FormerLogins {
+			if f.Name == username && f.AgencyID == agencyID {
+				kept = len(f.Devices)
+			}
+		}
+		s.activityLog.Add("user_renamed", newUsername, fmt.Sprintf("Login %s [%s] renamed to %s [%s] by %s; %d enrolled phone(s) keep signing in with the old name",
+			username, agencyID, newUsername, newAgency, session.Username, kept), newAgency)
+	} else {
+		s.activityLog.Add("user_updated", newUsername, fmt.Sprintf("Updated user (was: %s in %s)", username, agencyID), newAgency)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
+	out := map[string]string{
 		"status":    "ok",
 		"username":  newUsername,
 		"agency_id": newAgency,
-	})
+	}
+	if moveWarning != "" {
+		out["warning"] = moveWarning
+	}
+	json.NewEncoder(w).Encode(out)
 }
 
 // agencyAdminMayManage reports whether an agency admin of agency may delete
@@ -1609,17 +1776,24 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.RemoveUser(agencyID, username); err != nil {
+	guests, err := s.removeUser(agencyID, username)
+	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, errLastSuperAdmin) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
 		return
 	}
 	s.revokeWebSessions(userKey(agencyID, username), "")
+	s.endOrphanEmergencies() // its emergency, and its guests', end
 
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"ok"}`))
+	// guests_removed: the guests it had invited from the app, deleted with
+	// it (identity.go).
+	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "guests_removed": guests})
 }
 
 // handleServerIdentity returns the server's public identity key (secure.go):
@@ -1769,6 +1943,8 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "needs_dashboard_password")
 		case strings.HasPrefix(err.Error(), "password must"):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case strings.Contains(err.Error(), "already exists"):
+			writeJSONError(w, http.StatusConflict, err.Error())
 		default:
 			writeJSONError(w, http.StatusNotFound, err.Error())
 		}
@@ -1898,7 +2074,7 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	}
 	s.mu.Unlock()
 
-	if err := s.saveWebAdmins(); err != nil {
+	if err := s.saveWebAdminsUnlocked(); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte(`{"error":"failed to save"}`))
@@ -1956,6 +2132,10 @@ func (s *Server) handleGetAgencies(w http.ResponseWriter, r *http.Request) {
 			"floor_control":   agency.FloorControl,
 			"queue_when_busy": agency.QueueWhenBusy,
 		})
+		if agency.ExternalID != "" { // identity.go (this route is super admin only)
+			agencies[len(agencies)-1]["external_id"] = agency.ExternalID
+			agencies[len(agencies)-1]["external_source"] = agency.ExternalSource
+		}
 	}
 	json.NewEncoder(w).Encode(agencies)
 }
@@ -2017,9 +2197,10 @@ func (s *Server) handleCreateAgency(w http.ResponseWriter, r *http.Request) {
 		MaxChannels: req.MaxChannels,
 	}
 	s.ensureAgencyChannels(req.ID)
+	err := s.saveAgencies() // under the lock: it iterates s.agencies
 	s.mu.Unlock()
 
-	if err := s.saveAgencies(); err != nil {
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
 		return
@@ -2067,9 +2248,10 @@ func (s *Server) handleUpdateAgency(w http.ResponseWriter, r *http.Request) {
 	if req.MaxChannels > 0 {
 		agency.MaxChannels = req.MaxChannels
 	}
+	err := s.saveAgencies() // under the lock: it iterates s.agencies
 	s.mu.Unlock()
 
-	if err := s.saveAgencies(); err != nil {
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
 		return
@@ -2136,8 +2318,11 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 	s.sendDirWithdrawals(withdrawn)
 	s.gcImages() // its logo, talkgroup and channel images (channel_images.go)
 
+	// The savers iterate server maps: hold s.mu (read) while they run.
+	s.mu.RLock()
 	s.saveAgencies()
 	s.saveWebAdmins()
+	s.mu.RUnlock()
 	if bridgesChanged {
 		if err := s.saveLMRBridges(); err != nil {
 			log.Printf("LMR: failed to save bridges after deleting agency %s: %v", id, err)
@@ -2181,7 +2366,7 @@ func (s *Server) handleCreateAgencyAdmin(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := validateAccountName(req.Username); err != nil {
+	if err := validateNewAccountName(req.Username); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2224,7 +2409,7 @@ func (s *Server) handleCreateAgencyAdmin(w http.ResponseWriter, r *http.Request)
 	}
 	s.mu.Unlock()
 
-	if err := s.saveWebAdmins(); err != nil {
+	if err := s.saveWebAdminsUnlocked(); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
 		return
@@ -2702,6 +2887,8 @@ func (s *Server) handleDispatchSetChannel(w http.ResponseWriter, r *http.Request
 	s.mu.Lock()
 	if client, ok := s.clients[key]; ok {
 		client.Channel = req.Channel
+		s.emergencyMembersChanged()
+		s.countsMarkAll() // consoles set a channel's console flag (channel_counts.go)
 	}
 	s.mu.Unlock()
 
@@ -2767,6 +2954,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	s.mu.Lock()
 	s.clients[key] = virtualClient
 	s.dispatchConns[key] = dc
+	s.emergencyMembersChanged()
+	s.countsMarkAll() // consoles set a channel's console flag (channel_counts.go)
 	s.mu.Unlock()
 	current := func() bool {
 		s.mu.RLock()
@@ -2865,6 +3054,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					if c, ok := s.clients[key]; ok {
 						c.Channel = msg.Channel
 						c.DispatchAllCall = msg.AllCall
+						s.emergencyMembersChanged()
+						s.countsMarkAll()     // the console flag (channel_counts.go)
 						if c.AgencyID == "" { // super admin: which agency's channel
 							if _, known := s.agencies[msg.Agency]; known {
 								c.DispatchTxAgency = msg.Agency
@@ -2929,6 +3120,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					s.mu.Lock()
 					if c, ok := s.clients[key]; ok {
 						setConsoleMonitorLocked(c, mon)
+						s.emergencyMembersChanged()
+						s.countsMarkAll() // the console flag (channel_counts.go)
 					}
 					s.mu.Unlock()
 				}

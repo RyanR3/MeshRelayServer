@@ -52,6 +52,9 @@ type Client struct {
 	// ImagesAware: the client declared HeartbeatFlagImages: it may be sent
 	// image ids in catalog entries and IMAGES_CHANGED (channel_images.go).
 	ImagesAware bool
+	// CountsAware: the client declared HeartbeatFlagCounts: it is sent
+	// CHANNEL_COUNTS (channel_counts.go). Older clients never are.
+	CountsAware bool
 	// lastPing: when the server last sent this low-power client a keepalive.
 	lastPing time.Time
 	// MonitoredChannels: extra channels this client always LISTENS to (mutual-aid
@@ -179,6 +182,11 @@ type Agency struct {
 	// and the LMR bridge its audio is also sent out on ("" = none).
 	EmergencyChannelName string `json:"emergency_channel_name,omitempty"`
 	EmergencyLMRBridge   string `json:"emergency_lmr_bridge,omitempty"`
+
+	// The object this agency corresponds to in an outside identity system
+	// (identity.go): set by a super admin, never sent to phones or TAK.
+	ExternalID     string `json:"external_id,omitempty"`
+	ExternalSource string `json:"external_source,omitempty"`
 }
 
 // Floor modes kept in Server.floorOn (lock-free, read per audio packet).
@@ -224,11 +232,25 @@ type UserAccount struct {
 	// when the account is deleted. Nil for every other account.
 	InvitedBy      string     `json:"invited_by,omitempty"`
 	GuestExpiresAt *time.Time `json:"guest_expires_at,omitempty"`
+	// InvitedByAgency: the inviter's agency, set only once the inviter has
+	// moved out of the guest's agency (empty = the guest's own agency).
+	// While the inviter is disabled, so is the guest (identity.go).
+	InvitedByAgency string `json:"invited_by_agency,omitempty"`
 	// LastLogin: when this account last signed in to PTT (RFC 3339).
 	LastLogin string `json:"last_login,omitempty"`
 	// Devices: per-phone keys issued by enrollment QR codes
 	// (account_security.go). The password above is never replaced by a QR.
 	Devices []*DeviceKey `json:"devices,omitempty"`
+	// Identity (identity.go). ExternalID/ExternalSource: the person this
+	// account corresponds to in an outside identity system (super admin only,
+	// never sent to phones or TAK). FormerLogins: login names the account had
+	// before a rename or move, still accepted for the phones enrolled under
+	// them (device keys only). Disabled: no sign-in by any path while set.
+	// All are written only when used, so v4.13 still reads the file.
+	ExternalID     string           `json:"external_id,omitempty"`
+	ExternalSource string           `json:"external_source,omitempty"`
+	FormerLogins   []*FormerLogin   `json:"former_logins,omitempty"`
+	Disabled       *AccountDisabled `json:"disabled,omitempty"`
 	// MCX Step 2 note: the derived MCX identity (<callsign>@<agency>.<mcptt_domain>)
 	// is NOT stored — it's computed on demand (see userMCXID / GetUsers) and added
 	// to API responses. The plain Username remains the display name + routing key.
@@ -388,57 +410,66 @@ type Server struct {
 	lmrEmergWithheld map[string]time.Time // agency+unit -> emergency already logged as withheld
 	// Secure protocol (secure.go): the server's identity key, live sessions,
 	// and remembered password verifiers.
-	identity          *ecdh.PrivateKey // read through identityKey(); replaced only by setIdentity
-	identityMu        sync.RWMutex
-	identityPath      string // "" = identityKeyFile in the working directory
-	sec               secTable
-	dispatch          packetDispatcher
-	verifierMu        sync.Mutex
-	verifiers         map[string]scramVerifier
-	enrollmentTokens  map[string]*EnrollmentToken // token string -> enrollment token
-	guestEvents       map[string]*GuestEvent      // eventID -> guest event
-	webAdmins         map[string]*WebAdmin        // "agencyID:username" -> admin account (web dashboard)
-	dispatchConns     map[string]*DispatchConn    // "agencyID:username" -> active dispatch WebSocket
-	webSessions       map[string]*WebSession      // session token -> session
-	mutualAidLinks    map[string]*MutualAidLink   // linkID -> link
-	emergMu           sync.Mutex
-	emergCalls        map[string]map[string]*emergencyCall                         // agency -> user -> active emergency (emergency_channel.go)
-	lmrBridges        map[string]*LMRBridge                                        // bridgeID -> LMR/VHF radio bridge
-	dirChannels       map[string]*DirChannel                                       // ID -> shared ("directory") channel (dir_channels.go)
-	dirByNumber       map[int]*DirChannel                                          // number -> shared channel
-	dirRetired        []dirRetired                                                 // numbers of deleted shared channels, never reused
-	dirAreas          map[string]*dirArea                                          // area key -> area map marker (dir_markers.go)
-	dirMarkerMode     string                                                       // "channels" (default), "areas", "both", "off"
-	monIndex          map[int]map[string]struct{}                                  // channel -> client keys monitoring it (monitor_index.go); nil = scan
-	catalog           catalogState                                                 // catalog version and change notices (catalog.go)
-	images            imageStore                                                   // channel images (channel_images.go)
-	relayBursts       relayBurstLog                                                // one log line per talk burst (relay_log.go)
-	mutualAidRequests map[string]*MutualAidRequest                                 // requestID -> agency-to-agency ask
-	zelloBridges      map[string]*ZelloBridge                                      // bridgeID -> Zello Work channel bridge
-	ssrcToUser        map[uint32]string                                            // RTP SSRC -> username (MCX Step 1)
-	ssrcMu            sync.RWMutex                                                 // guards ssrcToUser
-	floor             *FloorController                                             // MCX Step 3 floor control (per channel)
-	floorOn           sync.Map                                                     // agencyID -> floorMode* (lock-free for the audio path)
-	groupMgr          *GroupManager                                                // MCX Step 4 group types / ad-hoc
-	sipGateway        *SipGateway                                                  // MCX Step 5 SIP gateway (nil = disabled)
-	testFloorSink     func(*net.UDPAddr, []byte)                                   // test-only: capture floor packets
-	testRelaySink     func(key string, channel int, user string, audioData []byte) // test-only: capture replayed audio
-	testFloorUserSink func(user string, data []byte)                               // test-only: capture per-user floor packets
-	testZelloSendSink func(b *ZelloBridge, idx int, src *Client, opus []byte)      // test-only: what would be sent to Zello (zellobridge.go)
-	testPacketHook    func(data []byte)                                            // test-only: runs before a plain packet is parsed
-	packetPanics      sync.Map                                                     // packet type -> logged once (recoverPacket)
-	autoFloorMu       sync.Mutex
-	autoFloorLast     map[string]time.Time // gateway username -> last automatic floor request
-	pausedGateways    sync.Map             // userKey of a disabled LMR bridge\'s gateway: relay nothing to it (lock-free, read per packet)
-	mu                sync.RWMutex
-	shutdown          chan struct{}
-	stats             *Stats
-	updateStatus      *UpdateStatus
-	activityLog       *ActivityLog
-	networkTimeSeries *NetworkTimeSeries
-	wsConnCount       int64 // atomic counter for active WebSocket connections
+	identity           *ecdh.PrivateKey // read through identityKey(); replaced only by setIdentity
+	identityMu         sync.RWMutex
+	identityPath       string // "" = identityKeyFile in the working directory
+	sec                secTable
+	dispatch           packetDispatcher
+	verifierMu         sync.Mutex
+	verifiers          map[string]scramVerifier
+	enrollmentTokens   map[string]*EnrollmentToken // token string -> enrollment token
+	guestEvents        map[string]*GuestEvent      // eventID -> guest event
+	webAdmins          map[string]*WebAdmin        // "agencyID:username" -> admin account (web dashboard)
+	dispatchConns      map[string]*DispatchConn    // "agencyID:username" -> active dispatch WebSocket
+	webSessions        map[string]*WebSession      // session token -> session
+	mutualAidLinks     map[string]*MutualAidLink   // linkID -> link
+	emergMu            sync.Mutex
+	emergCalls         map[string]map[string]*emergencyCall                         // agency -> user -> active emergency (emergency_channel.go)
+	xemerg             crossEmergencies                                             // other agencies' recipients of active emergencies (emergency_cross.go)
+	clearRepeats       clearRepeater                                                // emergency clears sent again (emergency_repeat.go)
+	emergencySync      emergencySyncLog                                             // active emergencies sent on sign-in (emergency_sync.go)
+	gwOnSharedLogged   map[string]time.Time                                         // gateway login -> last "on a shared channel" activity entry; under mu
+	authSeq            uint64                                                       // sign-ins so far (authSession.sid); under mu
+	lmrBridges         map[string]*LMRBridge                                        // bridgeID -> LMR/VHF radio bridge
+	dirChannels        map[string]*DirChannel                                       // ID -> shared ("directory") channel (dir_channels.go)
+	dirByNumber        map[int]*DirChannel                                          // number -> shared channel
+	dirByBridge        map[string]*DirChannel                                       // LMR bridge id -> the shared channel it is linked into (lmr_shared_link.go)
+	radioLinks         atomic.Int32                                                 // len(dirByBridge): the audio path skips the link check, lock-free, when 0
+	dirRetired         []dirRetired                                                 // numbers of deleted shared channels, never reused
+	dirAreas           map[string]*dirArea                                          // area key -> area map marker (dir_markers.go)
+	dirMarkerMode      string                                                       // "channels" (default), "areas", "both", "off"
+	monIndex           map[int]map[string]struct{}                                  // channel -> client keys monitoring it (monitor_index.go); nil = scan
+	catalog            catalogState                                                 // catalog version and change notices (catalog.go)
+	images             imageStore                                                   // channel images (channel_images.go)
+	relayBursts        relayBurstLog                                                // one log line per talk burst (relay_log.go)
+	mutualAidRequests  map[string]*MutualAidRequest                                 // requestID -> agency-to-agency ask
+	zelloBridges       map[string]*ZelloBridge                                      // bridgeID -> Zello Work channel bridge
+	ssrcToUser         map[uint32]string                                            // RTP SSRC -> username (MCX Step 1)
+	ssrcMu             sync.RWMutex                                                 // guards ssrcToUser
+	floor              *FloorController                                             // MCX Step 3 floor control (per channel)
+	floorOn            sync.Map                                                     // agencyID -> floorMode* (lock-free for the audio path)
+	groupMgr           *GroupManager                                                // MCX Step 4 group types / ad-hoc
+	sipGateway         *SipGateway                                                  // MCX Step 5 SIP gateway (nil = disabled)
+	testFloorSink      func(*net.UDPAddr, []byte)                                   // test-only: capture floor packets
+	testRelaySink      func(key string, channel int, user string, audioData []byte) // test-only: capture replayed audio
+	testFloorUserSink  func(user string, data []byte)                               // test-only: capture per-user floor packets
+	testZelloSendSink  func(b *ZelloBridge, idx int, src *Client, opus []byte)      // test-only: what would be sent to Zello (zellobridge.go)
+	testPacketHook     func(data []byte)                                            // test-only: runs before a plain packet is parsed
+	testSecAfterVerify func()                                                       // test-only: runs between a secure sign-in's proof check and its re-check (secure.go)
+	packetPanics       sync.Map                                                     // packet type -> logged once (recoverPacket)
+	autoFloorMu        sync.Mutex
+	autoFloorLast      map[string]time.Time // gateway username -> last automatic floor request
+	pausedGateways     sync.Map             // userKey of a disabled LMR bridge\'s gateway: relay nothing to it (lock-free, read per packet)
+	mu                 sync.RWMutex
+	shutdown           chan struct{}
+	stats              *Stats
+	updateStatus       *UpdateStatus
+	activityLog        *ActivityLog
+	networkTimeSeries  *NetworkTimeSeries
+	wsConnCount        int64 // atomic counter for active WebSocket connections
 
 	monTag monitorTagger // RTP numbering for channel-tagged monitor copies (monitor_tag.go)
+	counts countsState   // listener counts for phones that asked (channel_counts.go)
 }
 
 type Stats struct {
@@ -895,6 +926,7 @@ func NewServer(config *Config, configFile string) *Server {
 				s.emergencyTick()
 				s.catalogTick()
 				s.imagesTick()
+				s.countsTick(time.Now())
 			}
 		}
 	}()
@@ -1025,13 +1057,14 @@ func (s *Server) setFloorControl(agencyID string, on bool, queue bool) error {
 	a.FloorControl = on
 	a.QueueWhenBusy = queue
 	mode := a.floorMode()
+	err := s.saveAgencies() // under the lock: it iterates s.agencies
 	s.mu.Unlock()
 	s.floorOn.Store(agencyID, mode)
 	if mode == floorModeOff && s.floor != nil {
 		// Nobody should stay "holder" of a channel that is now open.
 		s.floor.ReleaseAgency(agencyID)
 	}
-	return s.saveAgencies()
+	return err
 }
 
 func (s *Server) StartPTT() error {
@@ -1372,8 +1405,32 @@ func (s *Server) relayDeferred(key string, channelNum int, user string, packet *
 
 // relayAudioData fans one relay-ready audio frame out to everyone who should
 // hear it: the sender's channel, always-listen monitors, ad-hoc group members,
-// mutual-aid partners, bridges and the dispatch console.
+// mutual-aid partners, bridges and the dispatch console. A frame from an LMR
+// bridge's gateway whose bridge is linked into a shared channel is relayed on
+// that shared channel too, each listener once (lmr_shared_link.go).
 func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData []byte) {
+	if s.radioLinks.Load() > 0 && isLMRChannel(client.Channel) {
+		s.mu.RLock()
+		b, d := s.radioRXLinkLocked(client)
+		s.mu.RUnlock()
+		if d != nil {
+			s.relayRadioRX(client, b, d, packet, audioData)
+			return
+		}
+	}
+	s.relayAudioOn(client, packet, audioData, nil)
+}
+
+// relayCtx carries, across the two relays of one radio frame (the bridge's
+// own channel, then the shared channel it is linked into), who already has
+// the frame, so nobody gets it twice. nil for every other frame.
+type relayCtx struct {
+	sentTo   map[string]bool // phone addresses
+	consoles map[string]bool // console connection keys
+}
+
+// relayAudioOn is relayAudioData for one channel. rc: see relayCtx.
+func (s *Server) relayAudioOn(client *Client, packet *AudioPacket, audioData []byte, rc *relayCtx) {
 	// Get client's agency-scoped channel, and the mutual-aid partners'
 	// channels, under s.mu: the channel map and the link list are written by
 	// the dashboard while packets are being relayed.
@@ -1391,6 +1448,14 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 	// (always-listen, an ad-hoc group, a partner's monitor) reaches them
 	// (lmr_tx_policy.go). Empty unless some bridge narrows its transmit policy.
 	blockedGateways := s.lmrBlockedGatewaysLocked(client.AgencyID, s.accountKeyLocked(client))
+	if isDirChannel(client.Channel) && len(s.lmrBridges) > 0 {
+		// A shared channel reaches a radio gateway only as its linked
+		// radio, below, never as a listener (lmr_shared_link.go).
+		blockedGateways = append(blockedGateways, s.gatewayAddrsLocked()...)
+	}
+	// A shared channel with a linked radio that this talker may key
+	// (lmr_shared_link.go): its gateway gets the frame too.
+	radio := s.radioTargetLocked(client)
 	s.mu.RUnlock()
 	if channel == nil {
 		return
@@ -1417,6 +1482,10 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 	// Broadcast audio to all clients in the same channel (except sender).
 	// Track who already received it so monitors aren't double-sent.
 	sentTo := make(map[string]bool)
+	var consolesSent map[string]bool
+	if rc != nil {
+		sentTo, consolesSent = rc.sentTo, rc.consoles
+	}
 	var blocked map[string]bool // nil (reads as false) in the usual case
 	if len(blockedGateways) > 0 {
 		blocked = make(map[string]bool, len(blockedGateways))
@@ -1435,6 +1504,14 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 		}
 	}
 	channel.mu.RUnlock()
+
+	// The linked radio, once, while this talker holds it. Its gateway is
+	// among the blocked above, so this is the only copy it gets.
+	if radio != nil && s.radioKeyed(radio, client.Channel) {
+		s.sendPacket(audioData, radio.addr)
+		sentTo[radio.addr.String()] = true
+		relayCount++
+	}
 
 	// Also relay to clients in this agency who are MONITORING this channel
 	// (always-listen) but aren't tuned to it — so mutual-aid/Zello channels are
@@ -1577,7 +1654,7 @@ func (s *Server) relayAudioData(client *Client, packet *AudioPacket, audioData [
 	// Dispatch consoles tuned to this channel (they decode Opus in the
 	// browser; see dispatch_audio.go). Legacy PCM frames are not sent.
 	if packet.Codec == CodecOpus {
-		s.fanOutToDispatch(client.AgencyID, client.Channel, client.Username, packet.AudioData)
+		s.fanOutToDispatchSkip(client.AgencyID, client.Channel, client.Username, packet.AudioData, consolesSent)
 		s.recordAudio(client.AgencyID, client.Channel, client.Username, packet.AudioData)
 	}
 	s.noteDispatchTalk(client.AgencyID, client.Channel, client.Username)
@@ -1751,6 +1828,16 @@ func (s *Server) handleHeartbeat(packet *HeartbeatPacket, addr *net.UDPAddr) {
 
 	lowPower := packet.Flags&HeartbeatFlagLowPower != 0
 
+	// Listener counts (channel_counts.go): followed after everything else
+	// this heartbeat sends, so a first FULL goes out behind the answer.
+	var countsKey string
+	var countsWas, countsNow bool
+	defer func() {
+		if countsKey != "" {
+			s.countsHeartbeat(countsKey, addr, countsNow, countsWas, lowPower)
+		}
+	}()
+
 	s.mu.Lock()
 	client := s.senderClient(packet.Username, addr)
 	if client == nil {
@@ -1794,6 +1881,11 @@ func (s *Server) handleHeartbeat(packet *HeartbeatPacket, addr *net.UDPAddr) {
 	client.EmergencyAware = packet.Flags&HeartbeatFlagEmergencyChannel != 0
 	client.CatalogAware = packet.Flags&HeartbeatFlagCatalog != 0
 	client.ImagesAware = packet.Flags&HeartbeatFlagImages != 0
+	countsWas, countsNow = client.CountsAware, packet.Flags&HeartbeatFlagCounts != 0
+	client.CountsAware = countsNow
+	if countsWas || countsNow {
+		countsKey = userKey(client.AgencyID, client.Username)
+	}
 	agencyID, chNum, username := client.AgencyID, client.Channel, client.Username
 
 	// Everyone the heartbeat is relayed to, collected under the locks: the
@@ -1898,6 +1990,14 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	// its private messages, was treated as the gateway, and the real device
 	// was then refused for as long as the squatter stayed.
 	if owner := s.callsignOwnerLocked(agencyID, packet.Username); owner != "" && owner != account {
+		content := "The callsign \"" + packet.Username + "\" belongs to another account. Change your callsign (Profile) or sign in with that account."
+		// A phone of an account that was renamed and moved still joins
+		// under its old login name, which another account has in the new
+		// agency (identity.go): say which name is its own now.
+		if u := s.users[account]; u != nil && hadLoginName(u, packet.Username) {
+			content = "The callsign \"" + packet.Username + "\" belongs to another account here. Your login is now \"" +
+				u.Username + "\": change your callsign to " + u.Username + " (Profile)."
+		}
 		s.mu.Unlock()
 		if !s.bridgeGuestGate.note("join#"+addr.String(), time.Now()) {
 			return // already said so a moment ago
@@ -1907,7 +2007,7 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		s.activityLog.Add("join_refused", packet.Username,
 			"Callsign belongs to another account; signed in as "+strings.TrimPrefix(account, agencyID+":"), agencyID)
 		s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: packet.Username,
-			Content:   "The callsign \"" + packet.Username + "\" belongs to another account. Change your callsign (Profile) or sign in with that account.",
+			Content:   content,
 			Timestamp: time.Now().UnixMilli()}), addr)
 		return
 	}
@@ -1943,6 +2043,7 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	}
 	var oldChannel int
 	isChannelSwitch := false
+	gwOnShared := "" // an activity entry: a gateway login on a shared channel
 
 	if exists {
 		// Client is rejoining, possibly switching channels
@@ -1967,6 +2068,7 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		client.Channel = packet.Channel
 		client.AgencyID = agencyID
 		client.Addr = addr
+		s.emergencyMembersChanged()
 		client.LastHeartbeat = time.Now()
 		if account != "" {
 			client.Account = account
@@ -1983,6 +2085,7 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 			ConnectedAt:   time.Now(),
 		}
 		s.clients[ck] = client
+		s.emergencyMembersChanged()
 	}
 
 	// Add client to agency-scoped channel
@@ -2002,13 +2105,45 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		// the phone hears nothing and its audio goes nowhere.
 		channel = s.channels[key]
 	}
-	if channel != nil {
+	if channel != nil && isDirChannel(packet.Channel) && s.isGatewayLogin(client) {
+		// A radio gateway is never a listener of a shared channel: what it
+		// hears keys its radio, and a shared channel reaches a radio only
+		// through a link, under the link's transmit switch and the radio's
+		// one-talker rule (lmr_shared_link.go). It is not put on the
+		// channel's record; its own audio there follows the channel's rules
+		// like any sender's.
+		log.Printf("Client %q [%s] (an LMR gateway login) is on shared channel %d but does not hear it", packet.Username, agencyID, packet.Channel)
+		gwOnShared = s.gatewayOnSharedNoteLocked(client, packet.Channel)
+		channel = nil
+	} else if channel != nil {
 		channel.mu.Lock()
 		channel.Clients[ck] = client
 		channel.mu.Unlock()
 		log.Printf("Client %q [%s] joined channel %d from %s", packet.Username, agencyID, packet.Channel, addr)
 	} else {
 		log.Printf("JOIN warning: channel %s not found for client %q [%s]", key, packet.Username, agencyID)
+	}
+
+	// The first JOIN of a sign-in is sent the agency's active emergencies
+	// (emergency_sync.go); a radio gateway never is.
+	signIn := !isConsoleAddr(addr) && s.newSessionJoinLocked(addr.String()) && !s.isGatewayLogin(client)
+
+	// Listener counts (channel_counts.go): the channels left and joined, and
+	// this phone's own list; a gateway coming or going can change any radio
+	// flag. A subscribed phone's new sign-in gets a FULL below.
+	countsFull := signIn && client.CountsAware
+	// Any other JOIN of a subscribed phone: its own counts at once.
+	countsJoin := !countsFull && client.CountsAware && !isConsoleAddr(addr)
+	if s.counts.n.Load() > 0 {
+		if exists {
+			s.countsMark(oldChannel, packet.Channel)
+		} else {
+			s.countsMark(packet.Channel)
+		}
+		s.countsTouch(ck)
+		if s.isGatewayLogin(client) {
+			s.countsMarkAll()
+		}
 	}
 
 	// The agency's channel count and names (phones lock and show these).
@@ -2032,6 +2167,9 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	s.mu.Unlock()
 
 	// Log activity events outside the lock
+	if gwOnShared != "" {
+		s.activityLog.Add("gateway_on_shared", packet.Username, gwOnShared, agencyID)
+	}
 	if !exists {
 		s.activityLog.Add("client_connect", packet.Username, fmt.Sprintf("Joined channel %d", packet.Channel), agencyID)
 	} else if isChannelSwitch {
@@ -2044,6 +2182,14 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		log.Printf("%s", p.desc)
 	}
 	s.deliverPending(agencyID, packet.Username, addr)
+	if signIn {
+		s.sendActiveEmergenciesOnSignIn(agencyID, packet.Username, addr)
+	}
+	if countsFull {
+		s.countsSignIn(ck)
+	} else if countsJoin {
+		s.countsJoined(ck)
+	}
 
 	// MCX Step 3: if floor control is on and the floor is taken on the joined
 	// channel, tell the joining client so its UI reflects the current holder.
@@ -2302,6 +2448,11 @@ func (s *Server) sendPacket(data []byte, addr *net.UDPAddr) {
 		}
 	}
 	s.sendRaw(data, addr)
+	// A low-power phone's waiting listener counts ride along with whatever
+	// is sent to it anyway (channel_counts.go). One atomic load otherwise.
+	if addr != nil && s.counts.lpN.Load() > 0 {
+		s.countsPiggyback(addr)
+	}
 }
 
 // sendRaw writes bytes to an address as they are (handshake packets, and
@@ -2871,15 +3022,10 @@ func (s *Server) handleAuthRequest(packet *AuthRequestPacket, addr *net.UDPAddr)
 	// no agency; the same username can exist in several agencies). Each
 	// candidate is checked against ITS OWN password and enrollment tokens, so
 	// the agency is decided by the credential, never by map order.
-	var candidates []*UserAccount
-	if packet.AgencyID != "" {
-		if u := s.users[userKey(packet.AgencyID, packet.Username)]; u != nil {
-			candidates = append(candidates, u)
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = s.findUsersByUsername(packet.Username)
-	}
+	//
+	// A name the account had before a rename resolves to it for the device
+	// keys enrolled under that name only (identity.go).
+	candidates := s.signInCandidatesLocked(packet.AgencyID, packet.Username)
 
 	// Wrong-password limits (ratelimit.go). They count against the address,
 	// and against the account(s) this request RESOLVES to — never the agency
@@ -2888,7 +3034,7 @@ func (s *Server) handleAuthRequest(packet *AuthRequestPacket, addr *net.UDPAddr)
 	ip := addr.IP.String()
 	var accts []string
 	for _, c := range candidates {
-		accts = append(accts, strings.ToLower(userKey(c.AgencyID, c.Username)))
+		accts = append(accts, strings.ToLower(userKey(c.user.AgencyID, c.user.Username)))
 	}
 	if len(accts) == 0 {
 		accts = []string{"?:" + strings.ToLower(strings.TrimSpace(packet.Username))}
@@ -2923,22 +3069,29 @@ func (s *Server) handleAuthRequest(packet *AuthRequestPacket, addr *net.UDPAddr)
 		user            *UserAccount
 		usedEnrollToken string
 		deviceID        string
+		former          bool
 		authOk          bool
 		nonce           [32]byte
 	)
 	for _, n := range challengeNonces(addr.String(), time.Now()) {
-		if user, usedEnrollToken, deviceID, authOk = s.matchCredential(candidates, n, packet.PasswordHash, addr); authOk {
+		if user, usedEnrollToken, deviceID, former, authOk = s.matchCredential(candidates, n, packet.PasswordHash, addr); authOk {
 			nonce = n
 			break
 		}
-	}
-	if user == nil {
-		user = candidates[0] // for the log line only
 	}
 
 	if !authOk {
 		log.Printf("Auth failed: wrong password for user %q from %s", packet.Username, addr)
 		authFailed()
+		return
+	}
+	if s.userDisabledLocked(user) {
+		// The right credential for a disabled account (or a guest whose
+		// inviter is disabled): the same answer as a wrong password, but not
+		// counted as one (identity.go, secure.go).
+		s.logDisabledSignInLocked(user, packet.Username, addr, false)
+		resp := SerializeAuthResponse(&AuthResponsePacket{Success: false, Message: "Invalid username or password"})
+		s.sendNoLarger(wireLenAuthReq(packet), resp, addr)
 		return
 	}
 	s.pttAuthLimit.succeeded(ip, strings.ToLower(userKey(user.AgencyID, user.Username)))
@@ -2948,6 +3101,7 @@ func (s *Server) handleAuthRequest(packet *AuthRequestPacket, addr *net.UDPAddr)
 		s.sendNoLarger(wireLenAuthReq(packet), SerializeAuthResponse(&AuthResponsePacket{Success: false, Message: "Server error — try again"}), addr)
 		return
 	}
+	msg += s.afterDeviceSignInLocked(user, packet.AgencyID, deviceID, former)
 	// The address now speaks the old protocol: any secure session it had is over.
 	s.secDropAddr(addr.String())
 	resp := SerializeAuthResponse(&AuthResponsePacket{Success: true, Message: msg})
@@ -3040,7 +3194,7 @@ func (s *Server) completeSignInLocked(user *UserAccount, usedEnrollToken, device
 // username AND same agency. Matching on username alone let agency A's QR
 // code log in as (and rebind the password of) a same-named user in agency B.
 // Caller holds s.mu.
-func (s *Server) matchCredential(candidates []*UserAccount, nonce [32]byte, clientHmac string, addr *net.UDPAddr) (user *UserAccount, token, deviceID string, ok bool) {
+func (s *Server) matchCredential(candidates []signInCand, nonce [32]byte, clientHmac string, addr *net.UDPAddr) (user *UserAccount, token, deviceID string, former, ok bool) {
 	matches := func(hash string) bool {
 		if hash == "" {
 			return false
@@ -3048,18 +3202,24 @@ func (s *Server) matchCredential(candidates []*UserAccount, nonce [32]byte, clie
 		expected := computeHmacSha256([]byte(hash), nonce[:])
 		return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(expected)), []byte(clientHmac)) == 1
 	}
-	for _, u := range candidates {
-		if matches(u.PasswordHash) {
-			return u, "", "", true
+	for _, c := range candidates {
+		u := c.user
+		// Through a former login: only the device keys enrolled under it.
+		if c.through == nil && matches(u.PasswordHash) {
+			return u, "", "", false, true
 		}
 		for _, d := range u.Devices {
-			if matches(d.Hash) {
-				return u, "", d.ID, true
+			if (c.through == nil || c.through[d.ID]) && matches(d.Hash) {
+				return u, "", d.ID, c.through != nil, true
 			}
 		}
 	}
 	now := time.Now()
-	for _, u := range candidates {
+	for _, c := range candidates {
+		u := c.user
+		if c.through != nil {
+			continue // never a QR token through a former login
+		}
 		for t, et := range s.enrollmentTokens {
 			if et.Username != u.Username || et.AgencyID != u.AgencyID || !enrollTokenUsable(et, addr, now) {
 				continue
@@ -3067,11 +3227,11 @@ func (s *Server) matchCredential(candidates []*UserAccount, nonce [32]byte, clie
 			// The client used the enrollment token as a password:
 			// client computes SHA256(token), then HMAC(SHA256(token), nonce)
 			if matches(hashPassword(et.Token)) {
-				return u, t, "", true
+				return u, t, "", false, true
 			}
 		}
 	}
-	return nil, "", "", false
+	return nil, "", "", false, false
 }
 
 // findUsersByUsername returns every account with this username, in a stable
@@ -3188,7 +3348,16 @@ func (s *Server) loadUsers() {
 
 	for _, user := range users {
 		key := userKey(user.AgencyID, user.Username)
+		pruneFormerLogins(user) // only logins a phone can still use (identity.go)
 		s.users[key] = user
+	}
+	// A guest whose inviter no longer exists (left by an older version) is
+	// removed before anyone can be given the inviter's name (identity.go).
+	if _, orphans := s.removeOrphanGuestsLocked(); len(orphans) > 0 {
+		log.Printf("Removed %d guest(s) whose inviter no longer exists: %s", len(orphans), strings.Join(orphans, ", "))
+		if err := s.saveUsers(); err != nil {
+			log.Printf("Failed to save users: %v", err)
+		}
 	}
 	log.Printf("Loaded %d user accounts", len(s.users))
 }
@@ -3211,6 +3380,14 @@ func (s *Server) saveUsersUnlocked() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.saveUsers()
+}
+
+// saveWebAdminsUnlocked is saveWebAdmins for callers that do NOT hold s.mu
+// (it iterates s.webAdmins, so it needs the lock, read at least).
+func (s *Server) saveWebAdminsUnlocked() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.saveWebAdmins()
 }
 
 func hashPassword(password string) string {
@@ -3254,6 +3431,12 @@ func (s *Server) updatePasswordLocked(agencyID, username, password string) ([]ex
 	key := userKey(agencyID, username)
 	user, userExists := s.users[key]
 	admin, adminExists := s.webAdmins[key]
+	if userExists {
+		// A super admin's dashboard login has no agency (identity.go).
+		if _, a := s.dashboardLoginLocked(user); a != nil {
+			admin, adminExists = a, true
+		}
+	}
 
 	// An account can exist in either store, or both: a PTT user has a
 	// users.json entry, a dashboard login has a web_admins.json entry, and an
@@ -3307,6 +3490,9 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 	}
 
 	oldRole := user.Role
+	// Its dashboard login, found before the role changes: at this key, or a
+	// super admin's with no agency (":name" once reloaded, identity.go).
+	loginKey, login := s.dashboardLoginLocked(user)
 	user.Role = newRole
 
 	// Handle web admin entry changes.
@@ -3325,10 +3511,30 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 		if newRole == "super_admin" {
 			webRole = "super_admin"
 			webAgency = ""
+			if s.superAdminLoginTakenLocked(username, user) {
+				user.Role = oldRole
+				return fmt.Errorf("a super admin dashboard login named %s already exists", username)
+			}
 		}
-		if existing, ok := s.webAdmins[key]; ok {
+		// Where the login belongs: a super admin's has no agency (":name",
+		// as web_admins.json is loaded), an agency admin's is this key.
+		wantKey := userKey(webAgency, username)
+		ek, existing := loginKey, login
+		if existing == nil && s.webAdmins[key] != nil {
+			ek, existing = key, s.webAdmins[key] // a single sign-on login at this key, as before
+		}
+		if existing != nil {
 			existing.Role = webRole
 			existing.AgencyID = webAgency
+			existing.PhoneAccount = ""
+			if newRole == "super_admin" {
+				existing.PhoneAccount = key
+			}
+			if ek != wantKey && !existing.SSO {
+				delete(s.webAdmins, ek)
+				s.webAdmins[wantKey] = existing
+				s.revokeWebSessionsLocked(ek, "")
+			}
 		} else {
 			// First dashboard login for this account. Never copy the PTT
 			// hash: it may be an old QR token, and the dashboard password
@@ -3350,18 +3556,29 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 				user.Role = oldRole
 				return err
 			}
-			s.webAdmins[key] = &WebAdmin{
+			na := &WebAdmin{
 				Username:           username,
 				PasswordHash:       bh,
 				Role:               webRole,
 				AgencyID:           webAgency,
 				MustChangePassword: false,
 			}
+			if newRole == "super_admin" {
+				na.PhoneAccount = key
+			}
+			s.webAdmins[wantKey] = na
 		}
 		s.saveWebAdmins()
 	} else if oldRole == "admin" || oldRole == "super_admin" {
-		// Downgraded from admin/super_admin to user — remove web admin
-		delete(s.webAdmins, key)
+		// Downgraded from admin/super_admin to user — remove web admin.
+		// A super admin's is found through its link: after a restart it is
+		// keyed ":name", not at this key (identity.go).
+		if login != nil {
+			delete(s.webAdmins, loginKey)
+			s.revokeWebSessionsLocked(loginKey, "")
+		} else {
+			delete(s.webAdmins, key)
+		}
 		s.saveWebAdmins()
 	}
 
@@ -3374,19 +3591,27 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 }
 
 func (s *Server) RemoveUser(agencyID, username string) error {
+	_, err := s.removeUser(agencyID, username)
+	return err
+}
+
+// removeUser is RemoveUser that also returns how many guests the account
+// had invited from the app (deleted with it).
+func (s *Server) removeUser(agencyID, username string) (int, error) {
 	s.mu.Lock()
-	kicks, err := s.removeUserLocked(agencyID, username)
+	kicks, guests, err := s.removeUserLocked(agencyID, username)
 	s.mu.Unlock()
 	if len(kicks) > 0 {
 		log.Printf("Removed user %q [%s]: ended %d live session(s)", username, agencyID, len(kicks))
 		s.finishSessionKicks(kicks, "Your account was removed")
 	}
-	return err
+	return len(guests), err
 }
 
-// removeUserLocked deletes the account and takes its live sessions off the
-// server. Caller holds s.mu; the kicks are finished after unlocking.
-func (s *Server) removeUserLocked(agencyID, username string) ([]expiredGuestKick, error) {
+// removeUserLocked deletes the account (and the guests it invited from the
+// app) and takes their live sessions off the server. Caller holds s.mu; the
+// kicks are finished after unlocking.
+func (s *Server) removeUserLocked(agencyID, username string) ([]expiredGuestKick, []string, error) {
 	key := userKey(agencyID, username)
 	user, exists := s.users[key]
 
@@ -3396,18 +3621,28 @@ func (s *Server) removeUserLocked(agencyID, username string) ([]expiredGuestKick
 		if adminExists && admin.Role == "dispatch" {
 			delete(s.webAdmins, key)
 			if err := s.saveWebAdmins(); err != nil {
-				return nil, fmt.Errorf("failed to remove dispatch user: %w", err)
+				return nil, nil, fmt.Errorf("failed to remove dispatch user: %w", err)
 			}
 			log.Printf("Removed dispatch user: %q [%s]", username, agencyID)
 			s.activityLog.Add("dispatch_user_deleted", username, fmt.Sprintf("Removed from agency %s", agencyID), agencyID)
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("user %s not found", username)
+		return nil, nil, fmt.Errorf("user %s not found", username)
 	}
 
-	// If user had admin/super_admin role, also remove web admin entry
+	// If user had admin/super_admin role, also remove web admin entry: at
+	// this key, or a super admin's linked login with no agency (keyed
+	// ":name" once web_admins.json is reloaded, identity.go).
 	if user.Role == "admin" || user.Role == "super_admin" {
+		loginKey, login := s.dashboardLoginLocked(user)
+		if login != nil && login.Role == "super_admin" && s.activeSuperAdminsLocked(loginKey, user) == 0 {
+			return nil, nil, errLastSuperAdmin
+		}
 		delete(s.webAdmins, key)
+		if login != nil {
+			delete(s.webAdmins, loginKey)
+			s.revokeWebSessionsLocked(loginKey, "")
+		}
 		if err := s.saveWebAdmins(); err != nil {
 			log.Printf("Warning: failed to remove web admin for %q: %v", username, err)
 		}
@@ -3415,23 +3650,46 @@ func (s *Server) removeUserLocked(agencyID, username string) ([]expiredGuestKick
 
 	delete(s.users, key)
 	// A new account later made under this name must not inherit a grant to
-	// key an LMR radio (lmr_tx_policy.go).
+	// key an LMR radio (lmr_tx_policy.go), nor a dashboard login's link to
+	// this account (identity.go).
 	s.dropLMRTxUserLocked(key)
-
-	kicks := s.takeAccountSessionsLocked(key)
-
-	if err := s.saveUsers(); err != nil {
-		return kicks, err
+	if s.unlinkPhoneAccountLocked(key) {
+		if err := s.saveWebAdmins(); err != nil {
+			log.Printf("Warning: failed to save web admins for %q: %v", username, err)
+		}
 	}
 
-	log.Printf("Removed user account: %q [%s]", username, agencyID)
-	s.activityLog.Add("user_deleted", username, fmt.Sprintf("Removed from agency %s", agencyID), agencyID)
-	return kicks, nil
+	kicks := s.takeAccountSessionsLocked(key)
+	// The guests it invited from the app go with it (identity.go): a guest
+	// with nobody responsible for it must not exist, and a new account
+	// later given this name must not become their inviter. Their unused
+	// invites are cancelled the same way.
+	guestKicks, guests := s.removeOrphanGuestsLocked()
+	kicks = append(kicks, guestKicks...)
+
+	if err := s.saveUsers(); err != nil {
+		return kicks, guests, err
+	}
+
+	detail := fmt.Sprintf("Removed from agency %s", agencyID)
+	if len(guests) > 0 {
+		detail += fmt.Sprintf("; %d guest(s) it invited removed (%s)", len(guests), strings.Join(guests, ", "))
+	}
+	log.Printf("Removed user account: %q [%s]; %d invited guest(s) removed", username, agencyID, len(guests))
+	s.activityLog.Add("user_deleted", username, detail, agencyID)
+	return kicks, guests, nil
 }
 
-func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername string) []map[string]interface{} {
+func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername, callerKey string) []map[string]interface{} {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	// The caller's own phone account ("self" below): the one its dashboard
+	// login belongs to (identity.go), not every account of that username.
+	var callerUser *UserAccount
+	if a := s.webAdmins[callerKey]; a != nil {
+		callerUser = s.linkedUserLocked(a)
+	}
 
 	users := make([]map[string]interface{}, 0, len(s.users)+4)
 
@@ -3443,6 +3701,22 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 		if c.Addr != nil {
 			if k := s.authAccounts[c.Addr.String()]; k != "" {
 				online[k] = true
+			}
+		}
+	}
+	// Unexpired guests each account invited from the app (identity.go: they
+	// are cut off while it is disabled; the Disable dialog says how many).
+	guestsOf := map[string]*[2]int{}
+	now := time.Now()
+	for _, user := range s.users {
+		if k := guestInviterKey(user); k != "" && now.Before(*user.GuestExpiresAt) {
+			if guestsOf[k] == nil {
+				guestsOf[k] = &[2]int{}
+			}
+			if guestNeverUsed(user) {
+				guestsOf[k][1]++
+			} else {
+				guestsOf[k][0]++
 			}
 		}
 	}
@@ -3489,10 +3763,26 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 			// Phones enrolled by QR (account_security.go), no secrets.
 			"devices": deviceSummary(user),
 		})
+		u := users[len(users)-1]
 		if user.GuestExpiresAt != nil {
-			u := users[len(users)-1]
 			u["invited_by"] = user.InvitedBy
 			u["guest_expires_at"] = user.GuestExpiresAt.Format(time.RFC3339)
+		}
+		// Identity (identity.go): disabled state, former login names kept
+		// for enrolled phones, the outside-directory link (read-only to an
+		// agency admin), and whether it is an LMR bridge's gateway login.
+		disabledSummary(u, user.Disabled)
+		u["self"] = callerUser == user
+		s.guestCascadeSummaryLocked(u, user, guestsOf)
+		if len(user.FormerLogins) > 0 {
+			u["former_logins"] = formerLoginSummary(user)
+		}
+		if user.ExternalID != "" {
+			u["external_id"] = user.ExternalID
+			u["external_source"] = user.ExternalSource
+		}
+		if b := s.lmrBridgeByUsername(user.AgencyID, user.Username); b != nil {
+			u["lmr_gateway"] = b.displayName()
 		}
 	}
 
@@ -3515,6 +3805,8 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 			"created_at": "",
 			"mcx_id":     userMCXID(admin.Username, admin.AgencyID, s.config.McpttDomain),
 		})
+		disabledSummary(users[len(users)-1], admin.Disabled)
+		users[len(users)-1]["self"] = userKey(admin.AgencyID, admin.Username) == callerKey
 	}
 
 	return users
@@ -3532,6 +3824,15 @@ type WebAdmin struct {
 	// Subject is the provider's stable id for the person.
 	SSO     bool   `json:"sso,omitempty"`
 	Subject string `json:"sso_subject,omitempty"`
+	// Disabled (identity.go): set on a dashboard-only (dispatch) login. An
+	// account with a phone account too is disabled on the UserAccount.
+	Disabled *AccountDisabled `json:"disabled,omitempty"`
+	// PhoneAccount (identity.go): the phone account (users key) this login
+	// belongs to when that is not the account at the login's own key: a
+	// super admin's login (it has no agency), and a single sign-on login
+	// whose phone account was renamed or moved here, or whose key the
+	// provider changed. Empty for every other login.
+	PhoneAccount string `json:"phone_account,omitempty"`
 }
 
 func (s *Server) loadWebAdmins() {
@@ -3676,6 +3977,7 @@ func (s *Server) loadStores() {
 	s.loadAgencies()
 	s.loadUsers()
 	s.loadWebAdmins()
+	s.linkSuperAdminLoginsLocked() // identity.go: older files lack the link
 	s.loadMutualAid()
 	s.loadLMRBridges()
 	s.loadDirChannels()
@@ -3769,6 +4071,14 @@ func (s *Server) AddUser(username, name, password, agencyID, role string) (strin
 	if _, exists := s.users[key]; exists {
 		return "", fmt.Errorf("user %s already exists in agency %s", username, agencyID)
 	}
+	if s.formerLoginOwnerLocked(agencyID, username, nil) != nil {
+		// Kept for the phones of an account that was renamed (identity.go).
+		return "", fmt.Errorf("user %s already exists in agency %s (a former login name of another account)", username, agencyID)
+	}
+	if role == "super_admin" && s.superAdminLoginTakenLocked(username, nil) {
+		// Its dashboard login has no agency: keyed ":name" (identity.go).
+		return "", fmt.Errorf("a super admin dashboard login named %s already exists", username)
+	}
 
 	if _, exists := s.agencies[agencyID]; !exists {
 		return "", fmt.Errorf("agency %s not found", agencyID)
@@ -3805,11 +4115,13 @@ func (s *Server) AddUser(username, name, password, agencyID, role string) (strin
 			log.Printf("Warning: failed to save web admin for %q: %v", username, err)
 		}
 	} else if role == "super_admin" {
-		s.webAdmins[key] = &WebAdmin{
+		// Keyed with no agency, as web_admins.json is loaded (identity.go).
+		s.webAdmins[userKey("", username)] = &WebAdmin{
 			Username:           username,
 			PasswordHash:       hashPassword(password),
 			Role:               "super_admin",
 			MustChangePassword: false,
+			PhoneAccount:       key, // its phone account (identity.go)
 		}
 		if err := s.saveWebAdmins(); err != nil {
 			log.Printf("Warning: failed to save web admin for %q: %v", username, err)
@@ -4583,6 +4895,7 @@ func (s *Server) gatewayPaused(c *Client) bool {
 // refreshPausedGateways rebuilds the paused set from the bridge list. Caller
 // holds s.mu (read or write).
 func (s *Server) refreshPausedGateways() {
+	s.countsMarkAll() // a paused gateway is no radio (channel_counts.go)
 	s.pausedGateways.Range(func(k, _ interface{}) bool { s.pausedGateways.Delete(k); return true })
 	for _, b := range s.lmrBridges {
 		if !b.Enabled && b.Username != "" {

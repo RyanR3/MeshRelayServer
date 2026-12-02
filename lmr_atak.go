@@ -384,17 +384,33 @@ func (s *Server) lmrDesiredMarkers() map[string]map[string]lmrMarker {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := map[string]map[string]lmrMarker{}
+	var pl *dirMapPlan
 	for _, b := range s.lmrBridges {
 		if !b.atakMarkerOn() {
 			continue
 		}
 		m := lmrMarker{BridgeID: b.ID, Channel: b.Channel, Name: b.displayName(), Lat: *b.Lat, Lon: *b.Lon}
+		// A bridge linked into a shared channel whose own marker is shown
+		// at the same place: that marker stands for the radio where it is
+		// published (lmr_shared_link.go), unless the owner keeps both.
+		var covered map[string]bool
+		masterCovered := false
+		if s.linkedDirOfLocked(b) != nil {
+			if pl == nil {
+				p := s.dirMapPlanLocked()
+				pl = &p
+			}
+			covered, masterCovered = s.radioMarkerCoveredLocked(b, *pl, viaMaster)
+		}
 		for _, a := range s.lmrBridgeAgenciesLocked(b) { // listed, or every agency (share-all)
+			if covered[a] {
+				continue
+			}
 			if out[a] == nil {
 				out[a] = map[string]lmrMarker{}
 			}
 			out[a][b.ID] = m
-			if viaMaster[a] {
+			if viaMaster[a] && !masterCovered {
 				if out[takMasterTarget] == nil {
 					out[takMasterTarget] = map[string]lmrMarker{}
 				}

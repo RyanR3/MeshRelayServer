@@ -163,6 +163,14 @@ func (s *Server) buildExport(scope string, withIdentity bool, by string) (*expor
 				dc := *d
 				cp.Devices = append(cp.Devices, &dc)
 			}
+			// Former logins (and the disabled state, external ID) go with
+			// the account: its phones keep signing in on the new server.
+			cp.FormerLogins = nil
+			for _, f := range u.FormerLogins {
+				fc := *f
+				fc.Devices = append([]string(nil), f.Devices...)
+				cp.FormerLogins = append(cp.FormerLogins, &fc)
+			}
 			p.Users = append(p.Users, &cp)
 		}
 	}
@@ -405,6 +413,10 @@ func checkImportAgency(a *Agency) (*Agency, error) {
 		cp.MaxChannels = MaxAgencyTalkgroups
 	}
 	cp.EmergencyLMRBridge = "" // LMR bridges are not part of the move
+	cp.ExternalSource, cp.ExternalID = normalizeExternalRef(a.ExternalSource, a.ExternalID)
+	if err := validateExternalRef(cp.ExternalSource, cp.ExternalID); err != nil {
+		return nil, err
+	}
 	return &cp, nil
 }
 
@@ -434,6 +446,9 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	}
 	if u.InvitedBy != "" && !validFreeText(u.InvitedBy, 200) {
 		return nil, errors.New("invited-by is not valid")
+	}
+	if u.InvitedByAgency != "" && validateAgencyID(u.InvitedByAgency) != nil {
+		return nil, errors.New("invited-by agency is not valid")
 	}
 	if len(u.Devices) > migrationMaxDevice {
 		return nil, errors.New("too many phone keys")
@@ -470,6 +485,40 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	if u.PasswordHash == "" && len(cp.Devices) == 0 {
 		return nil, errors.New("the account has no password and no phone key")
 	}
+	// Identity (identity.go).
+	cp.ExternalSource, cp.ExternalID = normalizeExternalRef(u.ExternalSource, u.ExternalID)
+	if err := validateExternalRef(cp.ExternalSource, cp.ExternalID); err != nil {
+		return nil, err
+	}
+	if u.Disabled != nil {
+		d := *u.Disabled
+		if !validTime(d.At) || !validFreeText(d.Reason, maxDisableReason) || !validFreeText(d.By, 200) || !validFreeText(d.ByAgency, 200) {
+			return nil, errors.New("the disabled record is not valid")
+		}
+		cp.Disabled = &d
+	}
+	if len(u.FormerLogins) > maxFormerLogins {
+		return nil, errors.New("too many former login names")
+	}
+	cp.FormerLogins = nil
+	for _, f := range u.FormerLogins {
+		if f == nil || validateAccountName(f.Name) != nil || validateAgencyID(f.AgencyID) != nil ||
+			!validFreeText(f.ChangedBy, 200) || len(f.Devices) > migrationMaxDevice {
+			return nil, errors.New("a former login name is not valid")
+		}
+		fc := *f
+		fc.Devices = nil
+		for _, id := range f.Devices {
+			if seen[id] && !containsString(fc.Devices, id) {
+				fc.Devices = append(fc.Devices, id)
+			}
+		}
+		if !validTime(fc.ChangedAt) {
+			fc.ChangedAt = ""
+		}
+		cp.FormerLogins = append(cp.FormerLogins, &fc)
+	}
+	pruneFormerLogins(&cp)
 	return &cp, nil
 }
 
@@ -504,6 +553,21 @@ func checkImportWebAdmin(w *WebAdmin) (*WebAdmin, error) {
 		return nil, errors.New("single sign-on subject is not valid")
 	}
 	cp := *w
+	// The disabled state (identity.go) is kept only where it can be
+	// managed: on a dispatch-only login. Any other login's state lives on
+	// its phone account, so a record here could never be cleared.
+	cp.Disabled = nil
+	if w.Disabled != nil && w.Role == "dispatch" {
+		d := *w.Disabled
+		if !validTime(d.At) || !validFreeText(d.Reason, maxDisableReason) || !validFreeText(d.By, 200) || !validFreeText(d.ByAgency, 200) {
+			return nil, errors.New("the disabled record is not valid")
+		}
+		cp.Disabled = &d
+	}
+	// The phone-account link (identity.go); agencyHere maps its agency.
+	if ag, name, ok := strings.Cut(w.PhoneAccount, ":"); !ok || validateAgencyID(ag) != nil || validateAccountName(name) != nil {
+		cp.PhoneAccount = ""
+	}
 	return &cp, nil
 }
 
@@ -580,6 +644,7 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 		willExist[strings.ToLower(id)] = true
 	}
 	seenAg := map[string]bool{}
+	seenAgExt := map[string]bool{}
 	for _, raw := range p.Agencies {
 		it := &planItem{Kind: "agency"}
 		if raw != nil {
@@ -598,8 +663,18 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 		case !opt.CreateAgencies:
 			seenAg[strings.ToLower(a.ID)] = true
 			skip(it, "not on this server (creating agencies is off)")
+		case a.ExternalID != "" && s.agencyByExternalIDLocked(a.ExternalSource, a.ExternalID) != nil:
+			seenAg[strings.ToLower(a.ID)] = true
+			skip(it, "its external ID "+a.ExternalSource+"/"+a.ExternalID+" already belongs to agency "+
+				s.agencyByExternalIDLocked(a.ExternalSource, a.ExternalID).ID+" here")
+		case a.ExternalID != "" && seenAgExt[a.ExternalSource+"\x00"+a.ExternalID]:
+			seenAg[strings.ToLower(a.ID)] = true
+			skip(it, "its external ID is listed twice in the file")
 		default:
 			seenAg[strings.ToLower(a.ID)] = true
+			if a.ExternalID != "" {
+				seenAgExt[a.ExternalSource+"\x00"+a.ExternalID] = true
+			}
 			it.Action, it.agency, it.key = "create", a, a.ID
 			willExist[strings.ToLower(a.ID)] = true
 			add(it)
@@ -617,8 +692,30 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 		return ""
 	}
 
+	// The importer's own phone account (identity.go: a super admin's
+	// dashboard key is ":name", its phone account's "agency:name").
+	var importerUser *UserAccount
+	if a := s.webAdmins[importer]; a != nil {
+		importerUser = s.linkedUserLocked(a)
+	}
+
 	// Phone accounts (users.json).
 	seenUser := map[string]bool{}
+	seenUserExt := map[string]bool{}
+	// Login names the file's accounts have now, and former login names
+	// already planned (identity.go): a former login never takes a name an
+	// account in the file or on this server uses.
+	fileCurrent := map[string]bool{}
+	for _, raw := range p.Users {
+		if raw != nil {
+			ag := agencyHere(raw.AgencyID)
+			if ag == "" {
+				ag = raw.AgencyID
+			}
+			fileCurrent[strings.ToLower(userKey(ag, raw.Username))] = true
+		}
+	}
+	fileFormer := map[string]bool{}
 	for _, raw := range p.Users {
 		it := &planItem{Kind: "user"}
 		if raw != nil {
@@ -636,6 +733,16 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 			continue
 		}
 		u.AgencyID = ag
+		// A guest whose inviter moved names the inviter's agency: the same
+		// agency here (identity.go: the guest follows its inviter's state).
+		if u.InvitedByAgency != "" {
+			if ia := agencyHere(u.InvitedByAgency); ia != "" {
+				u.InvitedByAgency = ia
+			}
+			if u.InvitedByAgency == ag {
+				u.InvitedByAgency = ""
+			}
+		}
 		key := userKey(ag, u.Username)
 		lk := strings.ToLower(key)
 		switch {
@@ -648,7 +755,8 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 		case u.GuestExpiresAt != nil && !opt.IncludeGuests:
 			skip(it, "guest account (import guests is off)")
 			continue
-		case strings.EqualFold(key, importer):
+		case strings.EqualFold(key, importer),
+			importerUser != nil && s.users[findKeyFold(s.users, key)] == importerUser:
 			skip(it, "your own account is never changed by an import")
 			continue
 		}
@@ -664,7 +772,75 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 		} else {
 			it.Action = "new"
 		}
+		replacing := s.users[it.oldKey] // nil for a new account
+		if u.ExternalID != "" {
+			ek := u.ExternalSource + "\x00" + u.ExternalID
+			if o := s.userByExternalIDLocked(u.ExternalSource, u.ExternalID); o != nil && o != replacing {
+				skip(it, "its external ID "+u.ExternalSource+"/"+u.ExternalID+" already belongs to "+o.Username+" ["+o.AgencyID+"] here")
+				continue
+			}
+			if seenUserExt[ek] {
+				skip(it, "its external ID is listed twice in the file")
+				continue
+			}
+			seenUserExt[ek] = true
+		}
+		if s.formerLoginOwnerLocked(ag, u.Username, replacing) != nil {
+			skip(it, "that name is kept here as a former login name of another account (release it first)")
+			continue
+		}
+		// Its former login names: one that is a name in use here or in the
+		// file is not kept (the phones still using it need a new QR code).
+		var keptFormer []*FormerLogin
+		dropped := 0
+		for _, f := range u.FormerLogins {
+			fa := agencyHere(f.AgencyID)
+			if fa == "" {
+				fa = f.AgencyID
+			}
+			fk := strings.ToLower(userKey(fa, f.Name))
+			if (fileCurrent[fk] && fk != lk) || fileFormer[fk] || s.accountNameTakenLocked(fa, f.Name, it.oldKey) {
+				dropped++
+				continue
+			}
+			fileFormer[fk] = true
+			fc := *f
+			fc.AgencyID = fa
+			keptFormer = append(keptFormer, &fc)
+		}
+		u.FormerLogins = keptFormer
+		if dropped > 0 {
+			note := fmt.Sprintf("%d former login name(s) not kept: in use on this server", dropped)
+			if it.Reason != "" {
+				it.Reason += "; " + note
+			} else {
+				it.Reason = note
+			}
+		}
 		add(it)
+	}
+	// A guest invited from the app comes only with its inviter (identity.go):
+	// one whose inviter is neither on this server nor imported with it would
+	// have nobody responsible for it.
+	after := map[string]bool{}
+	for k := range s.users {
+		after[k] = true
+	}
+	for _, it := range plan.Items {
+		if it.Kind == "user" && (it.Action == "new" || it.Action == "replace") {
+			delete(after, it.oldKey)
+			after[it.key] = true
+		}
+	}
+	for _, it := range plan.Items {
+		if it.Kind != "user" || (it.Action != "new" && it.Action != "replace") {
+			continue
+		}
+		if k := guestInviterKey(it.user); k != "" && !after[k] {
+			plan.Counts[it.Kind+"_"+it.Action]--
+			it.Action, it.Reason = "skip", "the account that invited this guest is not on this server or in the import"
+			plan.Counts[it.Kind+"_skip"]++
+		}
 	}
 
 	// Dashboard accounts (web_admins.json): only when chosen.
@@ -691,6 +867,12 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 			}
 			w.AgencyID = ag
 		}
+		if ag, name, ok := strings.Cut(w.PhoneAccount, ":"); ok {
+			w.PhoneAccount = "" // its agency is not here: linked by key or name
+			if a := agencyHere(ag); a != "" {
+				w.PhoneAccount = userKey(a, name)
+			}
+		}
 		key := userKey(w.AgencyID, w.Username)
 		switch {
 		case seenAdmin[strings.ToLower(key)]:
@@ -713,6 +895,13 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 			it.Action = "new"
 		}
 		add(it)
+	}
+
+	// Never lock out the importer, and never leave no super admin who can
+	// sign in with a password (the rules of a Disable, identity.go): the
+	// accounts as they would be after the import are checked.
+	if err := s.checkImportKeepsAdminsLocked(plan, importer); err != nil {
+		return nil, err
 	}
 
 	// The identity key.
@@ -741,6 +930,48 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 		return nil, errors.New("this file does not include a server identity key")
 	}
 	return plan, nil
+}
+
+// checkImportKeepsAdminsLocked refuses a plan after which the importer's
+// own dashboard login could not sign in, or no super admin could sign in
+// with a password while one can now. Caller holds s.mu.
+func (s *Server) checkImportKeepsAdminsLocked(plan *migrationPlan, importer string) error {
+	after := &Server{users: make(map[string]*UserAccount, len(s.users)), webAdmins: make(map[string]*WebAdmin, len(s.webAdmins))}
+	for k, v := range s.users {
+		after.users[k] = v
+	}
+	for k, v := range s.webAdmins {
+		after.webAdmins[k] = v
+	}
+	var touched []string
+	for _, it := range plan.Items {
+		if it.Action != "new" && it.Action != "replace" {
+			continue
+		}
+		switch it.Kind {
+		case "user":
+			delete(after.users, it.oldKey)
+			after.users[it.key] = it.user
+			if it.user.Role == "super_admin" {
+				touched = append(touched, it.Name+" ["+it.Agency+"]")
+			}
+		case "dashboard":
+			delete(after.webAdmins, it.oldKey)
+			after.webAdmins[it.key] = it.webUser
+			if old := s.webAdmins[it.oldKey]; it.webUser.Role == "super_admin" || (old != nil && old.Role == "super_admin") {
+				touched = append(touched, it.Name+" (dashboard)")
+			}
+		}
+	}
+	if s.webAdmins[importer] != nil && !s.accountDisabledLocked(importer) &&
+		(after.webAdmins[importer] == nil || after.accountDisabledLocked(importer)) {
+		return errors.New("this import would disable your own account; turn off \"replace\" or remove your account from the file")
+	}
+	if s.activeSuperAdminsLocked("", nil) > 0 && after.activeSuperAdminsLocked("", nil) == 0 {
+		return fmt.Errorf("this import would leave no super admin who can sign in with a password (it disables or replaces %s); "+
+			"turn off \"replace\", or add or enable another super admin first", strings.Join(touched, ", "))
+	}
+	return nil
 }
 
 func fingerprintOf(pub []byte) string {
@@ -839,6 +1070,22 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 		}
 	}
 
+	// An account replaced under another letter case is re-keyed: the guests
+	// it invited from the app follow it (identity.go), as on a rename.
+	// Copies, so nothing changes in memory if a write below fails.
+	for _, r := range replacedUsers {
+		if r.oldKey == r.newKey || r.new == nil {
+			continue
+		}
+		for k, g := range newUsers {
+			if guestInviterKey(g) == r.oldKey {
+				gc := *g
+				gc.InvitedBy = r.new.Username
+				newUsers[k] = &gc
+			}
+		}
+	}
+
 	// Backups, then the writes.
 	stamp := now.Format("20060102-150405")
 	files := []string{s.config.AgenciesFile, s.config.UsersFile, s.config.WebAdminsFile}
@@ -910,7 +1157,7 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 	// for a password reset; the others keep going.
 	var kicks []expiredGuestKick
 	for _, r := range replacedUsers {
-		if r.oldKey != r.newKey || r.old == nil {
+		if r.oldKey != r.newKey || r.old == nil || (r.new != nil && s.userDisabledLocked(r.new)) {
 			kicks = append(kicks, s.takeAccountSessionsLocked(r.oldKey)...)
 			continue
 		}
@@ -934,10 +1181,18 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 			return true
 		})...)
 	}
+	// A guest whose inviter the import disabled is cut off with it.
+	var cutOff []expiredGuestKick
+	for k, u := range s.users {
+		if u.Disabled == nil && s.disabledInviterLocked(u) != nil {
+			cutOff = append(cutOff, s.takeAccountSessionsLocked(k)...)
+		}
+	}
 	s.mu.Unlock()
 
-	res.SessionsEnded = len(kicks)
+	res.SessionsEnded = len(kicks) + len(cutOff)
 	s.finishSessionKicks(kicks, "Your account was changed by an administrator: sign in again")
+	s.finishSessionKicks(cutOff, disabledNotice)
 	if plan.Identity.Replace {
 		s.setIdentity(plan.identity)
 		res.IdentityReplaced = true

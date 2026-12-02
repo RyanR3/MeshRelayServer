@@ -24,6 +24,11 @@ import "log"
 // setMonitoredLocked replaces a client's always-listen list. key is its key
 // in s.clients. Caller holds s.mu for writing.
 func (s *Server) setMonitoredLocked(key string, c *Client, chans []int) {
+	if s.counts.n.Load() > 0 { // listener counts (channel_counts.go)
+		s.countsMark(c.MonitoredChannels...)
+		s.countsMark(chans...)
+		s.countsTouch(key)
+	}
 	if s.monIndex != nil {
 		for _, ch := range c.MonitoredChannels {
 			if set := s.monIndex[ch]; set != nil {
@@ -43,6 +48,7 @@ func (s *Server) setMonitoredLocked(key string, c *Client, chans []int) {
 		}
 	}
 	c.MonitoredChannels = chans
+	s.emergencyMembersChanged()
 }
 
 // monitorsOfLocked calls fn for every client monitoring ch, as the old scan
@@ -70,8 +76,10 @@ func (s *Server) monitorsOfLocked(ch int, fn func(c *Client)) {
 func (s *Server) dropClientLocked(key string) {
 	if c := s.clients[key]; c != nil {
 		s.setMonitoredLocked(key, c, nil)
+		s.countsClientGoneLocked(key, c)
 	}
 	delete(s.clients, key)
+	s.emergencyMembersChanged()
 }
 
 // monitorableChannel: a number some channel kind can sit on (talkgroups,
@@ -87,8 +95,16 @@ func monitorableChannel(ch int) bool {
 // list, and give the client's agency the record of each shared channel in it
 // that reaches the agency (dir_channels.go), so always-listen hears it.
 func (s *Server) handleMonitorChannelsLocked(key string, c *Client, chans []int) {
+	// A radio gateway never always-listens to a shared channel: what it
+	// hears goes out over its radio, and a shared channel reaches its radio
+	// only through a link, under the link's transmit switch and the radio's
+	// one-talker rule (lmr_shared_link.go). The gateway apps never send one.
+	gateway := s.isGatewayLogin(c)
 	kept := chans[:0:0]
 	for _, ch := range chans {
+		if gateway && isDirChannel(ch) {
+			continue
+		}
 		if monitorableChannel(ch) && !containsInt(kept, ch) {
 			kept = append(kept, ch)
 		}

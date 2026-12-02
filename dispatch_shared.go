@@ -170,7 +170,7 @@ func (s *Server) dirTalkerLabelLocked(c *Client, talkerAgency, user string) stri
 // from a talker of talkerAgency to every console that hears n, whatever its
 // agency. The row it is shown on is the console's own agency. Caller holds
 // s.mu (read is enough).
-func (s *Server) fanOutDirToDispatchLocked(talkerAgency string, n int, sender string, opus []byte) int {
+func (s *Server) fanOutDirToDispatchLocked(talkerAgency string, n int, sender string, opus []byte, skip map[string]bool) int {
 	d := s.dirChannelForNumberLocked(n)
 	if d == nil || !d.servesAgency(talkerAgency) {
 		return 0
@@ -188,8 +188,11 @@ func (s *Server) fanOutDirToDispatchLocked(talkerAgency string, n int, sender st
 		if c == nil || (c.Username == sender && (c.AgencyID == talkerAgency || c.AgencyID == "")) {
 			continue // never hear yourself
 		}
-		if !s.consoleListensDirLocked(c, d) {
+		if skip[key] || !s.consoleListensDirLocked(c, d) {
 			continue
+		}
+		if skip != nil {
+			skip[key] = true
 		}
 		f := frames[c.AgencyID]
 		if f == nil {
@@ -288,6 +291,8 @@ func (s *Server) consoleKeepShared(key string, ids []string) []string {
 	}
 	setConsoleMonitorLocked(c, mon)
 	c.DispatchDir = kept
+	s.emergencyMembersChanged()
+	s.countsMarkAll() // the console flag (channel_counts.go)
 	return accepted
 }
 
@@ -314,6 +319,7 @@ func (s *Server) consoleSharedRows(key string) []dispatchChannel {
 		return nil
 	}
 	out := make([]dispatchChannel, 0, len(c.DispatchDir))
+	lp := s.newCountsPassLocked(time.Now()) // listener counts (channel_counts.go)
 	for n := range c.DispatchDir {
 		d := s.consoleDirLocked(c, n)
 		if d == nil {
@@ -329,10 +335,20 @@ func (s *Server) consoleSharedRows(key string) []dispatchChannel {
 				}
 			}
 		}
-		canTalk := len(s.dirTalkAgenciesLocked(c, d)) > 0
+		talkAs := s.dirTalkAgenciesLocked(c, d)
+		canTalk := len(talkAs) > 0
+		radio, radioTx := s.consoleRadioLocked(d, talkAs)
+		// Everyone the channel reaches hears the same frame, so any agency
+		// with a record answers for a super admin console.
+		ag := c.AgencyID
+		if ag == "" {
+			ag = s.dirAnyRecordAgencyLocked(d)
+		}
+		listening, _ := lp.consoleListening(ag, n)
 		out = append(out, dispatchChannel{Agency: c.AgencyID, AgencyName: s.agencyNameLocked(c.AgencyID), Channel: n,
 			Name: d.Name, Kind: "shared", Units: units, ID: d.ID, Area: d.Area, Service: d.Service,
-			Owner: s.agencyNameLocked(d.OwnerAgencyID), CanTalk: &canTalk, Image: imageIDHex(s.effDirImageLocked(d))})
+			Owner: s.agencyNameLocked(d.OwnerAgencyID), CanTalk: &canTalk, Image: imageIDHex(s.effDirImageLocked(d)),
+			Radio: radio, RadioTx: radioTx, Listening: listening})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		ki := strings.ToLower(out[i].Area) + "\x00" + strings.ToLower(out[i].Name) + "\x00" + out[i].ID
@@ -352,7 +368,9 @@ type consoleSharedEntry struct {
 	Service string `json:"service"`
 	Owner   string `json:"owner"`
 	CanTalk bool   `json:"can_talk"`
-	Image   string `json:"image,omitempty"` // effective channel image id (channel_images.go)
+	Image   string `json:"image,omitempty"`    // effective channel image id (channel_images.go)
+	Radio   bool   `json:"radio,omitempty"`    // an LMR radio is linked into it (lmr_shared_link.go)
+	RadioTx bool   `json:"radio_tx,omitempty"` // this console's talk there also goes out over it
 }
 
 // handleDispatchSharedChannels lists the shared channels the caller's
@@ -413,9 +431,11 @@ func (s *Server) handleDispatchSharedChannels(w http.ResponseWriter, r *http.Req
 		if !s.agencySeesDirLocked(session.AgencyID, d) {
 			continue // changed since the list was built
 		}
+		talkAs := s.dirTalkAgenciesLocked(probe, d)
+		radio, radioTx := s.consoleRadioLocked(d, talkAs)
 		out = append(out, consoleSharedEntry{ID: d.ID, Number: d.Number, Name: d.Name, Area: d.Area,
-			Service: d.Service, Owner: s.agencyNameLocked(d.OwnerAgencyID), CanTalk: len(s.dirTalkAgenciesLocked(probe, d)) > 0,
-			Image: imageIDHex(s.effDirImageLocked(d))})
+			Service: d.Service, Owner: s.agencyNameLocked(d.OwnerAgencyID), CanTalk: len(talkAs) > 0,
+			Image: imageIDHex(s.effDirImageLocked(d)), Radio: radio, RadioTx: radioTx})
 	}
 	s.mu.RUnlock()
 	json.NewEncoder(w).Encode(map[string]interface{}{"total": total, "offset": offset, "items": out, "max_kept": consoleKeepMax})
@@ -512,6 +532,10 @@ func (s *Server) consoleReplayAllowed(c *Client, key string) bool {
 		why = t.rule.refusalText(t.radio())
 	}
 	name := s.agencyNameLocked(c.AgencyID)
+	radio := "" // a linked radio this console would key (lmr_shared_link.go)
+	if why == "" && t != nil && t.dir != nil {
+		radio = s.radioSlotLocked(c)
+	}
 	s.mu.RUnlock()
 	if why != "" {
 		if s.lmrTxNote.note("replay#"+key+"#"+c.Username, time.Now()) {
@@ -523,6 +547,6 @@ func (s *Server) consoleReplayAllowed(c *Client, key string) bool {
 		return true
 	}
 	id := lmrTalkerID(c.AgencyID, "", c.Username) + "\x00console"
-	ok, _ := s.lmrTalk.take(t.slot, lmrTalkSlot{id: id, callsign: c.Username, agency: c.AgencyID, agencyName: name}, time.Now())
+	ok, _ := s.lmrTalk.takeAll([]string{t.slot, radio}, lmrTalkSlot{id: id, callsign: c.Username, agency: c.AgencyID, agencyName: name}, time.Now())
 	return ok
 }

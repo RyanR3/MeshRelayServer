@@ -67,6 +67,11 @@ type emergencyCall struct {
 	Since          time.Time
 	LastActive     time.Time
 	Fix            *emergencyFix // position sent with the alert (nil: none)
+	// Account: the login account that raised it (userKey form, "" when
+	// none was known). Moving that account to another agency, deleting or
+	// disabling it ends the emergency (endOrphanEmergencies); a phone that
+	// merely has the same callsign elsewhere is a different emergency.
+	Account string
 }
 
 func (a *Agency) emergencyChannelName() string {
@@ -186,6 +191,14 @@ func (s *Server) raiseEmergency(agencyID, user string, workingChannel int) {
 // updates the consoles and the server's TAK alert.
 func (s *Server) raiseEmergencyAt(agencyID, user string, workingChannel int, fix *emergencyFix) {
 	now := time.Now()
+	// Marking it active and sending the set happen under xemerg.reconcile,
+	// as a repeated clear's last check and send do (emergency_repeat.go):
+	// no repeat of an earlier clear can follow this set.
+	s.xemerg.reconcile.Lock()
+	s.clearRepeats.cancel(agencyID, user, user, "", false)
+	s.mu.RLock()
+	acct := s.accountKeyLocked(s.clients[userKey(agencyID, user)])
+	s.mu.RUnlock()
 	s.emergMu.Lock()
 	if s.emergCalls == nil {
 		s.emergCalls = map[string]map[string]*emergencyCall{}
@@ -200,6 +213,9 @@ func (s *Server) raiseEmergencyAt(agencyID, user string, workingChannel int, fix
 		s.emergCalls[agencyID][user] = e
 	}
 	e.LastActive = now
+	if e.Account == "" {
+		e.Account = acct
+	}
 	moved, movedM := false, 0.0
 	if fix != nil {
 		moved = !first && fixMoved(e.Fix, fix)
@@ -215,6 +231,7 @@ func (s *Server) raiseEmergencyAt(agencyID, user string, workingChannel int, fix
 	// everyone hears the EMERGENCY channel, not only the caller's channel.
 	// The caller's own copy is the confirmation its phone waits for.
 	s.sendToAgencyPhones(agencyID, s.emergencyAlertPacket(channelKey(agencyID, working), working, user, true))
+	s.xemerg.reconcile.Unlock()
 	if first {
 		s.notifyDispatchEmergency(agencyID, working, user, true)
 		if s.activityLog != nil {
@@ -224,6 +241,9 @@ func (s *Server) raiseEmergencyAt(agencyID, user string, workingChannel int, fix
 	} else if moved {
 		s.emergencyPositionChanged(agencyID, working, user, movedM)
 	}
+	// Other agencies that share a mutual-aid or shared channel with the
+	// caller (emergency_cross.go).
+	s.crossEmergencyRaised(agencyID, user)
 	// Give the caller the EMERGENCY channel (or a place in its queue).
 	if s.floor != nil {
 		ekey := channelKey(agencyID, EmergencyChannel)
@@ -235,6 +255,10 @@ func (s *Server) raiseEmergencyAt(agencyID, user string, workingChannel int, fix
 
 // clearEmergency ends a unit's emergency. Returns false if it had none.
 func (s *Server) clearEmergency(agencyID, user, by string) bool {
+	// Ending it and sending the agency's clear happen under
+	// xemerg.reconcile, as a set sent on sign-in does (emergency_sync.go):
+	// that set cannot follow this clear.
+	s.xemerg.reconcile.Lock()
 	s.emergMu.Lock()
 	e := s.emergCalls[agencyID][user]
 	if e != nil {
@@ -242,14 +266,22 @@ func (s *Server) clearEmergency(agencyID, user, by string) bool {
 	}
 	s.emergMu.Unlock()
 	if e == nil {
+		s.xemerg.reconcile.Unlock()
 		return false
 	}
+	s.sendToAgencyPhones(agencyID, buildEmergencyAlert(e.WorkingChannel, user, false))
+	s.xemerg.reconcile.Unlock()
+	s.emergencySync.forget(crossCallKey(agencyID, user))
 	if s.floor != nil {
 		// Frees the channel; a queued caller's recording plays next.
 		s.floor.Release(channelKey(agencyID, EmergencyChannel), EmergencyChannel, user)
 	}
-	s.sendToAgencyPhones(agencyID, buildEmergencyAlert(e.WorkingChannel, user, false))
+	// A radio its emergency audio was keying is free at once, not after
+	// the one-talker window.
+	s.lmrTalk.releaseEmergency(agencyID, user)
+	s.scheduleOwnClearRepeats(agencyID, user) // twice more, on 99 (emergency_repeat.go)
 	s.notifyDispatchEmergency(agencyID, e.WorkingChannel, user, false)
+	s.crossEmergencyCleared(agencyID, user) // and other agencies' recipients
 	who := "by " + by
 	if by == user {
 		who = "by the unit"
@@ -273,6 +305,72 @@ func (s *Server) clearEmergenciesOnChannel(agencyID string, channel int, by stri
 	return n
 }
 
+// endOrphanEmergencies ends every emergency whose raising account was
+// deleted, disabled (also a guest cut off through its inviter) or moved to
+// another agency: the phone can no longer be on in the old agency (its
+// sessions ended), so the emergency there would otherwise stay up until the
+// 30-minute timeout, and its own clear from the new agency never reaches
+// it. A normal clear: the agency's phones, its consoles, its TAK 911
+// cancel, other agencies' recipients, the floor and the radio. Called by
+// the server's tick, and at once after an account is moved, deleted or
+// disabled. Caller must not hold s.mu.
+func (s *Server) endOrphanEmergencies() {
+	type ended struct{ agency, user, acct string }
+	var list []ended
+	s.emergMu.Lock()
+	for agency, m := range s.emergCalls {
+		for user, e := range m {
+			if e.Account != "" {
+				list = append(list, ended{agency, user, e.Account})
+			}
+		}
+	}
+	s.emergMu.Unlock()
+	if len(list) == 0 {
+		return
+	}
+	why := make([]string, len(list))
+	s.mu.RLock()
+	for i, e := range list {
+		u := s.users[e.acct]
+		switch {
+		case u == nil:
+			why[i] = "its account was deleted"
+		case u.AgencyID != e.agency:
+			why[i] = "its account was moved to another agency"
+		case s.userDisabledLocked(u):
+			why[i] = "its account was disabled"
+		}
+	}
+	s.mu.RUnlock()
+	for i, e := range list {
+		if why[i] == "" {
+			continue
+		}
+		// Only the emergency this account raised (it may have been cleared
+		// and raised again by someone else meanwhile).
+		if cur := s.emergencyFor(e.agency, e.user); cur == nil || cur.Account != e.acct {
+			continue
+		}
+		s.clearEmergency(e.agency, e.user, "the server ("+why[i]+")")
+	}
+}
+
+// renameEmergencyAccountLocked: an account was renamed or moved (key from
+// old to new); the emergencies it raised follow it. Caller may hold s.mu
+// (emergMu is a leaf).
+func (s *Server) renameEmergencyAccountLocked(oldKey, newKey string) {
+	s.emergMu.Lock()
+	for _, m := range s.emergCalls {
+		for _, e := range m {
+			if e.Account == oldKey {
+				e.Account = newKey
+			}
+		}
+	}
+	s.emergMu.Unlock()
+}
+
 // emergencyTick clears emergencies that have gone quiet for good.
 func (s *Server) emergencyTick() {
 	now := time.Now()
@@ -290,6 +388,9 @@ func (s *Server) emergencyTick() {
 	for _, d := range drop {
 		s.clearEmergency(d.agency, d.user, "the server (no activity for 30 minutes)")
 	}
+	s.endOrphanEmergencies()
+	s.crossEmergencyTick()
+	s.flushClearRepeats(now)
 }
 
 // ---- audio --------------------------------------------------------------------
@@ -320,11 +421,13 @@ func (s *Server) routeEmergencyAudio(client *Client, packet *AudioPacket, audioD
 }
 
 // relayEmergencyAudio fans one frame out on the EMERGENCY channel (live or a
-// queued replay) and to the agency's emergency LMR bridge.
+// queued replay), to the emergency's recipients in other agencies
+// (emergency_cross.go) and to the agency's emergency LMR bridge.
 func (s *Server) relayEmergencyAudio(agencyID, user string, addr *net.UDPAddr, packet *AudioPacket, audioData []byte) {
 	s.ensureEmergencyChannel(agencyID)
 	src := &Client{Username: user, AgencyID: agencyID, Channel: EmergencyChannel, Addr: addr}
 	s.relayAudioData(src, packet, audioData)
+	s.relayCrossEmergencyAudio(agencyID, user, packet, audioData)
 	s.forwardEmergencyToLMR(agencyID, user, audioData)
 }
 

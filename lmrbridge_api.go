@@ -22,6 +22,9 @@ type lmrBridgeView struct {
 	*LMRBridge
 	AgencyNames []string `json:"agency_names"`
 	Online      bool     `json:"online"`
+	// GatewayDisabled: its gateway login is disabled (identity.go): the
+	// bridge is stopped whatever its own switch says.
+	GatewayDisabled bool `json:"gateway_disabled,omitempty"`
 	// Reach is every agency the bridge reaches (the explicit list, plus every
 	// agency when shared with all), for the transmit pickers.
 	Reach []map[string]string `json:"reach"`
@@ -29,6 +32,12 @@ type lmrBridgeView struct {
 	// master TAK connection (lmr_atak.go).
 	ATAKMarker []lmrAtakAgencyState `json:"atak_marker,omitempty"`
 	ImageID    string               `json:"image_id"` // its own channel image (channel_images.go)
+	// FeedsShared: the shared channel its radio is linked into, or nil
+	// (lmr_shared_link.go).
+	FeedsShared *lmrFeedsView `json:"feeds_shared,omitempty"`
+	// GatewayOnShared: its gateway login is tuned to a shared channel, where
+	// it hears nothing (lmr_shared_link.go).
+	GatewayOnShared *lmrGwOnSharedView `json:"gateway_on_shared,omitempty"`
 }
 
 // handleGetLMRBridges returns every bridge, newest config first.
@@ -59,7 +68,11 @@ func (s *Server) handleGetLMRBridges(w http.ResponseWriter, r *http.Request) {
 			}
 			return id
 		}
-		v := lmrBridgeView{LMRBridge: b, AgencyNames: names, Online: online, Reach: []map[string]string{}, ImageID: imageIDHex(b.Image)}
+		v := lmrBridgeView{LMRBridge: b, AgencyNames: names, Online: online, Reach: []map[string]string{}, ImageID: imageIDHex(b.Image),
+			FeedsShared: s.radioFeedsLocked(b, ""), GatewayOnShared: s.gatewayOnSharedLocked(b)}
+		if u := s.users[userKey(b.ownerAgency(), b.Username)]; u != nil && u.Disabled != nil {
+			v.GatewayDisabled = true
+		}
 		reach := s.lmrBridgeAgenciesLocked(b)
 		for _, a := range reach {
 			v.Reach = append(v.Reach, map[string]string{"id": a, "name": name(a)})
@@ -338,6 +351,7 @@ func (s *Server) handleToggleLMRBridge(w http.ResponseWriter, r *http.Request) {
 	agencies := s.lmrBridgeAgenciesLocked(b)
 	channel, name := b.Channel, b.displayName()
 	s.refreshPausedGateways()
+	s.noteRadioLinkPauseLocked(b, enabled, "server admin")
 	s.mu.Unlock()
 
 	go s.notifyLMRChannel(agencies, channel, name, enabled)
@@ -392,7 +406,16 @@ func (s *Server) handleDeleteLMRBridge(w http.ResponseWriter, r *http.Request) {
 			kickKeys = append(kickKeys, ck)
 		}
 	}
+	// Guests the gateway login invited go with it (identity.go).
+	guestKicks, _ := s.removeOrphanGuestsLocked()
+	// A shared channel it fed loses its radio link (lmr_shared_link.go).
+	if s.dirByBridge[id] != nil {
+		if err := s.saveDirChannelsLocked(); err != nil {
+			log.Printf("Shared channels: failed to save after deleting LMR bridge %s: %v", id, err)
+		}
+	}
 	s.mu.Unlock()
+	s.finishSessionKicks(guestKicks, "Your account was removed")
 
 	for i, addr := range kickAddrs {
 		resp := SerializeAuthResponse(&AuthResponsePacket{

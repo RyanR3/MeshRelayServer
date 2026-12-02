@@ -21,7 +21,7 @@ s = re.sub(r'(<script src="app\.js\?v=\d+"></script>)', r'\1\n<script src="dashb
 open(os.path.join(d, 'harness.html'), 'w').write(s)
 PY
 OUT=$("$CHROME" --headless=new --disable-gpu --no-first-run --window-size=1400,1000 \
-  --user-data-dir="$TMP/prof" --allow-file-access-from-files --virtual-time-budget=30000 \
+  --user-data-dir="$TMP/prof" --allow-file-access-from-files --virtual-time-budget=60000 \
   --dump-dom "file://$TMP/site/harness.html" 2>/dev/null | sed -n '/===RESULT===/,/===END===/p')
 echo "$OUT"
 echo "$OUT" | grep -q "ALL PASSED"

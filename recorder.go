@@ -590,13 +590,17 @@ func (s *Server) handleUpdateRecordingSetting(w http.ResponseWriter, r *http.Req
 			a.RecordingRetentionDays = *req.RetentionDays
 		}
 	}
+	var saveErr error
+	if a != nil {
+		saveErr = s.saveAgencies() // under the lock: it iterates s.agencies
+	}
 	s.mu.Unlock()
 	if a == nil {
 		writeJSONError(w, http.StatusNotFound, "agency not found")
 		return
 	}
-	if err := s.saveAgencies(); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	if saveErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, saveErr.Error())
 		return
 	}
 	s.mu.RLock()

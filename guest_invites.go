@@ -16,7 +16,9 @@ package main
 // admin can switch the feature off for their agency (Agency.NoGuestInvites);
 // each member can hold at most guestInvitesPerInviter live invites; an invite
 // lasts at most a week. Invited guests show in the dashboard's user list,
-// where an admin can delete them early like any other user.
+// where an admin can delete them early like any other user. While the
+// inviter is disabled its guests cannot sign in either (identity.go), and a
+// disabled account cannot invite.
 
 import (
 	"bytes"
@@ -172,6 +174,12 @@ func (s *Server) createInvitedGuest(req *GuestInviteRequest, addr *net.UDPAddr) 
 	if inviter.GuestExpiresAt != nil || strings.HasPrefix(inviter.AgencyID, "event-") {
 		return fail("Guests can't invite other guests")
 	}
+	if s.userDisabledLocked(inviter) {
+		// Its sessions end when it is disabled, so this is a request that
+		// was already queued: refused like any other (identity.go).
+		log.Printf("Guest invite refused: %q [%s] is disabled", inviter.Username, inviter.AgencyID)
+		return fail("Your account is disabled — contact your administrator")
+	}
 	agency := s.agencies[inviter.AgencyID]
 	if agency == nil {
 		return fail("Your agency wasn't found on the server")
@@ -183,12 +191,11 @@ func (s *Server) createInvitedGuest(req *GuestInviteRequest, addr *net.UDPAddr) 
 	now := time.Now()
 	live, inAgency := 0, 0
 	for _, u := range s.users {
-		if u.AgencyID != inviter.AgencyID {
-			continue
-		}
-		inAgency++
-		if u.GuestExpiresAt != nil && u.InvitedBy == inviter.Username && now.Before(*u.GuestExpiresAt) {
+		if guestInviterKey(u) == userKey(inviter.AgencyID, inviter.Username) && now.Before(*u.GuestExpiresAt) {
 			live++
+		}
+		if u.AgencyID == inviter.AgencyID {
+			inAgency++
 		}
 	}
 	if live >= guestInvitesPerInviter {
@@ -207,6 +214,7 @@ func (s *Server) createInvitedGuest(req *GuestInviteRequest, addr *net.UDPAddr) 
 	username := base
 	for i := 2; ; i++ {
 		_, taken := s.users[userKey(inviter.AgencyID, username)]
+		taken = taken || s.formerLoginOwnerLocked(inviter.AgencyID, username, nil) != nil
 		if !taken {
 			if c, _ := s.findClientByUsername(username); c == nil {
 				break
@@ -286,7 +294,15 @@ func (s *Server) removeExpiredInvitedGuests() []expiredGuestKick {
 			fmt.Sprintf("Guest invited by %s expired", u.InvitedBy), u.AgencyID)
 		kicks = append(kicks, s.takeAccountSessionsLocked(key)...)
 	}
-	if removed > 0 {
+	// Guests whose inviter no longer exists (identity.go): nobody is
+	// responsible for them, and a new account given the inviter's name must
+	// not become their inviter.
+	orphanKicks, orphans := s.removeOrphanGuestsLocked()
+	for _, k := range orphans {
+		log.Printf("Guest %q removed: the account that invited it no longer exists", k)
+	}
+	kicks = append(kicks, orphanKicks...)
+	if removed > 0 || len(orphans) > 0 {
 		if err := s.saveUsers(); err != nil {
 			log.Printf("Guest expiry: failed to save users: %v", err)
 		}
@@ -378,12 +394,16 @@ func (s *Server) handleUpdateGuestInvites(w http.ResponseWriter, r *http.Request
 	if a != nil {
 		a.NoGuestInvites = !*req.Enabled
 	}
+	var err error
+	if a != nil {
+		err = s.saveAgencies() // under the lock: it iterates s.agencies
+	}
 	s.mu.Unlock()
 	if a == nil {
 		writeJSONError(w, http.StatusNotFound, "agency not found")
 		return
 	}
-	if err := s.saveAgencies(); err != nil {
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

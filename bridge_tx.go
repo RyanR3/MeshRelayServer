@@ -19,7 +19,14 @@ package main
 //   - One transmission may last bridgeMaxTx. After that the unit's audio is
 //     dropped until it has been silent for bridgeTxGap, so a stuck microphone
 //     or a hostile client cannot hold the radio keyed. A normal user just
-//     releases and presses again.
+//     releases and presses again. A dispatch console has the same limit
+//     whenever its audio keys an LMR radio, on the bridge's channel or through
+//     a shared channel's linked radio (consoleRadioTimeOK).
+//
+// The gateway's own transmit time-out (the Pi bridge's radio_tx_timeout_s,
+// default 60 s from its key-up) is set on the gateway and is independent of
+// bridgeMaxTx; with both at 60 s a cut here may also count as a trip there
+// (docs/SHARED_CHANNELS.md section 13).
 //
 // Emergency audio forwarded to an agency's emergency LMR bridge is segmented
 // instead: bridgeMaxTx on, bridgeTxGap off, repeating, so a long open-mic
@@ -29,6 +36,7 @@ package main
 
 import (
 	"log"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -189,6 +197,26 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 			s.floor.Release(fkey, client.Channel, client.Username)
 		}
 		s.sendFloorToUserIn(fkey, client.Username, buildFloorPreempted(client.Channel, "Transmit limit", 0))
+	}
+	return ok
+}
+
+// consoleRadioTimeOK applies bridgeMaxTx to a dispatch console's frame that
+// keys an LMR radio, on the bridge's own channel or through a shared
+// channel's linked radio (lmr_shared_link.go): the same limit and lockout a
+// phone has (bridgeTxAllowed), so a stuck console PTT cannot hold a radio
+// keyed either. The console is told once per lockout, as a phone is.
+func (s *Server) consoleRadioTimeOK(src *Client, addr *net.UDPAddr, now time.Time) bool {
+	ok, first := s.bridgeTx.allow("console#"+userKey(src.AgencyID, src.Username)+"#"+itoa(src.Channel), now, true)
+	if first {
+		log.Printf("Dispatch %q [%q] ch %d: reached the %s transmit limit on a radio — dropped until it unkeys",
+			src.Username, src.AgencyID, src.Channel, bridgeMaxTx)
+		s.addActivity("bridge_tx_limit", src.Username,
+			"Transmit limit reached keying a radio from channel "+itoa(src.Channel)+" (dispatch console)", src.AgencyID)
+		if s.floor != nil {
+			s.floor.Release(channelKey(src.AgencyID, src.Channel), src.Channel, src.Username)
+		}
+		deliverToDispatch(buildFloorPreempted(src.Channel, "Transmit limit", 0), addr)
 	}
 	return ok
 }

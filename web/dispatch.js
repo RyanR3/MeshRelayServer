@@ -101,6 +101,22 @@ function chIcon(c) {
 }
 // "Shared · <area>" like the phone.
 function sharedSub(c) { return c.area ? `Shared · ${c.area}` : 'Shared'; }
+// A shared channel with an LMR radio linked into it (server lmr_shared_link.go).
+function radioTitle(c) {
+    return c.radio_tx ? 'A radio is linked to this channel: you hear its traffic, and your talk here also goes out over the radio'
+        : 'A radio is linked to this channel: you hear its traffic; your talk here does not go out over the radio';
+}
+function radioTag(c) {
+    return c.radio ? `<span class="ch-kind ch-radio" title="${escAttr(radioTitle(c))}">radio</span>` : '';
+}
+// Phones that would hear talk on this row now (server channel_counts.go):
+// a quiet " · N listening", plus a radio when a gateway or Zello is on it.
+// Nothing from an older server.
+function listeningText(c) {
+    if (typeof c.listening !== 'number') return '';
+    const n = Math.max(0, Math.floor(c.listening));
+    return ` · <span class="ch-heard" title="Phones that would hear talk on this channel now">${escHtml(String(n))} listening${c.listen_radio ? ' + radio' : ''}</span>`;
+}
 function fmtTime(t) { return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
 function fmtDur(ms) { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; }
 function ago(t) {
@@ -335,7 +351,7 @@ function renderChannels() {
                 const kind = c.kind !== 'talkgroup' ? `<span class="ch-kind">${escHtml(c.kind.replace('_', ' '))}</span>` : '';
                 const sub = talking.length
                     ? `<span class="talker">● ${escHtml(talking.join(', '))}</span>`
-                    : `${c.units} unit${c.units === 1 ? '' : 's'}${monitored.has(key) ? ' · monitoring' : ''}`;
+                    : `${c.units} unit${c.units === 1 ? '' : 's'}${listeningText(c)}${monitored.has(key) ? ' · monitoring' : ''}`;
                 html += `<div class="ch-row${key === txKey ? ' tx' : ''}${talking.length ? ' talking' : ''}" style="--ch:${channelColor(c)}"
                         onclick="selectTx('${escAttr(c.agency)}', ${c.channel})" title="Click to transmit here">
                     <div class="ch-name">${chIcon(c)}${escHtml(channelLabel(c.agency, c.channel))}${kind}${key === txKey ? '<span class="ch-tx-tag">TX</span>' : ''}</div>
@@ -368,10 +384,10 @@ function renderSharedGroup(q) {
             const listenOnly = c.can_talk === false;
             const sub = talking.length
                 ? `<span class="talker">● ${escHtml(talking.join(', '))}</span>`
-                : `${escHtml(sharedSub(c))}${monitored.has(key) ? ' · monitoring' : ''}`;
+                : `${escHtml(sharedSub(c))}${listeningText(c)}${monitored.has(key) ? ' · monitoring' : ''}`;
             html += `<div class="ch-row shared-ch${key === txKey ? ' tx' : ''}${talking.length ? ' talking' : ''}" style="--ch:${channelColor(c)}"
                     onclick="selectTx('${escAttr(c.agency)}', ${c.channel})" title="${listenOnly ? 'Listen only: this console may not talk here' : 'Click to transmit here'}">
-                <div class="ch-name">${chIcon(c)}${escHtml(c.name)}<span class="ch-kind">shared</span>${listenOnly ? '<span class="ch-kind ch-listen">listen only</span>' : ''}${key === txKey ? '<span class="ch-tx-tag">TX</span>' : ''}</div>
+                <div class="ch-name">${chIcon(c)}${escHtml(c.name)}<span class="ch-kind">shared</span>${radioTag(c)}${listenOnly ? '<span class="ch-kind ch-listen">listen only</span>' : ''}${key === txKey ? '<span class="ch-tx-tag">TX</span>' : ''}</div>
                 <span class="ch-units">${c.units}</span>
                 <button class="ch-mon${monitored.has(key) ? ' on' : ''}" title="Monitor (listen)" onclick="toggleMonitor('${escAttr(c.agency)}', ${c.channel}, event)">🔈</button>
                 <div class="ch-sub">${sub}</div>
@@ -497,6 +513,14 @@ function renderSharedPicker(note) {
             tag.textContent = 'listen only';
             name.appendChild(tag);
         }
+        if (e.radio) {
+            // An LMR radio is linked into this shared channel.
+            const tag = document.createElement('span');
+            tag.className = 'ch-kind ch-radio';
+            tag.textContent = 'radio';
+            tag.title = radioTitle(e);
+            name.appendChild(tag);
+        }
         const sub = document.createElement('div');
         sub.className = 'shared-item-sub';
         sub.textContent = [e.area ? `Shared · ${e.area}` : 'Shared', e.service, e.owner].filter(Boolean).join(' · ');
@@ -542,7 +566,7 @@ function renderTxPanel() {
     const info = channelInfo(agency, ch);
     name.textContent = channelLabel(agency, ch);
     if (isSharedRow(info)) {
-        meta.textContent = `${sharedSub(info)}${info.can_talk === false ? ' · Listen only' : ''}`;
+        meta.textContent = `${sharedSub(info)}${info.can_talk === false ? ' · Listen only' : ''}${info.radio ? (info.radio_tx && info.can_talk !== false ? ' · Radio: your talk goes out over it' : ' · Radio (listen)') : ''}`;
         return;
     }
     meta.textContent = `${agencyName(agency)} · ${info ? info.units : 0} unit${info && info.units === 1 ? '' : 's'}`;
@@ -983,6 +1007,9 @@ function mergeEmergency(prev, m, now) {
     e.channel = m.channel;
     e.tak = !!m.tak;
     e.alert = m.alert || '';
+    // Another agency's unit on a channel this console shares with it
+    // (server emergency_cross.go): which agency it is from.
+    e.fromAgency = m.foreign ? String(m.from_agency_name || m.from_agency || '') : '';
     e.active = active;
     if (!continuing) e.at = typeof m.at === 'number' ? m.at : now;
     if (typeof m.lat === 'number' && typeof m.lon === 'number') { e.lat = m.lat; e.lon = m.lon; }
@@ -1006,7 +1033,10 @@ function alarmDue(shouldRun, audioRunning, lastPlayed, now) {
     return !!shouldRun && !!audioRunning && (lastPlayed == null || now - lastPlayed >= ALARM_REPEAT_MS);
 }
 
-function emergencyKind(e) { return e.tak ? (e.alert || 'TAK alert') : 'MeshRelay emergency'; }
+function emergencyKind(e) { return e.tak ? (e.alert || 'TAK alert') : e.fromAgency ? 'MeshRelay emergency, other agency' : 'MeshRelay emergency'; }
+
+// The agency a card names: the unit's own when it is from another agency.
+function emergencyAgencyLabel(e, nameOf) { return e.fromAgency || nameOf(e.agency); }
 
 function emergencyHasPosition(e, hasLiveMarker) {
     return !!hasLiveMarker || (typeof e.lat === 'number' && typeof e.lon === 'number');
@@ -1041,7 +1071,7 @@ function renderEmergencies() {
         const k = escAttr(e.agency + '|' + e.user);
         return `<div class="emerg-item${e.active ? ' active' : ''}${e.acked ? ' acked' : ''}">
             <div class="emerg-head"><span>${e.active ? WARN_ICON : ''}${escHtml(e.user)}</span><span>${e.active ? (e.acked ? 'ACKNOWLEDGED' : 'ACTIVE') : 'Cleared'}</span></div>
-            <div class="emerg-meta">${e.tak ? escHtml(e.alert || 'TAK alert') : escHtml(channelLabel(e.agency, e.channel))} · ${escHtml(agencyName(e.agency))} · ${fmtTime(e.at)} (${ago(e.at)})</div>
+            <div class="emerg-meta">${e.tak ? escHtml(e.alert || 'TAK alert') : escHtml(channelLabel(e.agency, e.channel))} · ${escHtml(emergencyAgencyLabel(e, agencyName))} · ${fmtTime(e.at)} (${ago(e.at)})</div>
             <div class="emerg-actions">
                 <button class="mini-btn" onclick="locateEmergency('${k}')">Locate</button>
                 ${e.tak ? '' : `<button class="mini-btn" onclick="selectTx('${escAttr(e.agency)}', ${e.channel})">Talk on channel</button>`}
@@ -1082,7 +1112,7 @@ function renderEmergencyBanner() {
         return `<div class="eb-card" data-key="${escHtml(key)}">
             <div class="eb-head">${WARN_ICON}<span class="eb-unit">${escHtml(e.user)}</span><span class="eb-kind">${escHtml(emergencyKind(e))}</span></div>
             <div class="eb-grid">
-                <span>Agency</span><span>${escHtml(agencyName(e.agency))}</span>
+                <span>Agency</span><span>${escHtml(emergencyAgencyLabel(e, agencyName))}</span>
                 <span>Channel</span><span>${escHtml(channel)}</span>
                 <span>Raised</span><span>${fmtTime(e.at)} (${ago(e.at)})</span>
             </div>
@@ -1564,15 +1594,28 @@ function onControlPacket(buf) {
     } catch (e) { console.warn('[dispatch] bad control packet', e); }
 }
 
+// The server's transmit limit on keying a radio (bridge_tx.go: bridgeMaxTx,
+// then silence for bridgeTxGap before the next transmission). It arrives as
+// FLOOR_PREEMPTED by "Transmit limit", the same packet phones get (they show
+// "Preempted by Transmit limit"); the console says what happened and what
+// to do instead of "Interrupted by Transmit limit".
+const TX_LIMIT_BY = 'Transmit limit';
+const TX_LIMIT_TEXT = 'Transmit limit: 60 seconds on a radio channel. Release, wait 2 seconds and key again.';
+
 let denyTimer = null;
 function stopPttAfterDeny() {
-    // Stop sending, but keep the "busy" message on screen for a moment.
-    const keepUi = floorState;
+    // Stop sending, but keep the "busy" message on screen for a moment (the
+    // transmit limit's longer: it says what to do).
+    // stopPTT() resets the floor state and its detail: keep both (without
+    // the detail a busy or preempted notice read only "Channel busy").
+    const keepUi = floorState, keepDetail = lastFloorDetail;
+    const txLimit = keepDetail.reason === 'preempted' && keepDetail.holder === TX_LIMIT_BY;
     isPTT = true; stopPTT();
     floorState = keepUi;
+    lastFloorDetail = keepDetail;
     renderFloorState(lastFloorDetail);
     if (denyTimer) clearTimeout(denyTimer);
-    denyTimer = setTimeout(() => { if (!isPTT) setPttUi('idle'); }, 2500);
+    denyTimer = setTimeout(() => { if (!isPTT) setPttUi('idle'); }, txLimit ? 6000 : 2500);
 }
 
 let lastFloorDetail = {};
@@ -1597,7 +1640,7 @@ function renderFloorState({ queuePos, holder, reason }) {
     else if (floorState === 'granted') txText.textContent = 'Transmitting';
     else if (floorState === 'queued') txText.textContent = `Queued #${queuePos}` + (holder ? ` — ${holder} is talking` : '');
     else if (floorState === 'denied') txText.textContent = reason === 'preempted'
-        ? `Interrupted by ${holder || 'a higher priority user'}`
+        ? (holder === TX_LIMIT_BY ? TX_LIMIT_TEXT : `Interrupted by ${holder || 'a higher priority user'}`)
         : (reason === 1 ? 'Not allowed to talk on this channel' : `Channel busy${holder ? ' — ' + holder + ' is talking' : ''}`);
 }
 
