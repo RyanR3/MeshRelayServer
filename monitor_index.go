@@ -78,6 +78,10 @@ func (s *Server) dropClientLocked(key string) {
 		s.setMonitoredLocked(key, c, nil)
 		s.countsClientGoneLocked(key, c)
 	}
+	if c := s.clients[key]; c != nil {
+		s.seen.Delete(c)
+		s.unindexClientLocked(key, c) // agency_index.go
+	}
 	delete(s.clients, key)
 	s.emergencyMembersChanged()
 }

@@ -62,6 +62,44 @@ type SipGateway struct {
 	bridgeKey string
 	// external SIP peers we've seen (remote SIP client addr), for RTP/floor routing.
 	peers map[string]*net.UDPAddr
+	// peerSeen: when each peer last sent REGISTER or INVITE. A peer quiet
+	// for sipPeerExpire gets no more audio; at most sipMaxPeers are kept.
+	peerSeen map[string]time.Time
+}
+
+const (
+	sipMaxPeers   = 16
+	sipPeerExpire = 10 * time.Minute
+)
+
+// peerAllowed: does SIP from ip come from mcx_platform_host or the
+// allowed_peers list? Everyone else is ignored (no reply, no audio, no
+// floor): REGISTER and INVITE carry no authentication in this stub.
+func (g *SipGateway) peerAllowed(ip net.IP) bool {
+	if h := g.cfg.McxPlatformHost; h != "" {
+		host := h
+		if hh, _, err := net.SplitHostPort(h); err == nil {
+			host = hh
+		}
+		if addrs, err := net.LookupIP(host); err == nil {
+			for _, a := range addrs {
+				if a.Equal(ip) {
+					return true
+				}
+			}
+		}
+	}
+	for _, p := range g.cfg.AllowedPeers {
+		p = strings.TrimSpace(p)
+		if _, n, err := net.ParseCIDR(p); err == nil {
+			if n.Contains(ip) {
+				return true
+			}
+		} else if a := net.ParseIP(p); a != nil && a.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewSipGateway builds the gateway from config and a callback into MeshRelay.
@@ -71,6 +109,7 @@ func NewSipGateway(cfg *SipGatewayConfig, mesh MeshRelayCallback) *SipGateway {
 		mesh:      mesh,
 		bridgeKey: channelKey(cfg.BridgeAgency, cfg.BridgeChannel),
 		peers:     make(map[string]*net.UDPAddr),
+		peerSeen:  make(map[string]time.Time),
 	}
 }
 
@@ -192,6 +231,9 @@ func (g *SipGateway) readLoop() {
 // handleSip is the STUB SIP method handler: enough to accept a REGISTER/INVITE
 // from a test softphone and translate floor intent, not a full dialog machine.
 func (g *SipGateway) handleSip(msg string, raddr *net.UDPAddr) {
+	if !g.peerAllowed(raddr.IP) {
+		return // not the MCX platform or an allowed peer: silence
+	}
 	line := firstLine(msg)
 	method := strings.Fields(line)
 	if len(method) == 0 {
@@ -225,9 +267,23 @@ func (g *SipGateway) handleSip(msg string, raddr *net.UDPAddr) {
 }
 
 func (g *SipGateway) remember(raddr *net.UDPAddr) {
+	now := time.Now()
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.peerSeen == nil {
+		g.peerSeen = map[string]time.Time{}
+	}
+	for k, t := range g.peerSeen {
+		if now.Sub(t) > sipPeerExpire {
+			delete(g.peers, k)
+			delete(g.peerSeen, k)
+		}
+	}
+	if _, ok := g.peers[raddr.String()]; !ok && len(g.peers) >= sipMaxPeers {
+		return
+	}
 	g.peers[raddr.String()] = raddr
-	g.mu.Unlock()
+	g.peerSeen[raddr.String()] = now
 }
 
 // reply sends a minimal SIP response echoing Via/From/To/Call-ID/CSeq.
@@ -292,7 +348,11 @@ func (g *SipGateway) OnAudioPacket(channelKey string, rtpPacket []byte) error {
 	g.mu.Lock()
 	conn := g.conn
 	var peers []*net.UDPAddr
-	for _, p := range g.peers {
+	now := time.Now()
+	for k, p := range g.peers {
+		if t, ok := g.peerSeen[k]; ok && now.Sub(t) > sipPeerExpire {
+			continue
+		}
 		peers = append(peers, p)
 	}
 	g.mu.Unlock()

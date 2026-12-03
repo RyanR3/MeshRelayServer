@@ -17,11 +17,12 @@ import (
 func guestTestServer(t *testing.T) (*Server, *net.UDPAddr, map[string][][]byte) {
 	t.Helper()
 	s, sent := newFloorTestServer(t, "alice")
+	useTestIdentity(s)
 	dir := t.TempDir()
 	s.config = &Config{UsersFile: dir + "/users.json", AgenciesFile: dir + "/agencies.json"}
 	s.activityLog = NewActivityLog(dir+"/activity.json", 100)
 	s.users = map[string]*UserAccount{
-		userKey("ag", "alice"): {Username: "alice", AgencyID: "ag", Role: "user", PasswordHash: hashPassword("pw")},
+		userKey("ag", "alice"): {Username: "alice", AgencyID: "ag", Role: "user", Password: tv("alice", "pw")},
 	}
 	s.agencies = map[string]*Agency{"ag": {ID: "ag", Name: "Agency", MaxUsers: 100}}
 	s.authenticatedAddrs = map[string]string{}
@@ -77,7 +78,7 @@ func TestGuestInviteCreatesLoginInInvitersAgency(t *testing.T) {
 		t.Fatalf("guest account not stored properly: %+v", u)
 	}
 	// The QR password logs in the same way an enrollment token does.
-	if u.PasswordHash != hashPassword(resp.Password) {
+	if !pwIs(s, u, resp.Password) {
 		t.Fatalf("QR password does not match the stored hash")
 	}
 	if d := time.Until(*u.GuestExpiresAt); d < 7*time.Hour || d > 8*time.Hour {

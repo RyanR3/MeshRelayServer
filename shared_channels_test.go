@@ -62,7 +62,7 @@ func dirSetup(t *testing.T) (*Server, *secSink, *DirChannel, map[string]dirPhone
 		addUser(s, p.agency, p.name, p.name+"-password-123")
 		p.addr = &net.UDPAddr{IP: net.IPv4(10, 0, 1, byte(port-7200)), Port: port}
 		port++
-		loginWith(t, s, sink, p.addr, p.name, p.agency, p.name+"-password-123", 0)
+		loginWith(t, s, sink, p.addr, p.name, p.agency, p.name+"-password-123")
 		ch := d.Number
 		if p.name == "mon" {
 			ch = 0

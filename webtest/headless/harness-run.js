@@ -186,6 +186,108 @@
     isPTT = true; setPttUi('requested');
     onControlPacket(denied(0, 'Engine 2'));
     ok(txText() === 'Channel busy — Engine 2 is talking', 'busy refusal names the talker: ' + txText());
+    await wait(3000);
+    await directTalk(txText, preempt, denied);
+  }
+
+  // "Talk to unit" (server dispatch_direct.go): one unit, not the channel.
+  async function directTalk(txText, preempt, denied) {
+    const lastSent = (type) => [...window.__sent].reverse().find(m => m.type === type);
+    const rowOf = (name) => [...document.querySelectorAll('#units-list .unit-row')].find(r => r.querySelector('.unit-name').textContent.trim().startsWith(name));
+    const QNAME = `Unit 'Q" 7<b>`;
+    selectTx('ag', 2);
+    renderUnits();
+    ok(rowOf('Engine1') && rowOf('Engine1').querySelector('.direct-btn') && rowOf('Engine1').querySelector('.direct-btn').textContent === 'Talk to unit', 'units list: Talk to unit on a phone');
+    ok(rowOf('Gateway1') && !rowOf('Gateway1').querySelector('.direct-btn'), 'units list: no Talk to unit on a gateway login');
+    // Popup: the four actions in order; disabled for a gateway.
+    const pop = document.createElement('div'); pop.innerHTML = unitPopup('ag|Medic5');
+    const labels = [...pop.querySelectorAll('.popup-actions button')].map(b => b.textContent.trim());
+    ok(JSON.stringify(labels) === JSON.stringify(['Talk on channel', 'Talk to unit', 'Monitor', 'Message']), 'popup actions: ' + labels.join(' | '));
+    const gpop = document.createElement('div'); gpop.innerHTML = unitPopup('ag|Gateway1');
+    const gbtn = [...gpop.querySelectorAll('.popup-actions button')].find(b => b.textContent.trim() === 'Talk to unit');
+    ok(gbtn && gbtn.disabled, 'popup: Talk to unit disabled for a gateway login');
+    // A name with quotes and markup: the click sends it exactly, shown as text.
+    const qbtn = rowOf(QNAME).querySelector('.direct-btn');
+    qbtn.click();
+    await wait(50);
+    const d = lastSent('direct');
+    ok(d && d.agency === 'ag' && d.user === QNAME, 'click sends the exact name: ' + JSON.stringify(d));
+    ok(!window.__xss && !$('tx-channel-name').querySelector('b'), 'no markup from the name');
+    ok($('tx-channel-name').textContent === 'Direct: ' + QNAME, 'transmit area says Direct: ' + $('tx-channel-name').textContent);
+    ok(document.querySelector('.tx-panel').classList.contains('direct') && $('tx-direct-back').style.display !== 'none'
+      && $('tx-direct-back').textContent === 'Back to Fire Dispatch', 'direct look + back button: ' + $('tx-direct-back').textContent);
+    ok(document.querySelector('#ptt-btn .ptt-label-text').textContent === 'HOLD TO TALK TO UNIT', 'PTT label says unit');
+    ok(rowOf(QNAME).classList.contains('direct-target'), 'unit row marked as the target');
+    // Transmit texts while direct.
+    isPTT = true; setPttUi('granted');
+    ok(txText() === 'Talking to ' + QNAME + ' only', 'granted text: ' + txText());
+    onControlPacket(preempt('Transmit limit'));
+    ok(txText() === 'Transmit limit: 60 seconds talking to a unit. Release, wait 2 seconds and key again.', 'direct transmit limit text: ' + txText());
+    await wait(6500);
+    isPTT = true; setPttUi('requested');
+    onControlPacket(denied(1, 'Engine1: not signed in'));
+    ok(txText() === 'Cannot talk to Engine1: not signed in', 'direct refusal text: ' + txText());
+    await wait(3000);
+    // Back to the channel.
+    $('tx-direct-back').click();
+    await wait(50);
+    const b = lastSent('direct');
+    ok(b && b.user === '' && directTarget === null && $('tx-channel-name').textContent === 'Fire Dispatch'
+      && !document.querySelector('.tx-panel').classList.contains('direct'), 'back to channel: ' + JSON.stringify(b) + ' ' + $('tx-channel-name').textContent);
+    // PTT (Space) goes out while a unit is the target; the server routes it.
+    talkToUnit('ag', 'Engine1');
+    await wait(20);
+    if (audioSupported()) {
+      const before = window.__sent.length;
+      micStream = {};
+      document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
+      await wait(50);
+      ok(window.__sent.slice(before).some(m => m.type === 'ptt' && m.down === true) && directTarget && directTarget.user === 'Engine1', 'Space keys while talking to a unit');
+      document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
+      micStream = null;
+      await wait(50);
+    } else {
+      out.push('SKIP Space PTT (no WebCodecs here)');
+    }
+    // The unit goes offline: back to the channel, with a notice.
+    const sock = __server.sockets[__server.sockets.length - 1];
+    const upd = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+    upd.data.clients = upd.data.clients.filter(c => c.username !== 'Engine1');
+    sock.push(upd);
+    await wait(50);
+    ok(directTarget === null && $('tx-channel-name').textContent === 'Fire Dispatch', 'offline unit: back to the channel');
+    ok($('tx-notice').style.display !== 'none' && /Engine1 went offline\. Talking on Fire Dispatch again\./.test($('tx-notice').textContent), 'offline notice: ' + $('tx-notice').textContent);
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+    // Server ends it (direct_end) / refuses it (ok:false).
+    talkToUnit('ag', 'Medic5');
+    sock.push({ type: 'direct_end', agency: 'ag', user: 'Medic5', why: 'offline' });
+    await wait(20);
+    ok(directTarget === null && /Medic5 went offline/.test($('tx-notice').textContent), 'direct_end: back to the channel');
+    talkToUnit('ag', 'Medic5');
+    sock.push({ type: 'direct', ok: false, agency: 'ag', user: 'Medic5', why: 'account disabled' });
+    await wait(20);
+    ok(directTarget === null && /Cannot talk to Medic5: account disabled/.test($('tx-notice').textContent), 'refused: back to the channel, says why');
+    // A unit's direct reply: who is talking, and Reply.
+    const frame = (sender, agency) => {
+      const s = new TextEncoder().encode(sender), a = new TextEncoder().encode(agency);
+      const b = new Uint8Array(1 + 2 + s.length + 2 + a.length + 3);
+      const v = new DataView(b.buffer);
+      v.setUint8(0, 0xA1); v.setUint16(1, s.length); b.set(s, 3); v.setUint16(3 + s.length, a.length); b.set(a, 5 + s.length);
+      b.set([0xF8, 1, 2], 5 + s.length + a.length);
+      return b.buffer;
+    };
+    const logLen = radioLog.length;
+    sock.onmessage({ data: frame(QNAME, 'ag') });
+    await wait(20);
+    ok($('status-direct-from').style.display !== 'none' && $('status-direct-from').textContent.includes('Direct from ' + QNAME) && !$('status-direct-from').querySelector('b b'), 'reply shown: ' + $('status-direct-from').textContent);
+    ok(radioLog.length === logLen, 'direct reply is not put in the radio log');
+    $('status-direct-from').querySelector('button').click();
+    await wait(20);
+    const r = lastSent('direct');
+    ok(directTarget && directTarget.user === QNAME && r.user === QNAME, 'Reply selects that unit');
+    ok(!window.__xss, 'no script from names');
+    talkOnChannelAgain();
   }
   run().catch(e => { out.push('FAIL exception ' + e.stack); fail++; }).finally(() => {
     const pre = document.createElement('pre'); pre.id = 'harness-result';

@@ -57,7 +57,9 @@ func TestPacketPanicIsRecovered(t *testing.T) {
 			panic("handler bug")
 		}
 	}
+	addUser(s, "a1", "bob", "bob-password-123")
 	addr := udp(7500)
+	mustLogin(t, s, sink, addr, "bob", "a1", "bob-password-123")
 	for i := 0; i < 3; i++ {
 		func() {
 			defer func() {
@@ -65,7 +67,7 @@ func TestPacketPanicIsRecovered(t *testing.T) {
 					t.Fatalf("panic escaped handlePacket: %v", r)
 				}
 			}()
-			s.handlePacket([]byte{PacketTypeHeartbeat, 0, 1, 'x'}, addr)
+			deliver(s, sink, addr, []byte{PacketTypeHeartbeat, 0, 1, 'x'})
 		}()
 	}
 	if _, logged := s.packetPanics.Load(PacketTypeHeartbeat); !logged {
@@ -73,8 +75,10 @@ func TestPacketPanicIsRecovered(t *testing.T) {
 	}
 	// Other packets are still handled.
 	s.testPacketHook = nil
-	s.handlePacket(append([]byte{PacketTypeAuthChallengeReq}, []byte{0, 1, 'x', 0, 2, 'a', '1'}...), addr)
-	_ = sink.take(addr)
+	deliver(s, sink, addr, joinPacket("bob", 2))
+	if c := s.clients[userKey("a1", "bob")]; c == nil || c.Channel != 2 {
+		t.Fatal("packets after a recovered panic are not handled")
+	}
 }
 
 // --- 2: (the gateway-exemption test lives in bridge_fixes_test.go) -------------
@@ -154,7 +158,7 @@ func TestMonitorIndexEmptiesAfterLeaving(t *testing.T) {
 		for i := 0; i < 20; i++ {
 			a := &net.UDPAddr{IP: net.IPv4(10, 0, 5, byte(i)), Port: 8000 + cycle}
 			name := fmt.Sprintf("u%d", i)
-			loginWith(t, s, sink, a, name, "a1", "password-123456", 0)
+			loginWith(t, s, sink, a, name, "a1", "password-123456")
 			join(s, a, name, i%3)
 			s.handleMonitorChannels(&MonitorChannelsPacket{Channels: []int{1, 50, 100, DirChannelMin + i}}, a)
 			s.handleLeave(a)
@@ -165,7 +169,7 @@ func TestMonitorIndexEmptiesAfterLeaving(t *testing.T) {
 	}
 	// Numbers no channel kind can sit on are dropped; every real kind kept.
 	a := udp(8100)
-	loginWith(t, s, sink, a, "u0", "a1", "password-123456", 0)
+	loginWith(t, s, sink, a, "u0", "a1", "password-123456")
 	join(s, a, "u0", 0)
 	s.handleMonitorChannels(&MonitorChannelsPacket{Channels: []int{1, 500, 30000, -1, 50, 99, 100, 150, 10000, 15000, 20000, 25000, 1}}, a)
 	got := s.clients[userKey("a1", "u0")].MonitoredChannels
@@ -389,16 +393,16 @@ func TestAgencyDeleteForgetsSharedChannels(t *testing.T) {
 	}
 }
 
-// --- 9: plain links never amplify, and paging still progresses --------------------------
+// --- 9: paging always progresses, one datagram per page ------------------------------------
 
-func TestCatalogPlainLinkNeverAmplifies(t *testing.T) {
+func TestCatalogPagesFitOneDatagram(t *testing.T) {
 	s, sink, addrs := catalogServer(t)
 	long := strings.Repeat("é", 32) // 64 bytes of name
 	area := strings.Repeat("é", 32)
 	for i := 0; i < 30; i++ {
 		addDir(t, s, dirCreateSpec{Name: long, Area: area, Owner: "a1", ShareAll: true, TxPolicy: txEveryone, Service: "emergency-management"})
 	}
-	// 400-byte padded requests (what the Android client sends) always progress.
+	// 400-byte padded requests (what the Android client sends) progress.
 	seen, offset := 0, uint32(0)
 	for offset < 30 {
 		s.catalog.limiter = nil
@@ -407,8 +411,8 @@ func TestCatalogPlainLinkNeverAmplifies(t *testing.T) {
 		var r *CatalogResponse
 		for _, p := range sink.take(addrs["bob"]) {
 			if p[0] == PacketTypeCatalogResponse {
-				if len(p) > 400 {
-					t.Fatalf("reply of %d bytes to a 400-byte request", len(p))
+				if len(p) > catalogMaxResponse {
+					t.Fatalf("reply of %d bytes: more than one datagram", len(p))
 				}
 				r, _ = ParseCatalogResponse(p)
 			}
@@ -421,18 +425,6 @@ func TestCatalogPlainLinkNeverAmplifies(t *testing.T) {
 	}
 	if seen != 30 {
 		t.Fatalf("paged %d", seen)
-	}
-	// A short request: never a bigger reply; count 0 with the real total
-	// when no entry fits.
-	s.catalog.limiter = nil
-	s.handleCatalogRequest(&CatalogRequest{Callsign: "bob", WireLen: 60}, addrs["bob"])
-	for _, p := range sink.take(addrs["bob"]) {
-		if p[0] == PacketTypeCatalogResponse {
-			r, _ := ParseCatalogResponse(p)
-			if len(p) > 60 || len(r.Entries) != 0 || r.Total != 30 {
-				t.Fatalf("short request: %d bytes, %d entries, total %d", len(p), len(r.Entries), r.Total)
-			}
-		}
 	}
 	if catalogMaxEntry+catalogRespHeader != 395 {
 		t.Fatalf("docs/SHARED_CHANNELS.md section 7 says 376 + 19 = 395; code has %d + %d", catalogMaxEntry, catalogRespHeader)

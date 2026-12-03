@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -77,7 +78,7 @@ func (f *fakeMesh) grantedUser() string {
 // SIP user on the bridged MeshRelay channel.
 func TestSipInviteTranslatesToFloor(t *testing.T) {
 	mesh := &fakeMesh{}
-	cfg := &SipGatewayConfig{Enabled: true, SipPort: 0, BridgeAgency: "ag", BridgeChannel: 0}
+	cfg := &SipGatewayConfig{Enabled: true, SipPort: 0, BridgeAgency: "ag", BridgeChannel: 0, AllowedPeers: []string{"127.0.0.1"}}
 	gw := NewSipGateway(cfg, mesh)
 	if err := gw.Start(); err != nil {
 		t.Fatalf("start: %v", err)
@@ -152,5 +153,28 @@ func TestRtpPassthroughStripsTypeByte(t *testing.T) {
 	}
 	if n != 4 || buf[0] != 0x80 {
 		t.Fatalf("expected 4-byte pure RTP starting 0x80, got %d bytes starting 0x%02X", n, buf[0])
+	}
+}
+
+// SIP from an address that is neither mcx_platform_host nor in
+// allowed_peers gets no answer, becomes no audio peer and gets no floor.
+func TestSipGatewayIgnoresUnlistedPeers(t *testing.T) {
+	mesh := &fakeMesh{}
+	cfg := &SipGatewayConfig{Enabled: true, SipPort: 0, BridgeAgency: "ag", BridgeChannel: 0,
+		AllowedPeers: []string{"198.51.100.0/24"}}
+	gw := NewSipGateway(cfg, mesh)
+	stranger := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 5060}
+	reg := "REGISTER sip:x SIP/2.0\r\nVia: v\r\nFrom: <sip:eve@x>\r\nTo: t\r\nCall-ID: c\r\nCSeq: 1 REGISTER\r\n\r\n"
+	gw.handleSip(reg, stranger)
+	gw.handleSip(strings.Replace(reg, "REGISTER sip", "INVITE sip", 1), stranger)
+	if len(gw.peers) != 0 || mesh.grantedUser() != "" {
+		t.Fatalf("a stranger became a peer (%d) or got the floor (%q)", len(gw.peers), mesh.grantedUser())
+	}
+	// An allowed peer is remembered, up to the cap.
+	for i := 0; i < 40; i++ {
+		gw.handleSip(reg, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 6000 + i})
+	}
+	if len(gw.peers) != sipMaxPeers {
+		t.Fatalf("%d peers kept, cap %d", len(gw.peers), sipMaxPeers)
 	}
 }

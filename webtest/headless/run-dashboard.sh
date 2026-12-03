@@ -15,7 +15,7 @@ python3 - "$TMP/site" <<'PY'
 import re, sys, os
 d = sys.argv[1]
 s = open(os.path.join(d, 'index.html')).read()
-s = re.sub(r'<script src="https://[^"]+"></script>\n?', '', s)   # CDN libraries: stubbed
+s = re.sub(r'<script src="vendor/chartjs/[^"]+"></script>\n?', '', s)   # Chart.js: stubbed (dashboard-pre.js)
 s = s.replace('<head>', '<head>\n<script src="dashboard-pre.js"></script>', 1)
 s = re.sub(r'(<script src="app\.js\?v=\d+"></script>)', r'\1\n<script src="dashboard-run.js"></script>', s)
 open(os.path.join(d, 'harness.html'), 'w').write(s)

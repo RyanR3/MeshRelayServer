@@ -99,12 +99,10 @@ one). Every chunk request counts, so a client should bound its concurrent
 fetches (the Android app: 3 images at a time, 3 chunk requests in flight for
 each). A request over the limit is not answered; ask again later.
 
-**No amplification on a plain link:** on a link without a secure session an
-answer is never larger than the request. The client pads its request with
-trailing bytes (any value) to get a bigger answer: pad IMAGE_REQUEST to 1200
-bytes for full 1100-byte chunks, IMAGE_TABLE_REQUEST to 1200 bytes for 59
-entries a page. A request too small for even the answer's header gets no
-answer. Over a secure session padding is not needed.
+**Padding:** these packets travel only inside a secure session (servers
+from v4.15.0 accept nothing else), so padding is not needed. Servers up to
+v4.14.0 also answered on plain links, never with more bytes than the request;
+there a client padded IMAGE_REQUEST and IMAGE_TABLE_REQUEST to 1200 bytes.
 
 ## 4. IMAGE_TABLE_REQUEST (0x3B), phone to server
 

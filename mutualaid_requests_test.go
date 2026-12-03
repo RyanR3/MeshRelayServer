@@ -11,7 +11,7 @@ import (
 )
 
 func newMARTestServer() *Server {
-	return &Server{
+	s := &Server{
 		agencies:          map[string]*Agency{},
 		mutualAidLinks:    map[string]*MutualAidLink{},
 		mutualAidRequests: map[string]*MutualAidRequest{},
@@ -20,6 +20,8 @@ func newMARTestServer() *Server {
 		channels:          map[string]*Channel{},
 		clients:           map[string]*Client{},
 	}
+	useTestIdentity(s)
+	return s
 }
 
 // A standing agreement is one-directional: it governs what an agency ACCEPTS.

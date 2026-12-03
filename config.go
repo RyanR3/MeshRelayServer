@@ -28,8 +28,14 @@ type Config struct {
 	// Speech-to-text helper + model (transcriber.go); default <install dir>/transcribe.
 	TranscribeDir string `json:"transcribe_dir,omitempty"`
 	DebugPprof    bool   `json:"debug_pprof,omitempty"`
-	TLSCertFile   string `json:"tls_cert_file,omitempty"`
-	TLSKeyFile    string `json:"tls_key_file,omitempty"`
+	// Minimum app versions (client_version.go): {"android": "4.4.0",
+	// "ios": "1.2.0"}; an older app is refused at sign-in with a message
+	// to update. RefuseUnversionedClients: also refuse an Android or iOS app
+	// that sends no version (today's iOS app sends just "ios"). Off by default.
+	MinClientVersions        map[string]string `json:"min_client_versions,omitempty"`
+	RefuseUnversionedClients bool              `json:"refuse_unversioned_clients,omitempty"`
+	TLSCertFile              string            `json:"tls_cert_file,omitempty"`
+	TLSKeyFile               string            `json:"tls_key_file,omitempty"`
 	// Running behind a reverse proxy (infra-TAK's Caddy, or any other):
 	// WebBind restricts the dashboard listener to one address ("127.0.0.1");
 	// TrustProxy honours X-Forwarded-For / X-Forwarded-Proto, but only on
@@ -58,8 +64,12 @@ type Config struct {
 	ManageToken string `json:"-"`
 	// TLSSelfSigned / TLSHosts (environment only): serve the dashboard over
 	// HTTPS with a self-signed certificate for these names (selfsigned.go).
-	TLSSelfSigned bool     `json:"-"`
-	TLSHosts      []string `json:"-"`
+	TLSSelfSigned bool     `json:"tls_self_signed,omitempty"`
+	TLSHosts      []string `json:"tls_hosts,omitempty"`
+	// selfSignedCert: TLSCertFile/TLSKeyFile point at the built-in
+	// self-signed pair (selfsigned.go), not at the operator's own files; they
+	// are not written back to config.json.
+	selfSignedCert bool
 	// MCX Step 2: the MCPTT domain for this deployment. Per-agency MCX identities
 	// are <callsign>@<agencyID>.<mcptt_domain> (e.g. medic1@alpha.mcptt.example.com).
 	// Empty disables MCX id derivation (ids fall back to the plain domain).
@@ -119,10 +129,14 @@ type SipGatewayConfig struct {
 	Enabled         bool   `json:"enabled"`
 	SipPort         int    `json:"sip_port"`          // default 5060
 	McxPlatformHost string `json:"mcx_platform_host"` // external MCX SIP host:port
-	McxDomain       string `json:"mcx_domain"`
-	GatewayMcxID    string `json:"gateway_mcx_id"` // SIP URI for this gateway
-	RtpPortRange    string `json:"rtp_port_range"` // e.g. "20000-20100"
-	TlsEnabled      bool   `json:"tls_enabled"`
+	// AllowedPeers: the only addresses (IPs or CIDR ranges) the gateway
+	// takes SIP from, besides mcx_platform_host's. Anyone else gets no
+	// answer, no audio and no floor. Empty = only mcx_platform_host.
+	AllowedPeers []string `json:"allowed_peers,omitempty"`
+	McxDomain    string   `json:"mcx_domain"`
+	GatewayMcxID string   `json:"gateway_mcx_id"` // SIP URI for this gateway
+	RtpPortRange string   `json:"rtp_port_range"` // e.g. "20000-20100"
+	TlsEnabled   bool     `json:"tls_enabled"`
 	// BridgeAgency/BridgeChannel: which MeshRelay agency:channel the gateway bridges
 	// to the external MCX group. Audio/floor cross this channel.
 	BridgeAgency  string `json:"bridge_agency"`
@@ -208,5 +222,11 @@ func dropRetiredConfigKeys(filename string) error {
 }
 
 func (c *Config) Save(filename string) error {
-	return writeJSONFileAtomic(filename, c)
+	cp := *c
+	if cp.selfSignedCert {
+		// Chosen at start-up, not configured: saving them would make the
+		// next start treat the self-signed pair as the operator's own.
+		cp.TLSCertFile, cp.TLSKeyFile = "", ""
+	}
+	return writeJSONFileAtomic(filename, &cp)
 }

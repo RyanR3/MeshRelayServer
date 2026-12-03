@@ -224,10 +224,9 @@ func TestLMRTxTimeLimitStillApplies(t *testing.T) {
 	f := newLTXFixture(t)
 	f.bridge.TxPolicy = LMRTxOwner
 	o1 := f.s.clients["own:o1"]
-	key := userKey("own", "o1") + "#100"
 	t0 := time.Now()
 	for d := time.Duration(0); d < bridgeMaxTx; d += 500 * time.Millisecond {
-		f.s.bridgeTx.allow(key, t0.Add(d-bridgeMaxTx), true)
+		f.s.bridgeTxAllowed(o1, t0.Add(d-bridgeMaxTx))
 	}
 	if f.s.bridgeTxAllowed(o1, t0) {
 		t.Fatal("a permitted user passed the transmit time limit")
@@ -620,6 +619,7 @@ func ltxWebServer(t *testing.T) (*Server, http.Handler) {
 	for _, a := range []string{"fire", "ems"} {
 		s.ensureLMRChannel(a, 100, "County VHF")
 	}
+	useTestIdentity(s)
 	return s, s.webHandler()
 }
 

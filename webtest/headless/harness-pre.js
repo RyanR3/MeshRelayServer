@@ -20,11 +20,17 @@ window.fetch = async (url) => {
   return new Response('[]', { status: 200 });
 };
 try { navigator.mediaDevices.getUserMedia = () => Promise.reject(new Error('test')); } catch (_) {}
+window.__UPDATE_FOR_TEST = null;
 const UPDATE = { type: 'update', data: {
   agencies: [{ id: 'ag', name: 'Test County' }],
   channels: [{ agency: 'ag', agency_name: 'Test County', channel: 2, name: 'Fire Dispatch', kind: 'channel' }],
-  clients: [{ agency_id: 'ag', username: 'Engine1', channel: 2 }, { agency_id: 'ag', username: 'Medic5', channel: 2, location: { lat: 41.7, lon: -74.8 } }],
+  // direct: a phone or ATAK plugin the console may talk to directly (server
+  // dispatch_direct.go); the gateway login has no "direct". A quote in a name
+  // must survive the onclick attributes.
+  clients: [{ agency_id: 'ag', username: 'Engine1', channel: 2, direct: true }, { agency_id: 'ag', username: 'Medic5', channel: 2, direct: true, location: { lat: 41.7, lon: -74.8 } },
+    { agency_id: 'ag', username: 'Gateway1', channel: 2 }, { agency_id: 'ag', username: `Unit 'Q" 7<b>`, channel: 2, direct: true }],
   tak_units: [] } };
+window.__UPDATE_FOR_TEST = UPDATE;
 class FakeWS {
   constructor(url) { this.url = url; this.readyState = 0; window.__server.sockets.push(this); window.__wsCount = (window.__wsCount || 0) + 1;
     setTimeout(() => { this.readyState = 1; this.onopen && this.onopen();

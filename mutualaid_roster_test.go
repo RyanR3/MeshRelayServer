@@ -22,6 +22,7 @@ func linkedServer(t *testing.T) *Server {
 	s.mutualAidLinks["l1"] = &MutualAidLink{
 		ID: "l1", Agencies: []string{"a1", "a2"}, Channel: 15, Active: true,
 	}
+	useTestIdentity(s)
 	return s
 }
 

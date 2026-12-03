@@ -168,6 +168,9 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 	if c == nil {
 		return
 	}
+	if req.Limit > 0 && !s.recFetch.request(addr.String(), nil, time.Now()) {
+		return // more list requests than any app makes (recording_limits.go)
+	}
 	if ok, _ := s.transcriber.ready(); !ok {
 		enabled = false
 	}
@@ -322,11 +325,21 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 	s.mu.RLock()
 	c, _ := s.findClientByAddr(addr)
 	agency := ""
+	account := s.authAccounts[addr.String()]
 	if c != nil {
 		agency = c.AgencyID
 	}
 	s.mu.RUnlock()
 	if c == nil || s.recorder == nil {
+		return
+	}
+	fetchKey := addr.String()
+	if account == "" {
+		account = userKey(c.AgencyID, c.Username)
+	}
+	// A request rate per session; a request while a stream runs waits for it
+	// (only the newest one waits).
+	if !s.recFetch.request(fetchKey, req, time.Now()) {
 		return
 	}
 	info := s.recorder.Find(req.ID)
@@ -349,7 +362,21 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 	if first < 0 || first >= total {
 		return
 	}
+	// One stream per session at a time, within the account's byte budget
+	// (recording_limits.go).
+	nbytes := count * trAudioChunk
+	if first+count == total {
+		nbytes = len(data) - first*trAudioChunk
+	}
+	if !s.recFetch.start(fetchKey, account, nbytes, req, time.Now()) {
+		return
+	}
 	go func() {
+		defer func() {
+			if next := s.recFetch.finish(fetchKey); next != nil {
+				s.handleRecordingAudioRequest(next, addr)
+			}
+		}()
 		for seq := first; seq < first+count; seq++ {
 			end := (seq + 1) * trAudioChunk
 			if end > len(data) {

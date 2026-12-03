@@ -34,15 +34,14 @@ const (
 	PacketTypeGroupCreate   byte = 0x05
 	PacketTypeGroupUpdate   byte = 0x06
 	PacketTypeDirectAudio   byte = 0x07
-	PacketTypeAuthRequest   byte = 0x08
+	PacketTypeAuthRequest   byte = 0x08 // the removed old sign-in: answered with the update notice only
 	PacketTypeAuthResponse  byte = 0x09
 	PacketTypeChannelSwitch byte = 0x0A
 
 	// Phase 4 key management packet types
 	PacketTypeKeyJoinRequest   byte = 0x0B
 	PacketTypeKeyJoinResponse  byte = 0x0C
-	PacketTypeAuthChallengeReq byte = 0x0D // Client requests challenge nonce
-	PacketTypeAuthChallenge    byte = 0x0E // Server sends challenge nonce
+	PacketTypeAuthChallengeReq byte = 0x0D // the removed old sign-in: answered with the update notice only
 	PacketTypeKeyAnnounce      byte = 0x0F // Wrapped key announcement for group propagation
 
 	// Opus-compressed audio. Body layout is identical to PacketTypeAudio
@@ -247,27 +246,6 @@ type JoinPacket struct {
 	Channel  int
 }
 
-// AuthRequestPacket represents a client authentication request
-type AuthRequestPacket struct {
-	Username     string
-	PasswordHash string // Legacy: SHA-256(password); Challenge-response: HMAC-SHA256(password, nonce)
-	AgencyID     string // optional, empty for older clients
-	Flags        byte   // optional trailing byte (AuthFlagDeviceKey); 0 from older clients
-	WireLen      int    // bytes received, type byte included (amplification.go)
-}
-
-// AuthChallengeRequestPacket - client requests a challenge nonce (Phase 4f)
-type AuthChallengeRequestPacket struct {
-	Username string
-	AgencyID string
-	WireLen  int // bytes received, type byte and any padding included (amplification.go)
-}
-
-// AuthChallengePacket - server sends a challenge nonce (Phase 4f)
-type AuthChallengePacket struct {
-	Nonce [32]byte
-}
-
 // AuthResponsePacket represents a server authentication response
 type AuthResponsePacket struct {
 	Success bool
@@ -385,20 +363,11 @@ func ParsePacket(data []byte) (byte, interface{}, error) {
 		return packetType, pkt, err
 	case PacketTypeLeave:
 		return packetType, nil, nil
+	case PacketTypeRoster2Request:
+		pkt, err := ParseRoster2Request(payload) // roster2.go
+		return packetType, pkt, err
 	case PacketTypeGroupCreate, PacketTypeGroupUpdate:
 		pkt, err := ParseGroupPacket(payload)
-		return packetType, pkt, err
-	case PacketTypeAuthRequest:
-		pkt, err := ParseAuthRequestPacket(payload)
-		if pkt != nil {
-			pkt.WireLen = len(data)
-		}
-		return packetType, pkt, err
-	case PacketTypeAuthChallengeReq:
-		pkt, err := ParseAuthChallengeRequestPacket(payload)
-		if pkt != nil {
-			pkt.WireLen = len(data)
-		}
 		return packetType, pkt, err
 	case PacketTypeKeyJoinRequest, PacketTypeKeyJoinResponse, PacketTypeKeyAnnounce:
 		// Pass through — relayed to channel peers
@@ -455,6 +424,18 @@ func ParseMonitorChannelsPacket(data []byte) (*MonitorChannelsPacket, error) {
 	return &MonitorChannelsPacket{Channels: chs}, nil
 }
 
+// Largest audio payload accepted in one packet. What the apps send per 20 ms
+// frame: Opus at 24 kbit/s is about 60 bytes (RFC 6716 caps one Opus frame
+// at 1,275), 16 kHz 16-bit PCM is 640 bytes, the console's frames are at
+// most 1,501. The cap (the recorder's, long-standing) leaves room for 100 ms
+// of PCM and stops a phone from storing 60 KB "frames" in a replay queue.
+const maxAudioFrameBytes = 4000
+
+// Largest payload of a person-to-person packet (0x07): talk-burst audio as
+// above, positions, and call media, which the apps cut into 1,000-byte
+// pieces.
+const maxDirectPayloadBytes = 4096
+
 // ParseAudioPacket parses an audio packet (matches Android AudioPacket.fromBytes)
 func ParseAudioPacket(data []byte) (*AudioPacket, error) {
 	buf := bytes.NewReader(data)
@@ -482,8 +463,9 @@ func ParseAudioPacket(data []byte) (*AudioPacket, error) {
 		return nil, err
 	}
 
-	// Validate audio length
-	if audioLen < 0 || audioLen > 10*1024*1024 {
+	// Validate audio length: no real codec frame comes near the cap
+	// (maxAudioFrameBytes).
+	if audioLen < 0 || audioLen > maxAudioFrameBytes {
 		return nil, errors.New("invalid audio length")
 	}
 
@@ -543,8 +525,9 @@ func ParseDirectAudioPacket(data []byte) (*DirectAudioPacket, error) {
 		return nil, err
 	}
 
-	// Validate audio length
-	if audioLen < 0 || audioLen > 10*1024*1024 {
+	// Validate length: call media pieces and positions are far smaller
+	// (maxDirectPayloadBytes).
+	if audioLen < 0 || audioLen > maxDirectPayloadBytes {
 		return nil, errors.New("invalid audio length")
 	}
 
@@ -922,60 +905,6 @@ func CreateGroupPacket(packetType byte, packet *GroupPacket) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ParseAuthRequestPacket parses an auth request packet
-func ParseAuthRequestPacket(data []byte) (*AuthRequestPacket, error) {
-	buf := bytes.NewReader(data)
-
-	// Read username length
-	var usernameLen int16
-	if err := binary.Read(buf, binary.BigEndian, &usernameLen); err != nil {
-		return nil, err
-	}
-	if usernameLen < 0 || usernameLen > 256 {
-		return nil, errors.New("invalid username length")
-	}
-	usernameBytes, err := readN(buf, int(usernameLen))
-	if err != nil {
-		return nil, err
-	}
-
-	// Read password hash length
-	var hashLen int16
-	if err := binary.Read(buf, binary.BigEndian, &hashLen); err != nil {
-		return nil, err
-	}
-	if hashLen < 0 || hashLen > 256 {
-		return nil, errors.New("invalid password hash length")
-	}
-	hashBytes, err := readN(buf, int(hashLen))
-	if err != nil {
-		return nil, err
-	}
-
-	// Optionally read agency ID (new clients send it, old clients don't)
-	var agencyID string
-	var flags byte
-	if buf.Len() >= 2 {
-		var agencyLen int16
-		if err := binary.Read(buf, binary.BigEndian, &agencyLen); err == nil && agencyLen >= 0 && agencyLen <= 256 {
-			if agencyBytes, err := readN(buf, int(agencyLen)); err == nil {
-				agencyID = string(agencyBytes)
-				// Then an optional flags byte (servers before 4.7 ignore it).
-				if b, err := buf.ReadByte(); err == nil {
-					flags = b
-				}
-			}
-		}
-	}
-
-	return &AuthRequestPacket{
-		Username:     string(usernameBytes),
-		PasswordHash: string(hashBytes),
-		AgencyID:     agencyID,
-		Flags:        flags,
-	}, nil
-}
-
 // SerializeChannelSwitch serializes a channel switch packet for transmission
 func SerializeChannelSwitch(packet *ChannelSwitchPacket) []byte {
 	buf := new(bytes.Buffer)
@@ -1023,47 +952,5 @@ func SerializeAuthResponse(packet *AuthResponsePacket) []byte {
 	binary.Write(buf, binary.BigEndian, int16(len(msgBytes)))
 	buf.Write(msgBytes)
 
-	return buf.Bytes()
-}
-
-// ParseAuthChallengeRequestPacket parses a challenge request from the client
-func ParseAuthChallengeRequestPacket(data []byte) (*AuthChallengeRequestPacket, error) {
-	buf := bytes.NewReader(data)
-
-	// Username
-	var usernameLen int16
-	if err := binary.Read(buf, binary.BigEndian, &usernameLen); err != nil {
-		return nil, err
-	}
-	if usernameLen <= 0 || usernameLen > 256 {
-		return nil, errors.New("invalid username length")
-	}
-	usernameBytes, err := readN(buf, int(usernameLen))
-	if err != nil {
-		return nil, err
-	}
-
-	// AgencyID (optional — remaining bytes)
-	var agencyID string
-	if buf.Len() >= 2 {
-		var agencyLen int16
-		if err := binary.Read(buf, binary.BigEndian, &agencyLen); err == nil && agencyLen > 0 && agencyLen <= 256 {
-			if agencyBytes, err := readN(buf, int(agencyLen)); err == nil {
-				agencyID = string(agencyBytes)
-			}
-		}
-	}
-
-	return &AuthChallengeRequestPacket{
-		Username: string(usernameBytes),
-		AgencyID: agencyID,
-	}, nil
-}
-
-// SerializeAuthChallenge serializes a challenge nonce for the client
-func SerializeAuthChallenge(nonce [32]byte) []byte {
-	buf := new(bytes.Buffer)
-	buf.WriteByte(PacketTypeAuthChallenge)
-	buf.Write(nonce[:])
 	return buf.Bytes()
 }

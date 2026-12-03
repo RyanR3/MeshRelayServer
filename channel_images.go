@@ -1209,16 +1209,6 @@ func (s *Server) imageRequester(callsign string, addr *net.UDPAddr) (agency, lim
 	return c.AgencyID, limitKey, true
 }
 
-// replyBudget: the largest answer allowed. One datagram; on a plain link
-// never larger than the request (amplification.go's rule).
-func (s *Server) replyBudget(addr *net.UDPAddr, wireLen int) int {
-	max := catalogMaxResponse
-	if !s.addrIsSecure(addr.String()) && wireLen < max {
-		max = wireLen
-	}
-	return max
-}
-
 func (s *Server) handleImageTableRequest(q *ImageTableRequest, addr *net.UDPAddr) {
 	if q == nil {
 		return
@@ -1227,7 +1217,9 @@ func (s *Server) handleImageTableRequest(q *ImageTableRequest, addr *net.UDPAddr
 	if !ok || !s.imageRequestAllow(key) {
 		return
 	}
-	max := s.replyBudget(addr, q.WireLen)
+	// One datagram. (Answers go only inside the phone's secure session, so
+	// a forged source address cannot receive one.)
+	max := catalogMaxResponse
 	if max < chImgTableHeader {
 		return
 	}
@@ -1246,7 +1238,9 @@ func (s *Server) handleImageRequest(q *ImageRequest, addr *net.UDPAddr) {
 	if !ok || !s.imageRequestAllow(key) {
 		return
 	}
-	max := s.replyBudget(addr, q.WireLen)
+	// One datagram. (Answers go only inside the phone's secure session, so
+	// a forged source address cannot receive one.)
+	max := catalogMaxResponse
 	if max < chImgRespHeader {
 		return // the client pads its request (docs/CHANNEL_IMAGES.md)
 	}

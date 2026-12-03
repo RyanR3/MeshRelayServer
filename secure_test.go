@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,17 +37,52 @@ type secPhone struct {
 	s2c  cipher.AEAD
 	send uint32
 	msg  string
+
+	authTook time.Duration // how long the server took over step 3
+	client   string        // the client name it sends ("" = "test 1.0")
 }
 
 func newSecServer(t *testing.T) (*Server, *secSink) {
-	s, sink := newSecTestServer(t)
-	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	return newSecTestServer(t) // with the test identity key
+}
+
+// testIdentityKey: every test server has the same identity key (unless a
+// test installs another), so the slow verifier derivations of a credential
+// are made once per test run (memoDerive).
+var testIdentityKey = func() *ecdh.PrivateKey {
+	k, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x5a}, 32))
 	if err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
-	s.identity = k
+	return k
+}()
+
+// useTestIdentity gives s the test identity key if it has none.
+func useTestIdentity(s *Server) {
+	if s.identityKey() == nil {
+		s.setIdentity(testIdentityKey)
+	}
+	s.sec.mu.Lock()
 	s.sec.init()
-	return s, sink
+	s.sec.mu.Unlock()
+}
+
+var memoDerives sync.Map // "hash|serverPub|user" -> derived
+
+type derived struct {
+	clientKey [32]byte
+	v         scramVerifier
+}
+
+// memoDerive is scramDerive, remembered for the whole test run.
+func memoDerive(hashHex string, serverPub []byte, username string) ([32]byte, scramVerifier) {
+	key := hashHex + "|" + hex.EncodeToString(serverPub) + "|" + username
+	if d, ok := memoDerives.Load(key); ok {
+		return d.(derived).clientKey, d.(derived).v
+	}
+	ck, v := scramDerive(hashHex, serverPub, username)
+	memoDerives.Store(key, derived{ck, v})
+	return ck, v
 }
 
 func secPutStr(b []byte, v string) []byte {
@@ -58,6 +94,34 @@ func secPutStr(b []byte, v string) []byte {
 // or a QR token). It returns the server's status byte (1 = signed in).
 func (p *secPhone) signIn(username, agency, credential string) byte {
 	p.t.Helper()
+	return p.signInP(username, agency, hashPassword(credential))
+}
+
+// signInP is signIn with the credential input P (hex SHA-256 of the
+// credential) given directly: what someone holding a stored hash would try.
+func (p *secPhone) signInP(username, agency, P string) byte {
+	p.t.Helper()
+	auth, finish := p.prepareAuth(username, agency, P)
+	authStart := time.Now()
+	p.s.handlePacket(auth, p.addr)
+	p.authTook = time.Since(authStart)
+	var ar []byte
+	for _, pk := range p.sink.takeRaw(p.addr) {
+		if pk[0] == PacketTypeSecAuthReply {
+			ar = pk
+		}
+	}
+	if ar == nil {
+		p.t.Fatal("no auth reply")
+	}
+	return finish(ar)
+}
+
+// prepareAuth does steps 1-2 of a sign-in (hello, its reply) and returns
+// the auth (step 3) to send, and what to do with its reply. The phone's
+// session is set only by finish.
+func (p *secPhone) prepareAuth(username, agency, P string) (auth []byte, finish func(ar []byte) byte) {
+	p.t.Helper()
 	eph, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	cNonce := make([]byte, 16)
 	rand.Read(cNonce)
@@ -65,10 +129,22 @@ func (p *secPhone) signIn(username, agency, credential string) byte {
 	hello = append(hello, cNonce...)
 	p.sink.take(p.addr)
 	p.s.handlePacket(hello, p.addr)
-	var rep []byte
-	for _, pk := range p.sink.take(p.addr) {
+	var rep, cookie []byte
+	for _, pk := range p.sink.takeRaw(p.addr) {
 		if pk[0] == PacketTypeSecHelloReply {
 			rep = pk
+		}
+		if pk[0] == PacketTypeSecRetry && len(pk) == 18 {
+			cookie = pk[2:]
+		}
+	}
+	if rep == nil && cookie != nil {
+		// The server is busy: come back with its cookie (as every app does).
+		p.s.handlePacket(append(hello, cookie...), p.addr)
+		for _, pk := range p.sink.takeRaw(p.addr) {
+			if pk[0] == PacketTypeSecHelloReply {
+				rep = pk
+			}
 		}
 	}
 	if len(rep) != 3+32+32+16+32 {
@@ -89,7 +165,7 @@ func (p *secPhone) signIn(username, agency, credential string) byte {
 		p.t.Fatal("server hello tag does not verify")
 	}
 
-	clientKey, v := scramDerive(hashPassword(credential), S, username)
+	clientKey, v := memoDerive(P, S, username)
 	am := secHash([]byte("MRS1-auth"), th1[:], []byte(username))
 	sig := computeHmacSha256(v.storedKey[:], am[:])
 	proof := make([]byte, 32)
@@ -101,24 +177,23 @@ func (p *secPhone) signIn(username, agency, credential string) byte {
 	plain = secPutStr(plain, agency)
 	plain = append(plain, 0)
 	plain = append(plain, proof...)
-	plain = secPutStr(plain, "test 1.0")
+	cn := p.client
+	if cn == "" {
+		cn = "test 1.0"
+	}
+	plain = secPutStr(plain, cn)
 	n := make([]byte, 12)
 	rand.Read(n)
 	ct := secAEAD(secExpand(prk, "MRS1 hs c2s", th1[:])).Seal(nil, n, plain, th1[:])
-	auth := append([]byte{PacketTypeSecAuth, secVersion, slot}, eph.PublicKey().Bytes()...)
+	auth = append([]byte{PacketTypeSecAuth, secVersion, slot}, eph.PublicKey().Bytes()...)
 	auth = append(auth, cNonce...)
 	auth = append(auth, n...)
 	auth = append(auth, ct...)
-	p.s.handlePacket(auth, p.addr)
-	var ar []byte
-	for _, pk := range p.sink.take(p.addr) {
-		if pk[0] == PacketTypeSecAuthReply {
-			ar = pk
-		}
-	}
-	if ar == nil {
-		p.t.Fatal("no auth reply")
-	}
+	return auth, func(ar []byte) byte { return p.finishAuth(ar, ct, n, th1, prk, v, am, S) }
+}
+
+func (p *secPhone) finishAuth(ar, ct, n []byte, th1 [32]byte, prk []byte, v scramVerifier, am [32]byte, S []byte) byte {
+	p.t.Helper()
 	ctHash := sha256.Sum256(ct)
 	th3 := secHash([]byte("MRS1-th3"), th1[:], n, ctHash[:])
 	body, err := secAEAD(secExpand(prk, "MRS1 hs s2c", th1[:])).Open(nil, ar[2:14], ar[14:], th3[:])
@@ -161,7 +236,7 @@ func (p *secPhone) sendInner(inner []byte) { p.sendFrom(p.addr, inner) }
 // recv returns the decrypted packets the server sent to addr; plain counts
 // anything that arrived outside the secure layer.
 func (p *secPhone) recv(addr *net.UDPAddr) (inner [][]byte, plain int) {
-	for _, pk := range p.sink.take(addr) {
+	for _, pk := range p.sink.takeRaw(addr) {
 		if pk[0] != PacketTypeSecData || binary.BigEndian.Uint32(pk[1:5]) != p.sid {
 			plain++
 			continue
@@ -288,7 +363,7 @@ func TestSecureQREnrollmentIssuesDeviceKey(t *testing.T) {
 	s, sink := newSecServer(t)
 	s.config.UsersFile = t.TempDir() + "/users.json"
 	addUser(s, "a1", "medic", "medic-password-1")
-	token := s.GenerateEnrollmentToken("medic", "a1", "")
+	token := s.GenerateEnrollmentToken("medic", "a1")
 	p := &secPhone{t: t, s: s, sink: sink, addr: udp(9201)}
 	if p.signIn("medic", "a1", token) != 1 {
 		t.Fatalf("QR sign-in failed: %q", p.msg)
@@ -303,7 +378,7 @@ func TestSecureQREnrollmentIssuesDeviceKey(t *testing.T) {
 		t.Fatalf("expected a plain device key inside the encrypted reply, got %q", p.msg)
 	}
 	u := s.users[userKey("a1", "medic")]
-	if len(u.Devices) != 1 || u.Devices[0].Legacy || u.PasswordHash != hashPassword("medic-password-1") {
+	if len(u.Devices) != 1 || u.Devices[0].Legacy || !pwIs(s, u, "medic-password-1") {
 		t.Fatal("QR did not create exactly one device key, or touched the password")
 	}
 	p2 := &secPhone{t: t, s: s, sink: sink, addr: udp(9202), pinned: p.pinned}
@@ -317,17 +392,9 @@ func TestSecureQREnrollmentIssuesDeviceKey(t *testing.T) {
 	}
 }
 
-// The old protocol still works beside the secure one, and a repeated auth
-// (lost reply) gets the same answer.
-func TestSecureCoexistsWithOldProtocolAndHelloFloodStoresNothing(t *testing.T) {
-	s, sink := newSecServer(t)
-	addUser(s, "a1", "medic", "medic-password-1")
-	if !login(t, s, sink, udp(9301), "medic", "a1", "medic-password-1") {
-		t.Fatal("old protocol sign-in stopped working")
-	}
-	if s.addrIsSecure(udp(9301).String()) {
-		t.Fatal("an old-protocol address was marked secure")
-	}
+// Forged hello floods store nothing.
+func TestHelloFloodStoresNothing(t *testing.T) {
+	s, _ := newSecServer(t)
 	// Forged hello floods store nothing.
 	for i := 0; i < 500; i++ {
 		b := append([]byte{PacketTypeSecHello, secVersion}, make([]byte, 48)...)

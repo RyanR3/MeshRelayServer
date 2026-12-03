@@ -166,9 +166,12 @@ func positiveOr(v, def int) int {
 }
 
 // enrollTLSConfig verifies the enrollment port's chain against the given CA
-// PEMs or the system roots. The host name is not checked: TAK is reached via
-// the Docker host gateway, and its certificate names the TAK server instead.
-func enrollTLSConfig(trustPEMs []string) *tls.Config {
+// PEMs, or against the system roots FOR host. Against the TAK CA the host
+// name is not checked: TAK is reached via the Docker host gateway, and its
+// certificate names the TAK server instead. Against the public roots it must
+// be: any publicly trusted certificate for any domain would pass otherwise,
+// and receive the TAK enrollment password.
+func enrollTLSConfig(trustPEMs []string, host string) *tls.Config {
 	pool := x509.NewCertPool()
 	for _, p := range trustPEMs {
 		pool.AppendCertsFromPEM([]byte(p))
@@ -195,8 +198,9 @@ func enrollTLSConfig(trustPEMs []string) *tls.Config {
 			if _, err = leaf.Verify(opts); err == nil {
 				return nil
 			}
-			if sys != nil {
+			if sys != nil && host != "" {
 				opts.Roots = sys
+				opts.DNSName = host
 				if _, err2 := leaf.Verify(opts); err2 == nil {
 					return nil
 				}

@@ -8,14 +8,14 @@ package main
 //
 // Enrollment QR (dashboard → Users → QR):
 //   - The QR's token works ONCE, for 15 minutes. The first phone to sign in
-//     with it gets its own random device key, sent encrypted under the token,
-//     and the token is destroyed. A photo or screenshot of the QR is useless
-//     afterwards. The account's password is never touched, so the password an
-//     admin set keeps working in the app and on the dashboard.
-//   - An app too old to take a device key (it doesn't set AuthFlagDeviceKey)
-//     keeps the token as its password: the token is bound as a "legacy"
-//     device key. That phone keeps working, but so would a copy of its QR —
-//     the dashboard marks those, and "Sign out phones" removes them.
+//     with it gets its own random device key, inside the encrypted sign-in
+//     reply, and the token is destroyed. A photo or screenshot of the QR is
+//     useless afterwards. The account's password is never touched, so the
+//     password an admin set keeps working in the app and on the dashboard.
+//   - Keys marked "legacy" were made by older servers for apps too old
+//     to take a device key: the token itself was kept as that phone's key.
+//     They still sign in (with the encrypted sign-in), and so would a copy of
+//     that QR; the dashboard marks them, and "Sign out phones" removes them.
 //
 // Sessions: every signed-in address records which account and which
 // credential (password or a device key) it used. Deleting or renaming an
@@ -36,10 +36,6 @@ import (
 )
 
 const (
-	// AuthFlagDeviceKey (auth request flags byte): the app can store a
-	// server-issued device key after a QR enrollment.
-	AuthFlagDeviceKey byte = 0x01
-
 	enrollTokenLife = 15 * time.Minute
 	// A phone whose reply carrying the device key was lost (UDP), or whose
 	// app opens two connections at startup, may use the same QR again from
@@ -59,11 +55,15 @@ const (
 
 // DeviceKey is one phone's credential for an account, issued by a QR.
 type DeviceKey struct {
-	ID        string `json:"id"`
-	Hash      string `json:"hash"` // SHA-256 hex of the secret, the HMAC key, like a password hash
-	Legacy    bool   `json:"legacy,omitempty"`
-	CreatedAt string `json:"created_at"`
-	LastUsed  string `json:"last_used,omitempty"`
+	ID string `json:"id"`
+	// Verifiers: one per login name the key signs in with (credentials.go).
+	// Hash: the old form (SHA-256 of the secret), read from files of older
+	// servers only and converted at start-up (or on import); never written.
+	Verifiers []*Verifier `json:"verifiers,omitempty"`
+	Hash      string      `json:"hash,omitempty"`
+	Legacy    bool        `json:"legacy,omitempty"`
+	CreatedAt string      `json:"created_at"`
+	LastUsed  string      `json:"last_used,omitempty"`
 	// IP the key was issued to, for the dashboard.
 	EnrolledFrom string `json:"enrolled_from,omitempty"`
 }
@@ -73,7 +73,7 @@ type authSession struct {
 	at   time.Time
 	cred string // credPassword, credGuest, or "dev:<id>"
 	// client: the client name the secure sign-in carried ("android 4.0.4",
-	// "ios", "atak-plugin", ...; "" for the older challenge-response sign-in).
+	// "ios", "atak-plugin", ...; "" when the app sent none).
 	client string
 	// sid numbers sign-ins (one per recordAuthLocked); joined: the session
 	// has JOINed once (emergency_sync.go).
@@ -102,93 +102,65 @@ func randomHexBytes(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// deviceKeyWrap is the one-time pad that carries a new device key to the
-// phone: HMAC-SHA256(SHA-256(token), "meshrelay-device-key|" + nonce). Only
-// someone who holds the QR token can unwrap it.
-func deviceKeyWrap(token string, nonce [32]byte) []byte {
-	msg := append([]byte("meshrelay-device-key|"), nonce[:]...)
-	return computeHmacSha256([]byte(hashPassword(token)), msg)
+// preparedDeviceKey is a new phone key, made before the server lock is
+// taken (secure.go) and stored by issueDeviceKeyLocked if the QR sign-in
+// goes through.
+type preparedDeviceKey struct {
+	secret   []byte    // 32 random bytes; the phone's credential is their hex
+	verifier *Verifier // its verifier for the login name it was made for
 }
 
-// deviceKeyTag proves a "|devkey=" reply came from a server that holds the QR
-// token: HMAC-SHA256(SHA-256(token), "meshrelay-device-key-tag|" + nonce +
-// key). The app checks it before storing the key, so a forged reply cannot
-// replace a phone's credential with junk.
-func deviceKeyTag(token string, nonce [32]byte, secret []byte) string {
-	msg := append([]byte("meshrelay-device-key-tag|"), nonce[:]...)
-	msg = append(msg, secret...)
-	return hex.EncodeToString(computeHmacSha256([]byte(hashPassword(token)), msg))
+// newPreparedDeviceKey makes a device key and its verifier for login name
+// (the slow part: call it without s.mu).
+func (s *Server) newPreparedDeviceKey(name string) (*preparedDeviceKey, error) {
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, err
+	}
+	v := s.passwordVerifier(hex.EncodeToString(secret), name)
+	if v == nil {
+		return nil, errors.New("no server identity key")
+	}
+	return &preparedDeviceKey{secret: secret, verifier: v}, nil
 }
 
 // issueDeviceKeyLocked finishes a QR sign-in: destroys the token's
-// usefulness, stores the phone's credential and returns the "|devkey=" reply
-// suffix ("" for a legacy app). Caller holds s.mu.
-//
-// plain: the reply travels inside the secure handshake's encryption, so the
-// key is sent as it is ("|devkey=<hex>") instead of wrapped under the token.
-func (s *Server) issueDeviceKeyLocked(user *UserAccount, et *EnrollmentToken, nonce [32]byte, flags byte, addr *net.UDPAddr, plain bool) (cred, suffix string, err error) {
+// usefulness, stores the phone's credential (from nk) and returns the
+// "|devkey=<hex>" reply suffix. The reply travels inside the secure
+// handshake's encryption, so the key is sent as it is. Caller holds s.mu.
+func (s *Server) issueDeviceKeyLocked(user *UserAccount, et *EnrollmentToken, nk *preparedDeviceKey, addr *net.UDPAddr) (cred, suffix string, err error) {
 	now := time.Now()
 	// A retry within the grace window (lost reply, or the app opening two
 	// connections at once) gets the SAME key again, so every connection of
 	// that phone ends up holding the one key the server keeps.
 	if et.DeviceID != "" {
 		for _, d := range user.Devices {
-			if d.ID != et.DeviceID {
-				continue
-			}
-			if flags&AuthFlagDeviceKey != 0 && et.pendingSecret != nil {
-				if plain {
-					return deviceCred(d.ID), "|devkey=" + hex.EncodeToString(et.pendingSecret), nil
-				}
-				pad := deviceKeyWrap(et.Token, nonce)
-				wrapped := make([]byte, 32)
-				for i := range et.pendingSecret {
-					wrapped[i] = et.pendingSecret[i] ^ pad[i]
-				}
-				return deviceCred(d.ID), "|devkey=" + hex.EncodeToString(wrapped) +
-					"|devtag=" + deviceKeyTag(et.Token, nonce, et.pendingSecret), nil
-			}
-			if flags&AuthFlagDeviceKey == 0 && d.Legacy {
-				return deviceCred(d.ID), "", nil
+			if d.ID == et.DeviceID && et.pendingSecret != nil {
+				return deviceCred(d.ID), "|devkey=" + hex.EncodeToString(et.pendingSecret), nil
 			}
 		}
-		// Different kind of app on the retry: replace the first key.
+		// The first key is gone (signed out meanwhile): replace it.
 		removeDeviceKey(user, et.DeviceID)
+	}
+	if nk == nil {
+		return "", "", errors.New("no device key prepared")
 	}
 	id, err := randomHexBytes(8)
 	if err != nil {
 		return "", "", err
 	}
-	dk := &DeviceKey{ID: id, CreatedAt: now.Format(time.RFC3339), EnrolledFrom: addr.IP.String()}
-	if flags&AuthFlagDeviceKey != 0 {
-		secret := make([]byte, 32)
-		if _, err := rand.Read(secret); err != nil {
-			return "", "", err
-		}
-		secretHex := hex.EncodeToString(secret)
-		dk.Hash = hashPassword(secretHex)
-		et.pendingSecret = secret
-		if plain {
-			suffix = "|devkey=" + secretHex
-		} else {
-			pad := deviceKeyWrap(et.Token, nonce)
-			wrapped := make([]byte, 32)
-			for i := range secret {
-				wrapped[i] = secret[i] ^ pad[i]
-			}
-			suffix = "|devkey=" + hex.EncodeToString(wrapped) + "|devtag=" + deviceKeyTag(et.Token, nonce, secret)
-		}
-	} else {
-		dk.Hash = hashPassword(et.Token)
-		dk.Legacy = true
-	}
+	secretHex := hex.EncodeToString(nk.secret)
+	dk := &DeviceKey{ID: id, CreatedAt: now.Format(time.RFC3339), EnrolledFrom: addr.IP.String(),
+		Verifiers: []*Verifier{nk.verifier}}
+	et.pendingSecret = nk.secret
 	user.Devices = append(user.Devices, dk)
 	if et.UsedAt.IsZero() {
 		et.UsedAt = now
 		et.UsedFrom = addr.IP.String()
+		et.UsedFromAddr = addr.String()
 	}
 	et.DeviceID = id
-	return deviceCred(id), suffix, nil
+	return deviceCred(id), "|devkey=" + secretHex, nil
 }
 
 func removeDeviceKey(user *UserAccount, id string) {
@@ -202,7 +174,14 @@ func removeDeviceKey(user *UserAccount, id string) {
 }
 
 // enrollTokenUsable: unused and unexpired, or within the retry grace from
-// the address that used it.
+// the address and port that used it.
+//
+// The encrypted sign-in's own retry (the phone repeats its step 3 when the
+// reply is lost) is answered from the session table without coming here, and
+// a phone that starts its handshake again does so from the same socket: so
+// the retry must come from the same address AND port. Anyone else behind the
+// same public address (a carrier NAT) who also holds the QR does not get the
+// phone's new key.
 func enrollTokenUsable(et *EnrollmentToken, addr *net.UDPAddr, now time.Time) bool {
 	if et.IsGuest {
 		return now.Before(et.ExpiresAt)
@@ -210,7 +189,10 @@ func enrollTokenUsable(et *EnrollmentToken, addr *net.UDPAddr, now time.Time) bo
 	if et.UsedAt.IsZero() {
 		return now.Before(et.ExpiresAt)
 	}
-	return now.Sub(et.UsedAt) < enrollRetryGrace && addr != nil && addr.IP.String() == et.UsedFrom
+	if now.Sub(et.UsedAt) >= enrollRetryGrace || addr == nil {
+		return false
+	}
+	return addr.String() == et.UsedFromAddr
 }
 
 // recordAuthLocked marks addr as signed in to account key with cred.
@@ -228,11 +210,13 @@ func (s *Server) recordAuthLocked(addr string, agencyID, key, cred string) {
 	}
 	s.authSeq++
 	s.authSessions[addr] = authSession{at: time.Now(), cred: cred, sid: s.authSeq}
+	s.authMirror.Store(addr, struct{}{})
 }
 
 // forgetAddrAuthLocked removes every sign-in record for addr.
 func (s *Server) forgetAddrAuthLocked(addr string) {
 	s.secCloseAddr(addr) // its secure session ends with the sign-in
+	s.authMirror.Delete(addr)
 	delete(s.authenticatedAddrs, addr)
 	delete(s.authAccounts, addr)
 	delete(s.authSessions, addr)
@@ -241,10 +225,15 @@ func (s *Server) forgetAddrAuthLocked(addr string) {
 // dropAddrAuthLocked forgets addr's sign-in unless another client (not
 // except) is still using that address. Caller holds s.mu.
 func (s *Server) dropAddrAuthLocked(addr string, except *Client) {
-	for _, c := range s.clients {
-		if c != except && c.Addr != nil && c.Addr.String() == addr {
-			return
+	m := matchAddr(addr)
+	found := false
+	s.eachClientAtLocked(addr, func(c *Client) {
+		if c != except && m.is(c.Addr) {
+			found = true
 		}
+	})
+	if found {
+		return
 	}
 	s.forgetAddrAuthLocked(addr)
 }

@@ -33,6 +33,7 @@ func main() {
 	}
 
 	applyEnvOverrides(config)
+	noProxyWhenSelfServing(config)
 
 	// Override with command line flags
 	if *pttPort != 5000 {

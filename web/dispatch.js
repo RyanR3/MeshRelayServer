@@ -20,6 +20,10 @@ let directory = { agencies: [], channels: [] };
 let units = [];                 // field units (consoles filtered out)
 let takUnits = [];              // TAK users from the agency's TAK Server (tak.go)
 let txKey = loadPref('cmd.tx', '');            // "agency:channel" we transmit on
+// Talking to one unit instead of the channel ("Talk to unit", server
+// dispatch_direct.go): { agency, user }, or null. Not saved: after a reload
+// the console talks on its channel again.
+let directTarget = null;
 const monitored = new Set(loadPref('cmd.monitor', []));
 // Agency groups start closed; this remembers the ones the dispatcher opened.
 const expandedAgencies = new Set(loadPref('cmd.expanded', []));
@@ -212,6 +216,7 @@ function connectDispatchWS() {
             if (!e.data.byteLength) return;
             const t = new Uint8Array(e.data, 0, 1)[0];
             if (t === FRAME_AUDIO_OUT) onAudioFrame(e.data);
+            else if (t === FRAME_DIRECT_OUT) onDirectFrame(e.data);
             else onControlPacket(e.data);
             return;
         }
@@ -229,6 +234,9 @@ function connectDispatchWS() {
         else if (msg.type === 'transcript') onTranscript(msg);
         else if (msg.type === 'shared_kept') onSharedKept(msg);
         else if (msg.type === 'shared_removed') onSharedRemoved(msg);
+        else if (msg.type === 'direct') onDirectAnswer(msg);
+        else if (msg.type === 'direct_end') onDirectEnd(msg);
+        else if (msg.type === 'direct_unplayable') onDirectUnplayable(msg);
     };
 }
 
@@ -251,6 +259,8 @@ function sendTuning() {
         if (channel === 'all') ws.send(JSON.stringify({ type: 'channel', channel: 0, agency, allcall: true }));
         else ws.send(JSON.stringify({ type: 'channel', channel, agency }));
     }
+    // After the channel: a channel change ends direct talk on the server.
+    if (directTarget) ws.send(JSON.stringify({ type: 'direct', agency: directTarget.agency, user: directTarget.user }));
     ws.send(JSON.stringify({ type: 'monitor', keys: [...monitored] }));
 }
 
@@ -258,6 +268,10 @@ function onUpdate(data) {
     directory = { agencies: data.agencies || [], channels: data.channels || [] };
     units = (data.clients || []).filter(c => !c.console);
     takUnits = data.tak_units || [];
+    if (directTarget) {
+        const u = units.find(x => x.agency_id === directTarget.agency && x.username === directTarget.user);
+        if (!u || !u.direct) endDirectTalk(`${directTarget.user} went offline.`);
+    }
     if (!txKey && directory.channels.length) {
         const first = directory.channels.find(c => c.kind !== 'emergency' && (!currentAgency || c.agency === currentAgency))
             || directory.channels.find(c => c.kind !== 'emergency') || directory.channels[0];
@@ -281,6 +295,7 @@ function selectTx(agency, channel) {
     }
     const key = chKey(agency, channel);
     if (currentAgency && agency !== currentAgency) return;
+    if (directTarget) talkOnChannelAgain();   // "Talk on channel" while talking to a unit
     if (key === txKey) return;
     stopPTT();
     txKey = key;
@@ -555,6 +570,19 @@ function renderSharedPicker(note) {
 function renderTxPanel() {
     const name = document.getElementById('tx-channel-name');
     const meta = document.getElementById('tx-channel-meta');
+    const panel = document.querySelector('.tx-panel');
+    const back = document.getElementById('tx-direct-back');
+    const label = document.querySelector('#ptt-btn .ptt-label-text');
+    if (panel) panel.classList.toggle('direct', !!directTarget);
+    if (back) back.style.display = directTarget ? 'block' : 'none';
+    if (label) label.textContent = directTarget ? 'HOLD TO TALK TO UNIT' : 'HOLD TO TALK';
+    if (directTarget) {
+        // Unmistakable: the dispatcher's voice goes to this one unit only.
+        name.textContent = `Direct: ${unitLabel(directTarget.agency, directTarget.user)}`;
+        meta.textContent = 'Only this unit hears you. Not recorded.';
+        if (back) back.textContent = txKey ? `Back to ${channelLabel(...splitKey(txKey))}` : 'Back to channel';
+        return;
+    }
     if (!txKey) { name.textContent = '—'; meta.textContent = 'Pick a channel'; return; }
     const [agency, ch] = splitKey(txKey);
     if (ch === 'all') {
@@ -610,11 +638,12 @@ function renderUnits() {
         const right = loc ? `${batt}${ago(Date.parse(loc.at))}` : '<span class="nofix">no position</span>';
         const signedIn = u.account && u.account !== u.username ? ` · ${escHtml(u.account)}` : '';
         const st = u.status ? `<span class="status-pill"><i style="background:${statusColor(u.status.code)}"></i>${escHtml(u.status.name)}</span> ` : '';
-        return `<div class="unit-row${isTalking(u.agency_id, u.username) ? ' talking' : ''}" onclick="focusUnit('${escAttr(unitKey(u))}')">
+        const isDirect = isDirectTarget(u.agency_id, u.username);
+        return `<div class="unit-row${isTalking(u.agency_id, u.username) ? ' talking' : ''}${isDirect ? ' direct-target' : ''}" onclick="focusUnit('${escAttr(unitKey(u))}')">
             <div class="unit-avatar" style="background:${agencyColor(u.agency_id)}">${escHtml(u.username.charAt(0).toUpperCase())}</div>
             <div style="min-width:0"><div class="unit-name">${escHtml(u.username)} ${st}</div>
                 <div class="unit-meta">${escHtml(channelLabel(u.agency_id, u.channel))}${!currentAgency ? ' · ' + escHtml(agencyName(u.agency_id)) : ''}${signedIn}</div></div>
-            <div class="unit-right">${right}</div>
+            <div class="unit-right">${right}${u.direct ? `<div>${directButton(u, 'mini')}</div>` : ''}</div>
         </div>`;
     }).join('') + takHtml;
 }
@@ -762,8 +791,9 @@ function unitPopup(key) {
     const opts = STATUS_NAMES.map((n, i) => `<option value="${i}"${i === code ? ' selected' : ''}>${n}</option>`).join('');
     return `<div class="popup-title">${escHtml(u.username)}</div>${rows}
         <div class="popup-status">Status <select onchange="setUnitStatus('${a}', '${un}', this.value)">${opts}</select></div>
-        <div class="popup-actions">
+        <div class="popup-actions popup-grid">
             <button onclick="selectTx('${a}', ${ch})">Talk on channel</button>
+            ${directButton(u, 'button')}
             <button onclick="toggleMonitor('${a}', ${ch})">${monitored.has(chKey(u.agency_id, ch)) ? 'Stop monitoring' : 'Monitor'}</button>
             <button onclick="messageUnit('${a}', '${un}')">Message</button>
         </div>`;
@@ -1075,6 +1105,7 @@ function renderEmergencies() {
             <div class="emerg-actions">
                 <button class="mini-btn" onclick="locateEmergency('${k}')">Locate</button>
                 ${e.tak ? '' : `<button class="mini-btn" onclick="selectTx('${escAttr(e.agency)}', ${e.channel})">Talk on channel</button>`}
+                ${e.tak ? '' : directButton(units.find(u => u.agency_id === e.agency && u.username === e.user), 'mini')}
                 ${e.active && !e.acked ? `<button class="mini-btn" onclick="ackEmergency('${k}')">Acknowledge</button>` : ''}
                 ${!e.active ? `<button class="mini-btn" onclick="emergencies.delete('${k}'); renderEmergencies();">Dismiss</button>` : ''}
             </div></div>`;
@@ -1228,6 +1259,7 @@ function alarm() {
 
 const FRAME_AUDIO_OUT = 0xA0;   // server -> console: field audio
 const FRAME_AUDIO_IN = 0xB0;    // console -> server: our microphone
+const FRAME_DIRECT_OUT = 0xA1;  // server -> console: a unit's direct reply (dispatch_direct.go)
 const OPUS_RATE = 16000;
 const OPUS_FRAME = 320;         // 20 ms at 16 kHz
 const PREBUFFER_MS = 80;        // per talker, before playback starts
@@ -1385,11 +1417,35 @@ function onAudioFrame(buf) {
 
     noteTalk(agency, channel, sender, true);
     showReceiving(sender, agency, channel);
+    playOpus(agency + '/' + sender, sender, agency, channel, opus);
+}
+
+// A unit's direct reply to this console: [0xA1][u16 len|sender][u16 len|agency][opus].
+// Played and shown, never put in the radio log: direct audio between phones
+// is not recorded either.
+function onDirectFrame(buf) {
+    const v = new DataView(buf);
+    let o = 1;
+    if (buf.byteLength < 5) return;
+    const sl = v.getUint16(o); o += 2;
+    if (o + sl + 2 > buf.byteLength) return;
+    const sender = new TextDecoder().decode(new Uint8Array(buf, o, sl)); o += sl;
+    const al = v.getUint16(o); o += 2;
+    if (o + al > buf.byteLength) return;
+    const agency = new TextDecoder().decode(new Uint8Array(buf, o, al)); o += al;
+    const opus = new Uint8Array(buf, o);
+    if (!opus.length) return;
+    showDirectReceiving(sender, agency);
+    playOpus('direct:' + agency + '/' + sender, sender, agency, null, opus);
+}
+
+// Decode one Opus frame from a talker and play it. channel null: direct
+// audio, not kept for replay.
+function playOpus(id, sender, agency, channel, opus) {
     if (!audioCtx || !playerNode || audioCtx.state !== 'running') {
         if (!audioUnlocked) { const b = document.getElementById('audio-unlock-banner'); if (b) b.style.display = 'flex'; }
         return;
     }
-    const id = agency + '/' + sender;
     let t = talkers.get(id);
     if (t) t.channel = channel;
     if (!t) {
@@ -1400,7 +1456,7 @@ function onAudioFrame(buf) {
                     const pcm = new Float32Array(data.numberOfFrames);
                     data.copyTo(pcm, { planeIndex: 0, format: 'f32-planar' });
                     const samples = resample(pcm, data.sampleRate, audioCtx.sampleRate);
-                    recordAudio(agency, t.channel, sender, samples);
+                    if (t.channel !== null) recordAudio(agency, t.channel, sender, samples);
                     playerNode.port.postMessage({ id, samples }, [samples.buffer]);
                 } finally { data.close(); }
             },
@@ -1431,8 +1487,12 @@ setInterval(() => {
 
 let receivingTimer = null;
 function showReceiving(sender, agency, channel) {
+    setReceiving(`${unitLabel(agency, sender)} · ${channelLabel(agency, channel)}`);
+}
+
+function setReceiving(text) {
     document.getElementById('status-receiving').style.display = 'flex';
-    document.getElementById('receiving-from').textContent = `${unitLabel(agency, sender)} · ${channelLabel(agency, channel)}`;
+    document.getElementById('receiving-from').textContent = text;
     if (!isPTT && playAnalyser && !vizAnimId) drawViz(playAnalyser);
     if (receivingTimer) clearTimeout(receivingTimer);
     receivingTimer = setTimeout(() => {
@@ -1440,6 +1500,125 @@ function showReceiving(sender, agency, channel) {
         document.getElementById('receiving-from').textContent = '';
         if (!isPTT) clearViz();
     }, 900);
+}
+
+// ─── Direct talk: one unit, not the channel ─────────────────────────────────
+//
+// "Talk to unit" points the PTT at one unit (server dispatch_direct.go). The
+// unit hears "Dispatch (<operator>)", the name a dispatch text carries, and
+// can answer it by direct talk; the answer plays here with a Reply button.
+// Units in the list carry direct: true when they can be talked to this way
+// (a phone or ATAK plugin; never a radio gateway or bridge).
+
+function isDirectTarget(agency, user) {
+    return !!directTarget && directTarget.agency === agency && directTarget.user === user;
+}
+
+// The "Talk to unit" button for a unit row, popup ('button') or a list
+// ('mini'). Nothing for a unit that cannot be talked to directly, except a
+// disabled button with the reason in the popup.
+function directButton(u, style) {
+    if (!u) return '';
+    const cls = style === 'mini' ? 'mini-btn direct-btn' : 'direct-btn';
+    if (!u.direct) {
+        return style === 'mini' ? ''
+            : `<button class="${cls}" disabled title="Only a phone or ATAK plugin can be talked to directly. Radio gateways and bridges are reached on their channel.">Talk to unit</button>`;
+    }
+    if (isDirectTarget(u.agency_id, u.username)) {
+        return `<button class="${cls} on" onclick="event.stopPropagation(); talkOnChannelAgain()" title="You are talking to this unit only. Click to talk on the channel again.">Talking to unit</button>`;
+    }
+    return `<button class="${cls}" onclick="event.stopPropagation(); talkToUnit('${escAttr(u.agency_id)}', '${escAttr(u.username)}')" title="Your talk goes to this unit only, not its channel">Talk to unit</button>`;
+}
+
+function talkToUnit(agency, user) {
+    if (currentAgency && agency !== currentAgency) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) { showTxNotice('Not connected.'); return; }
+    if (isDirectTarget(agency, user)) return;
+    stopPTT();
+    directTarget = { agency, user };
+    ws.send(JSON.stringify({ type: 'direct', agency, user }));
+    if (map) map.closePopup();
+    hideTxNotice();
+    directChanged();
+}
+
+// Back to the channel that was selected before.
+function talkOnChannelAgain() {
+    if (!directTarget) return;
+    stopPTT();
+    directTarget = null;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'direct', user: '' }));
+    directChanged();
+}
+
+function txChannelName() { return txKey ? channelLabel(...splitKey(txKey)) : 'the channel'; }
+
+// The unit was lost (offline, or the server refused it): back to the channel, and say so.
+function endDirectTalk(why) {
+    if (!directTarget) return;
+    talkOnChannelAgain();
+    showTxNotice(`${why} Talking on ${txChannelName()} again.`);
+}
+
+function directChanged() {
+    renderTxPanel(); renderUnits(); renderEmergencies(); renderDirectFrom();
+}
+
+// The server's answer to {"type":"direct"}.
+function onDirectAnswer(m) {
+    if (!isDirectTarget(m.agency, m.user) || m.ok) return;   // confirmed, or an older choice
+    stopPTT();
+    directTarget = null;                                       // the server is on the channel again
+    directChanged();
+    showTxNotice(`Cannot talk to ${m.user}: ${m.why || 'refused'}. Talking on ${txChannelName()} again.`);
+}
+
+// The server dropped the target (it went offline, or may no longer be reached).
+function onDirectEnd(m) {
+    if (!isDirectTarget(m.agency, m.user)) return;
+    stopPTT();
+    directTarget = null;
+    directChanged();
+    showTxNotice(`${m.user} ${m.why === 'offline' ? 'went offline' : 'cannot be reached: ' + m.why}. Talking on ${txChannelName()} again.`);
+}
+
+function onDirectUnplayable(m) {
+    showTxNotice(`Direct talk from ${m.user} could not be played: ${m.why}.`);
+}
+
+// Who last talked to this console directly, with a Reply button (30 s).
+let directFrom = null;
+let directFromTimer = null;
+function showDirectReceiving(sender, agency) {
+    setReceiving(`${unitLabel(agency, sender)} · Direct to you`);
+    directFrom = { agency, user: sender };
+    renderDirectFrom();
+    if (directFromTimer) clearTimeout(directFromTimer);
+    directFromTimer = setTimeout(() => { directFrom = null; renderDirectFrom(); }, 30000);
+}
+
+function renderDirectFrom() {
+    const row = document.getElementById('status-direct-from');
+    if (!row) return;
+    if (!directFrom) { row.style.display = 'none'; row.innerHTML = ''; return; }
+    const replying = isDirectTarget(directFrom.agency, directFrom.user);
+    row.style.display = 'flex';
+    row.innerHTML = `<span class="status-dot dot-blue"></span><span>Direct from <b>${escHtml(unitLabel(directFrom.agency, directFrom.user))}</b></span>`
+        + (replying ? '' : `<button class="mini-btn direct-btn" onclick="talkToUnit('${escAttr(directFrom.agency)}', '${escAttr(directFrom.user)}')">Reply</button>`);
+}
+
+let txNoticeTimer = null;
+function showTxNotice(text) {
+    const el = document.getElementById('tx-notice');
+    if (!el) return;
+    el.textContent = text;
+    el.style.display = 'block';
+    if (txNoticeTimer) clearTimeout(txNoticeTimer);
+    txNoticeTimer = setTimeout(hideTxNotice, 8000);
+}
+function hideTxNotice() {
+    const el = document.getElementById('tx-notice');
+    if (el) el.style.display = 'none';
 }
 
 // ─── Microphone + PTT ───────────────────────────────────────────────────────
@@ -1601,6 +1780,7 @@ function onControlPacket(buf) {
 // to do instead of "Interrupted by Transmit limit".
 const TX_LIMIT_BY = 'Transmit limit';
 const TX_LIMIT_TEXT = 'Transmit limit: 60 seconds on a radio channel. Release, wait 2 seconds and key again.';
+const TX_LIMIT_DIRECT_TEXT = 'Transmit limit: 60 seconds talking to a unit. Release, wait 2 seconds and key again.';
 
 let denyTimer = null;
 function stopPttAfterDeny() {
@@ -1636,9 +1816,12 @@ function renderFloorState({ queuePos, holder, reason }) {
     tx.style.display = show ? 'flex' : 'none';
     ready.style.display = show ? 'none' : 'flex';
     if (!txText) return;
-    if (floorState === 'requested') txText.textContent = 'Transmitting…';
-    else if (floorState === 'granted') txText.textContent = 'Transmitting';
+    if (floorState === 'requested') txText.textContent = directTarget ? `Talking to ${directTarget.user}…` : 'Transmitting…';
+    else if (floorState === 'granted') txText.textContent = directTarget ? `Talking to ${directTarget.user} only` : 'Transmitting';
     else if (floorState === 'queued') txText.textContent = `Queued #${queuePos}` + (holder ? ` — ${holder} is talking` : '');
+    else if (floorState === 'denied' && directTarget) txText.textContent = reason === 'preempted'
+        ? (holder === TX_LIMIT_BY ? TX_LIMIT_DIRECT_TEXT : `Interrupted by ${holder || 'the server'}`)
+        : `Cannot talk to ${holder || directTarget.user}`;
     else if (floorState === 'denied') txText.textContent = reason === 'preempted'
         ? (holder === TX_LIMIT_BY ? TX_LIMIT_TEXT : `Interrupted by ${holder || 'a higher priority user'}`)
         : (reason === 1 ? 'Not allowed to talk on this channel' : `Channel busy${holder ? ' — ' + holder + ' is talking' : ''}`);

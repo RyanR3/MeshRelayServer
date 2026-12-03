@@ -46,6 +46,7 @@
     ok(!window.__xss && !document.querySelector('#mig-preview-body img') && !document.querySelector('#mig-preview-body b'), 'names in the preview are escaped');
     ok(rows[1] && /Medic "One"/.test(rows[1].textContent) && /1 phone key/.test(rows[1].textContent), 'user row text: ' + (rows[1] && rows[1].textContent));
     ok(!$('mig-use-identity').disabled, 'identity option offered when the file has a key');
+    ok(/1 imported phone account\(s\) have a password or phone keys made for another server key/.test($('mig-preview-summary').textContent), 'preview counts credentials tied to another server key: ' + $('mig-preview-summary').textContent);
     ok(!$('mig-import-btn').disabled, 'Import enabled after the preview');
     $('mig-import-mode').value = 'replace'; migInputsChanged();
     ok($('mig-import-btn').disabled, 'changing an option needs a new preview');
@@ -718,6 +719,7 @@
     enableBtn.click(); await wait(200);
     ok(/^POST \/api\/users\/carol\/enable\?agency=police/.test(window.__idBodies[0] || ''), 'Enable posts: ' + window.__idBodies[0]);
     const bobRow = [...document.querySelectorAll('#users-table-body tr')].find(r => /Bob/.test(r.textContent));
+    ok(bobRow && /Set a new password/.test(bobRow.textContent), 'a phone password that signs in nowhere is marked');
     [...bobRow.querySelectorAll('button')].find(b => b.textContent === 'Disable').click(); await wait(50);
     ok($('disableUserModal').classList.contains('active') && $('disableUserTitle').textContent === 'bob', 'Disable opens the confirmation with the reason box');
     ok($('disableUserGuests').style.display !== 'none' && /^2 guests this account invited from the app will also be cut off until it is enabled again\. 1 guest invite nobody has used yet is cancelled\.$/.test($('disableUserGuests').textContent),
@@ -782,6 +784,51 @@
     ok($('page-shared-channels').classList.contains('active') && dirOpenId === 'd1' && dirTab === 'radio',
        'gateway-on-shared link: Shared Channels, d1, Radio tab (' + dirOpenId + ', ' + dirTab + ')');
 
+    // Ad-hoc groups (Mutual Aid page): listed, escaped, Remove dissolves one.
+    navigateTo('mutual-aid'); await wait(300);
+    let adhocRows = [...document.querySelectorAll('#adhoc-list .adhoc-row')];
+    ok(adhocRows.length === 2 && $('adhoc-count').textContent === '2 live', 'ad-hoc groups listed: ' + adhocRows.length);
+    ok(adhocRows.some(r => /Car <b>wash<\/b>/.test(r.textContent)) && !$('adhoc-list').querySelector('b'), 'ad-hoc group names escaped');
+    ok(adhocRows.some(r => /channel 52/.test(r.textContent) && /started by unit7/.test(r.textContent) && /3 members/.test(r.textContent)), 'ad-hoc row details');
+    adhocRows.find(r => /channel 52/.test(r.textContent)).querySelector('.adhoc-remove').click(); await wait(300);
+    ok(window.__adhocDeletes[0] === 'fire:52', 'Remove sends DELETE /api/adhoc-groups/fire/52: ' + window.__adhocDeletes.join(','));
+    adhocRows = [...document.querySelectorAll('#adhoc-list .adhoc-row')];
+    ok(adhocRows.length === 1 && /removed/.test($('adhoc-status').textContent), 'list refreshed after Remove');
+
+    // Server capacity: N of MAX, warning at 80%, error at the limit, saved through /api/config.
+    updateCapacity({ units_online: 40, max_clients: 100 });
+    ok($('total-clients-sublabel').textContent === '40 of 100 units' && !/capacity-/.test($('total-clients-sublabel').className), 'capacity shown, no warning at 40%');
+    updateCapacity({ units_online: 85, max_clients: 100 });
+    ok(/capacity-high/.test($('total-clients-sublabel').className) && /80%/.test($('capacity-usage').textContent), 'warning at 85%');
+    updateCapacity({ units_online: 100, max_clients: 100 });
+    ok(/capacity-full/.test($('capacity-meter-fill').className) && /limit is reached/.test($('capacity-usage').textContent), 'error state at the limit');
+    navigateTo('settings'); await wait(300);
+    $('capacity-max').value = '12.5'; saveCapacity(); await wait(50);
+    ok(window.__configBodies.length === 0 && /whole number/.test($('capacity-status').textContent), 'non-number refused in the page');
+    $('capacity-max').value = '250'; saveCapacity(); await wait(200);
+    ok(window.__configBodies.length === 1 && window.__configBodies[0].max_clients === 250 && Object.keys(window.__configBodies[0]).length === 1,
+       'max_clients saved alone: ' + JSON.stringify(window.__configBodies));
+    $('capacity-max').value = ''; saveCapacity(); await wait(200);
+    ok(window.__configBodies[1] && window.__configBodies[1].max_clients === 0, 'blank = no limit (0)');
+    // Minimum app versions: loaded from /api/config, checked in the page, saved together.
+    ok($('minver-android').value === '4.3.0' && $('minver-ios').value === '' && !$('minver-unversioned').checked, 'minimum versions loaded');
+    $('minver-ios').value = 'latest'; saveMinVersions(); await wait(50);
+    ok(window.__configBodies.length === 2 && /numbers such as/.test($('capacity-status').textContent), 'bad version refused in the page');
+    $('minver-android').value = '4.4.0'; $('minver-ios').value = '1.2.0'; $('minver-unversioned').checked = true; saveMinVersions(); await wait(200);
+    const mv = window.__configBodies[2] || {};
+    ok(mv.min_client_versions && mv.min_client_versions.android === '4.4.0' && mv.min_client_versions.ios === '1.2.0' && mv.refuse_unversioned_clients === true
+       && mv.max_clients === undefined, 'minimum versions saved: ' + JSON.stringify(mv));
+
+    // TAK: a changed server certificate is shown and can be trusted.
+    await wait(200);
+    ok($('tak-trust').style.display !== 'none' && /different certificate/.test($('tak-trust').textContent) && /BB:BB/.test($('tak-trust').textContent),
+       'changed TAK certificate shown with its fingerprint');
+    [...$('tak-trust').querySelectorAll('button')].find(b => /Trust new certificate/.test(b.textContent)).click(); await wait(300);
+    ok(window.__takPinBodies.length === 1 && window.__takPinBodies[0].accept_server_pin === 'bb'.repeat(32), 'Trust sends accept_server_pin');
+    ok(!/different certificate/.test($('tak-trust').textContent) && /pinned at the first connection/.test($('tak-trust').textContent), 'trusted key shown after accepting');
+
+    // Every JSON body the dashboard sent above was labelled application/json.
+    ok(window.__ctViolations.length === 0, 'JSON bodies sent as application/json: ' + window.__ctViolations.join(' | '));
     ok(window.__errors.length === 0, 'no script errors: ' + window.__errors.join(' | '));
   }
   run().catch(e => { ok(false, 'harness threw: ' + e.message); }).finally(() => {

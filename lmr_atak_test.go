@@ -498,7 +498,8 @@ func TestLMRMarkerOverTakConnection(t *testing.T) {
 	s.agencies = map[string]*Agency{"ag": {ID: "ag", Name: "Agency"}}
 	f := startFakeTAK(t)
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
 		EnrollPort: enrollPort, Username: "dispatch", Callsign: "MeshRelay Dispatch", UID: "MeshRelay-Dispatch-ag-t", Enabled: true}
 	if err := takEnroll(&cfg, "secret"); err != nil {
 		t.Fatalf("enroll: %v", err)
@@ -563,7 +564,8 @@ func TestTakPresenceIsFirstEventWithMarkersPending(t *testing.T) {
 	s.agencies = map[string]*Agency{"ag": {ID: "ag", Name: "Agency"}}
 	f := startFakeTAK(t)
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
 		EnrollPort: enrollPort, Username: "dispatch", Callsign: "MeshRelay Dispatch", UID: "MeshRelay-Dispatch-ag-first", Enabled: true}
 	if err := takEnroll(&cfg, "secret"); err != nil {
 		t.Fatalf("enroll: %v", err)

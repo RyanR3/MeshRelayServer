@@ -19,25 +19,79 @@ import (
 
 // ---------------------------------------------------------------------------
 // Test server: two agencies, auth ON, every outgoing packet captured per
-// destination address. Logins go through the real challenge-response path.
+// destination address. Logins go through the real (encrypted) sign-in.
 // ---------------------------------------------------------------------------
 
 type secSink struct {
 	mu   sync.Mutex
-	sent map[string][][]byte // addr string -> packets
+	sent map[string][][]byte // addr string -> packets (secure-session packets decrypted)
+	raw  map[string][][]byte // addr string -> packets as they went on the wire
+	srv  *Server             // to open packets sealed for a secure session
+	// phones: the phone (secure session) that signed in at each address
+	// through loginWith.
+	phones map[string]*secPhone
+}
+
+// phoneAt is the phone signed in at addr by loginWith (nil if none).
+func (k *secSink) phoneAt(addr *net.UDPAddr) *secPhone {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.phones[addr.String()]
+}
+
+// deliver hands pkt to the server as the phone at addr sends it: inside its
+// secure session. Without one it goes in plaintext (and is dropped, as from
+// any stranger).
+func deliver(s *Server, sink *secSink, addr *net.UDPAddr, pkt []byte) {
+	if p := sink.phoneAt(addr); p != nil {
+		p.sendFrom(addr, pkt)
+		return
+	}
+	s.handlePacket(pkt, addr)
 }
 
 func (k *secSink) add(addr *net.UDPAddr, data []byte) {
+	wire := append([]byte(nil), data...)
+	pkt := wire
+	if len(data) >= 9+16 && data[0] == PacketTypeSecData && k.srv != nil {
+		// Everything the server sends a signed-in phone is sealed for its
+		// session: tests read what is inside.
+		k.srv.sec.mu.RLock()
+		ss := k.srv.sec.byID[binary.BigEndian.Uint32(data[1:5])]
+		k.srv.sec.mu.RUnlock()
+		if ss != nil {
+			if in, err := ss.s2c.Open(nil, secNonce(binary.BigEndian.Uint32(data[5:9])), data[9:], data[:9]); err == nil {
+				pkt = in
+			}
+		}
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.sent[addr.String()] = append(k.sent[addr.String()], append([]byte(nil), data...))
+	if k.raw == nil {
+		k.raw = map[string][][]byte{}
+	}
+	k.sent[addr.String()] = append(k.sent[addr.String()], pkt)
+	k.raw[addr.String()] = append(k.raw[addr.String()], wire)
 }
 
+// take returns what was sent to addr (the inner packets of a secure session)
+// and clears it.
 func (k *secSink) take(addr *net.UDPAddr) [][]byte {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	out := k.sent[addr.String()]
 	delete(k.sent, addr.String())
+	delete(k.raw, addr.String())
+	return out
+}
+
+// takeRaw returns the packets sent to addr as they went on the wire.
+func (k *secSink) takeRaw(addr *net.UDPAddr) [][]byte {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	out := k.raw[addr.String()]
+	delete(k.sent, addr.String())
+	delete(k.raw, addr.String())
 	return out
 }
 
@@ -45,6 +99,7 @@ func (k *secSink) reset() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.sent = map[string][][]byte{}
+	k.raw = map[string][][]byte{}
 }
 
 // countType returns how many packets of type t were sent to addr (and clears).
@@ -94,44 +149,51 @@ func newSecTestServer(t *testing.T) (*Server, *secSink) {
 		s.agencies[a] = &Agency{ID: a, Name: "Agency " + a, MaxUsers: 100}
 		s.ensureAgencyChannels(a)
 	}
-	sink := &secSink{sent: map[string][][]byte{}}
+	sink := &secSink{sent: map[string][][]byte{}, srv: s}
 	s.testFloorSink = sink.add
+	useTestIdentity(s)
 	return s, sink
 }
 
 func addUser(s *Server, agency, name, password string) {
-	s.users[userKey(agency, name)] = &UserAccount{Username: name, AgencyID: agency, Role: "user", PasswordHash: hashPassword(password)}
+	useTestIdentity(s)
+	s.users[userKey(agency, name)] = &UserAccount{Username: name, AgencyID: agency, Role: "user",
+		Password: verifierOn(s, name, password)}
+}
+
+// tv is the stored verifier of password for name on a server with the test
+// identity key (credentials.go), made once per test run.
+func tv(name, password string) *Verifier {
+	return memoVerifier(testIdentityKey.PublicKey().Bytes(), name, hashPassword(password))
+}
+
+// verifierOn is tv for s's own identity key.
+func verifierOn(s *Server, name, password string) *Verifier {
+	useTestIdentity(s)
+	return memoVerifier(s.identityPublic(), name, hashPassword(password))
+}
+
+func memoVerifier(pub []byte, name, p string) *Verifier {
+	_, v := memoDerive(p, pub, name)
+	return &Verifier{Name: name, Server: serverKeyTag(pub),
+		StoredKey: hex.EncodeToString(v.storedKey[:]), ServerKey: hex.EncodeToString(v.serverKey[:])}
+}
+
+// pwIs: u's phone password is password (its verifier, for u's name, on s).
+func pwIs(s *Server, u *UserAccount, password string) bool {
+	return u != nil && u.Password != nil && u.PasswordHash == "" &&
+		sameVerifier(u.Password, memoVerifier(s.identityPublic(), u.Username, hashPassword(password)))
 }
 
 func udp(port int) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: port} }
 
-// login runs challenge-response for username/agency with secret (a password
-// or an enrollment token: either way the client keys the HMAC with its
-// SHA-256). Reports whether the server answered success.
+// login signs in with the encrypted sign-in (secPhone) as username/agency
+// with secret (a password, a device key or a QR token) from addr. Reports
+// whether the server answered success.
 func login(t *testing.T, s *Server, sink *secSink, addr *net.UDPAddr, username, agency, secret string) bool {
 	t.Helper()
-	sink.take(addr)
-	s.handleAuthChallengeRequest(&AuthChallengeRequestPacket{Username: username, AgencyID: agency}, addr)
-	var nonce [32]byte
-	got := false
-	for _, p := range sink.take(addr) {
-		if p[0] == PacketTypeAuthChallenge && len(p) == 33 {
-			copy(nonce[:], p[1:])
-			got = true
-		}
-	}
-	if !got {
-		t.Fatalf("no auth challenge sent to %v", addr)
-	}
-	mac := hex.EncodeToString(computeHmacSha256([]byte(hashPassword(secret)), nonce[:]))
-	s.handleAuthRequest(&AuthRequestPacket{Username: username, PasswordHash: mac, AgencyID: agency}, addr)
-	for _, p := range sink.take(addr) {
-		if p[0] == PacketTypeAuthResponse {
-			return p[1] == 0x01
-		}
-	}
-	t.Fatalf("no auth response sent to %v", addr)
-	return false
+	ok, _ := loginWith(t, s, sink, addr, username, agency, secret)
+	return ok
 }
 
 func mustLogin(t *testing.T, s *Server, sink *secSink, addr *net.UDPAddr, username, agency, secret string) {
@@ -153,41 +215,44 @@ func TestEnrollmentTokenIsBoundToItsAgency(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "bob", "a1-password")
 	addUser(s, "a2", "bob", "a2-password")
-	a2Hash := s.users[userKey("a2", "bob")].PasswordHash
-	token := s.GenerateEnrollmentToken("bob", "a1", s.users[userKey("a1", "bob")].PasswordHash)
+	a2Hash := s.users[userKey("a2", "bob")].Password
+	token := s.GenerateEnrollmentToken("bob", "a1")
 
 	// Agency A's QR presented as agency B's bob: refused, B's password untouched.
 	if login(t, s, sink, udp(5001), "bob", "a2", token) {
 		t.Fatal("a1's enrollment token logged in as a2's bob")
 	}
-	if s.users[userKey("a2", "bob")].PasswordHash != a2Hash {
+	if s.users[userKey("a2", "bob")].Password != a2Hash {
 		t.Fatal("a1's enrollment token rebound a2's bob's password")
 	}
 	if s.authenticatedAddrs[udp(5001).String()] != "" {
 		t.Fatal("refused login left the address authenticated")
 	}
 
-	// An old client that sends no agency: the token picks ITS account (a1).
-	mustLogin(t, s, sink, udp(5002), "bob", "", token)
+	// A phone that sends no agency: the token picks ITS account (a1).
+	ok, msg := loginWith(t, s, sink, udp(5002), "bob", "", token)
+	if !ok {
+		t.Fatal("token sign-in without an agency failed")
+	}
 	if got := s.authenticatedAddrs[udp(5002).String()]; got != "a1" {
 		t.Fatalf("token login landed in agency %q, want a1", got)
 	}
-	if s.users[userKey("a2", "bob")].PasswordHash != a2Hash {
+	if s.users[userKey("a2", "bob")].Password != a2Hash {
 		t.Fatal("a2's bob's password changed by a1's token")
 	}
-	// The QR never replaces the password; this (older-app) login bound the
-	// token as a legacy phone key instead.
-	if b := s.users[userKey("a1", "bob")]; b.PasswordHash != hashPassword("a1-password") || len(b.Devices) != 1 || !b.Devices[0].Legacy {
-		t.Fatal("a1's bob: password must be unchanged and the token kept as one legacy phone key")
+	// The QR never replaces the password; it gave this phone its own key.
+	if b := s.users[userKey("a1", "bob")]; !pwIs(s, b, "a1-password") || len(b.Devices) != 1 || b.Devices[0].Legacy {
+		t.Fatal("a1's bob: password must be unchanged and the QR must have issued one device key")
 	}
+	key := unwrapDeviceKey(t, msg)
 
 	// No agency + a2's own password: the password picks a2, not map order.
 	mustLogin(t, s, sink, udp(5003), "bob", "", "a2-password")
 	if got := s.authenticatedAddrs[udp(5003).String()]; got != "a2" {
 		t.Fatalf("password login landed in agency %q, want a2", got)
 	}
-	// The older app's phone keeps working with the token (its legacy key).
-	mustLogin(t, s, sink, udp(5004), "bob", "a1", token)
+	// The phone keeps working with its device key.
+	mustLogin(t, s, sink, udp(5004), "bob", "a1", key)
 }
 
 // Guest event tokens are bound the same way.
@@ -560,7 +625,7 @@ func TestRosterExcludesDispatchConsoles(t *testing.T) {
 	mustLogin(t, s, sink, ph, "phone", "a1", "pp")
 	s.handleJoin(&JoinPacket{Username: "phone", Channel: 1}, ph)
 	sink.reset()
-	s.broadcastRoster("a1")
+	s.sendRoster("a1", true) // (broadcastRoster: at most once a second, roster2.go)
 	var roster []byte
 	for _, p := range sink.take(ph) {
 		if len(p) > 0 && p[0] == PacketTypeRoster {

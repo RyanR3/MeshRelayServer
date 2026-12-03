@@ -235,8 +235,8 @@ func (s *Server) handleCreateMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	s.lmrBridges[b.ID] = b
 	s.mu.Unlock()
 
-	// The gateway account is a normal PTT user, so the existing
-	// challenge-response auth path works with no special case.
+	// The gateway account is a normal PTT user, so the normal (encrypted)
+	// sign-in works with no special case.
 	if _, err := s.AddUser(req.Username, "LMR Gateway: "+b.displayName(),
 		req.Password, mine, "user"); err != nil {
 		s.mu.Lock()
@@ -486,6 +486,7 @@ func (s *Server) handleDeleteMyLMRBridge(w http.ResponseWriter, r *http.Request)
 		s.mu.Lock()
 		s.dropClientLocked(kickKeys[i])
 		delete(s.authenticatedAddrs, addr.String())
+		s.authMirror.Delete(addr.String())
 		delete(s.authAccounts, addr.String())
 		s.mu.Unlock()
 	}

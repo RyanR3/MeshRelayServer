@@ -27,8 +27,10 @@ func TestDispatchKeepsOrderPerSource(t *testing.T) {
 		wg.Done()
 	}
 	addrs := make([]*net.UDPAddr, sources)
+	s.authenticatedAddrs = map[string]string{}
 	for i := range addrs {
 		addrs[i] = &net.UDPAddr{IP: net.IPv4(10, 0, 0, byte(i+1)), Port: 5000 + i}
+		s.authenticatedAddrs[addrs[i].String()] = "a1" // only signed-in sources get a queue
 	}
 	// Types: plain audio (0x13) on even sources, secure data (0x44) on odd.
 	for n := 0; n < perSource; n++ {
@@ -69,6 +71,7 @@ func TestDispatchSourcesIndependent(t *testing.T) {
 	s := &Server{}
 	slow := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1}
 	fast := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 2}
+	s.authenticatedAddrs = map[string]string{slow.String(): "a1", fast.String(): "a1"}
 	release := make(chan struct{})
 	fastDone := make(chan struct{})
 	s.dispatch.handle = func(p []byte, a *net.UDPAddr) {
@@ -86,4 +89,32 @@ func TestDispatchSourcesIndependent(t *testing.T) {
 		t.Fatal("a blocked source delayed another source")
 	}
 	close(release)
+}
+
+// Packets from addresses that are not signed in get no queue and no
+// goroutine of their own: spraying source ports holds no memory.
+func TestDispatchStrangersGetNoQueues(t *testing.T) {
+	s := &Server{authenticatedAddrs: map[string]string{}}
+	s.dispatch.handle = func(p []byte, a *net.UDPAddr) {}
+	for port := 1; port <= 20000; port++ {
+		s.dispatchPacket([]byte{0xEE, 1, 2, 3}, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 1), Port: port})
+	}
+	s.dispatch.mu.Lock()
+	queues := len(s.dispatch.q)
+	s.dispatch.mu.Unlock()
+	if queues != 0 {
+		t.Fatalf("%d per-source queues for 20000 stranger ports", queues)
+	}
+	// A signed-in address still gets its ordered queue.
+	me := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 5000}
+	s.mu.Lock()
+	s.authenticatedAddrs[me.String()] = "a1"
+	s.mu.Unlock()
+	s.dispatchPacket([]byte{PacketTypeHeartbeat}, me)
+	s.dispatch.mu.Lock()
+	queues = len(s.dispatch.q)
+	s.dispatch.mu.Unlock()
+	if queues != 1 {
+		t.Fatalf("%d queues for one signed-in address", queues)
+	}
 }

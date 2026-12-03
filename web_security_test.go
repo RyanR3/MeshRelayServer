@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // addTestSession creates (if needed) a dashboard account and a live session
@@ -28,8 +30,10 @@ func addTestSession(s *Server, token, username, role, agency string) {
 	key := userKey(agency, username)
 	admin := s.webAdmins[key]
 	if admin == nil {
-		// SHA-256 legacy hash: bcrypt is slow under -race and not under test here.
-		admin = &WebAdmin{Username: username, Role: role, AgencyID: agency, PasswordHash: hashPassword("initial-password-" + username)}
+		// bcrypt at its lowest cost: fast under -race, and a hash a restart
+		// keeps as it is (an old unsalted one is wrapped on load).
+		bh, _ := bcrypt.GenerateFromPassword([]byte("initial-password-"+username), bcrypt.MinCost)
+		admin = &WebAdmin{Username: username, Role: role, AgencyID: agency, PasswordHash: string(bh)}
 		s.webAdmins[key] = admin
 	}
 	now := time.Now()
@@ -81,6 +85,7 @@ func newWebTestServer(t *testing.T) *Server {
 	addTestSession(s, "super", "root", "super_admin", "")
 	addTestSession(s, "fireadmin", "chief", "agency_admin", "fire")
 	addTestSession(s, "firedispatch", "desk1", "dispatch", "fire")
+	useTestIdentity(s)
 	return s
 }
 
@@ -122,7 +127,7 @@ func TestConfigIsSuperAdminOnly(t *testing.T) {
 // W2: a dispatch account gets only what the /command console uses.
 func TestDispatchDeniedUsersAgenciesConfig(t *testing.T) {
 	s := newWebTestServer(t)
-	s.users[userKey("ems", "medic1")] = &UserAccount{Username: "medic1", AgencyID: "ems", Role: "user", PasswordHash: hashPassword("x")}
+	s.users[userKey("ems", "medic1")] = &UserAccount{Username: "medic1", AgencyID: "ems", Role: "user", Password: tv("medic1", "x")}
 	h := s.webHandler()
 
 	denied := []struct{ method, path, body string }{
@@ -154,7 +159,7 @@ func TestDispatchDeniedUsersAgenciesConfig(t *testing.T) {
 	if _, ok := s.users[userKey("ems", "evil")]; ok {
 		t.Fatal("dispatch created a user")
 	}
-	if !checkPassword("x", s.users[userKey("ems", "medic1")].PasswordHash) {
+	if !pwIs(s, s.users[userKey("ems", "medic1")], "x") {
 		t.Fatal("dispatch reset a password")
 	}
 
@@ -238,7 +243,7 @@ func walkAPIRoutes(t *testing.T, s *Server, fn func(method, tmpl string)) {
 // token for another agency's user of the same name.
 func TestEnrollTokenScopedToCallerAgency(t *testing.T) {
 	s := newWebTestServer(t)
-	s.users[userKey("ems", "medic1")] = &UserAccount{Username: "medic1", AgencyID: "ems", Role: "user", PasswordHash: hashPassword("x")}
+	s.users[userKey("ems", "medic1")] = &UserAccount{Username: "medic1", AgencyID: "ems", Role: "user", Password: tv("medic1", "x")}
 	h := s.webHandler()
 
 	rec := doReq(h, "POST", "/api/users/medic1/enroll?agency=ems", "fireadmin", "")
@@ -363,7 +368,7 @@ func TestBridgeShareRefusalReleasesLock(t *testing.T) {
 func TestPasswordChangeRevokesSessions(t *testing.T) {
 	s := newWebTestServer(t)
 	key := userKey("fire", "lt")
-	s.users[key] = &UserAccount{Username: "lt", AgencyID: "fire", Role: "admin", PasswordHash: hashPassword("old")}
+	s.users[key] = &UserAccount{Username: "lt", AgencyID: "fire", Role: "admin", Password: tv("lt", "old")}
 	addTestSession(s, "lt-laptop", "lt", "agency_admin", "fire")
 	addTestSession(s, "lt-phone", "lt", "agency_admin", "fire")
 	h := s.webHandler()
@@ -371,7 +376,11 @@ func TestPasswordChangeRevokesSessions(t *testing.T) {
 	if s.sessionFor("lt-laptop") == nil {
 		t.Fatal("setup: session should be valid")
 	}
-	rec := doReq(h, "PUT", "/api/users/lt/password", "fireadmin", `{"password":"reset-by-chief"}`)
+	// Another agency admin: only a server admin may reset it.
+	if rec := doReq(h, "PUT", "/api/users/lt/password", "fireadmin", `{"password":"reset-by-chief"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("agency admin reset a peer admin's password: %d", rec.Code)
+	}
+	rec := doReq(h, "PUT", "/api/users/lt/password?agency=fire", "super", `{"password":"reset-by-root-1"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reset: %d %s", rec.Code, rec.Body.String())
 	}
@@ -402,7 +411,7 @@ func TestPasswordChangeRevokesSessions(t *testing.T) {
 func TestSessionRevocationAndExpiry(t *testing.T) {
 	s := newWebTestServer(t)
 	key := userKey("fire", "sgt")
-	s.users[key] = &UserAccount{Username: "sgt", AgencyID: "fire", Role: "admin", PasswordHash: hashPassword("pw")}
+	s.users[key] = &UserAccount{Username: "sgt", AgencyID: "fire", Role: "admin", Password: tv("sgt", "pw")}
 	addTestSession(s, "sgt", "sgt", "agency_admin", "fire")
 	h := s.webHandler()
 

@@ -41,6 +41,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -683,12 +684,40 @@ func (s *Server) handleUpdateTakMaster(w http.ResponseWriter, r *http.Request) {
 		Enabled          bool   `json:"enabled"`
 		Remove           bool   `json:"remove"`
 		TrustFingerprint string `json:"trust_fingerprint"`
+		AcceptServerPin  string `json:"accept_server_pin"` // tak_trust.go
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	m := s.tak()
+	if req.AcceptServerPin != "" {
+		m.mu.Lock()
+		var cfg TakConfig
+		var err error = errors.New("no master TAK connection")
+		if m.masterCfg != nil {
+			if err = acceptTakPin(m.masterCfg, req.AcceptServerPin); err == nil {
+				cfg = *m.masterCfg
+			}
+		}
+		m.mu.Unlock()
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if err := s.saveTakMaster(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		log.Printf("TAK [master]: the TAK server's new certificate was trusted (key SHA-256 %s)", cfg.ServerPin)
+		s.activityLog.Add("tak_pin_accepted", "", "Trusted the master TAK server's new certificate: "+fingerprintShort(cfg.ServerPin), "")
+		if cfg.Enabled {
+			s.startTakMaster(cfg)
+			time.Sleep(1500 * time.Millisecond)
+		}
+		json.NewEncoder(w).Encode(s.takMasterStatusJSON())
+		return
+	}
 	if req.Remove {
 		if mc := s.takMasterConn(); mc != nil {
 			s.withdrawFromMaster(mc)
@@ -720,7 +749,10 @@ func (s *Server) handleUpdateTakMaster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := strings.TrimSpace(req.Username)
-	reEnroll := req.Password != "" || !existed || host != cfg.Host || username != cfg.Username || req.EnrollPort != cfg.EnrollPort
+	reEnroll := req.Password != "" || !existed || host != cfg.Host || username != cfg.Username ||
+		positiveOr(req.EnrollPort, 8446) != positiveOr(cfg.EnrollPort, 8446) ||
+		positiveOr(req.StreamPort, 8089) != positiveOr(cfg.StreamPort, 8089) ||
+		positiveOr(req.APIPort, 8443) != positiveOr(cfg.APIPort, 8443)
 	cfg.AgencyID, cfg.Host, cfg.Enabled, cfg.Managed = "", host, req.Enabled, false
 	cfg.StreamPort, cfg.EnrollPort, cfg.APIPort = req.StreamPort, req.EnrollPort, req.APIPort
 	if cfg.StreamPort <= 0 {

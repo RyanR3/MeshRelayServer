@@ -13,12 +13,14 @@ import (
 )
 
 func newPwTestServer() *Server {
-	return &Server{
+	s := &Server{
 		users:     map[string]*UserAccount{},
 		webAdmins: map[string]*WebAdmin{},
 		agencies:  map[string]*Agency{"alpha": {ID: "alpha", Name: "Alpha"}},
 		config:    &Config{UsersFile: "/dev/null", WebAdminsFile: "/dev/null"},
 	}
+	useTestIdentity(s)
+	return s
 }
 
 // An agency_admin exists in BOTH stores. A password change must update both, or
@@ -28,7 +30,7 @@ func TestUpdatePasswordSyncsBothStores(t *testing.T) {
 	s := newPwTestServer()
 	key := userKey("alpha", "Unit3")
 	s.users[key] = &UserAccount{Username: "Unit3", AgencyID: "alpha", Role: "admin",
-		PasswordHash: hashPassword("old")}
+		Password: tv("Unit3", "old")}
 	s.webAdmins[key] = &WebAdmin{Username: "Unit3", AgencyID: "alpha",
 		Role: "agency_admin", PasswordHash: hashPassword("old")}
 
@@ -36,7 +38,7 @@ func TestUpdatePasswordSyncsBothStores(t *testing.T) {
 		t.Fatalf("UpdatePassword: %v", err)
 	}
 
-	if got := s.users[key].PasswordHash; got != hashPassword("Unit3") {
+	if got := s.users[key]; !pwIs(s, got, "Unit3") {
 		t.Error("PTT account hash was not updated")
 	}
 	if !checkPassword("Unit3", s.webAdmins[key].PasswordHash) {
@@ -68,12 +70,12 @@ func TestUpdatePasswordWorksForPttOnlyUser(t *testing.T) {
 	s := newPwTestServer()
 	key := userKey("alpha", "Responder")
 	s.users[key] = &UserAccount{Username: "Responder", AgencyID: "alpha",
-		Role: "user", PasswordHash: hashPassword("old")}
+		Role: "user", Password: tv("Responder", "old")}
 
 	if err := s.UpdatePassword("alpha", "Responder", "fresh"); err != nil {
 		t.Fatalf("PTT-only user should be updatable: %v", err)
 	}
-	if s.users[key].PasswordHash != hashPassword("fresh") {
+	if !pwIs(s, s.users[key], "fresh") {
 		t.Error("PTT-only password was not updated")
 	}
 }
@@ -93,7 +95,7 @@ func TestUpdateUserRoleKeepsDashboardPassword(t *testing.T) {
 	s := newPwTestServer()
 	key := userKey("alpha", "Unit3")
 	s.users[key] = &UserAccount{Username: "Unit3", AgencyID: "alpha", Role: "admin",
-		PasswordHash: hashPassword("enrollment-token-nobody-knows")}
+		Password: tv("Unit3", "enrollment-token-nobody-knows")}
 	bcryptHash, _ := hashPasswordSecure("dashboard-pass")
 	s.webAdmins[key] = &WebAdmin{Username: "Unit3", AgencyID: "alpha", Role: "agency_admin", PasswordHash: bcryptHash}
 
@@ -125,7 +127,7 @@ func TestEditUserPasswordResetPersistsDashboardStore(t *testing.T) {
 	addTestSession(s, "tok", "admin", "super_admin", "")
 	s.activityLog = NewActivityLog(dir+"/activity.json", 100)
 	key := userKey("dev", "devadmin")
-	s.users[key] = &UserAccount{Username: "devadmin", AgencyID: "dev", Role: "admin", PasswordHash: hashPassword("wrong")}
+	s.users[key] = &UserAccount{Username: "devadmin", AgencyID: "dev", Role: "admin", Password: tv("devadmin", "wrong")}
 	s.agencies["dev"] = &Agency{ID: "dev", Name: "Dev"}
 	oldHash, _ := hashPasswordSecure("wrong")
 	s.webAdmins[key] = &WebAdmin{Username: "devadmin", AgencyID: "dev", Role: "agency_admin", PasswordHash: oldHash}

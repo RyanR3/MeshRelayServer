@@ -104,6 +104,19 @@ func (g *bridgeTxGate) allow(key string, now time.Time, extendWhileKeyed bool) (
 	return true, false
 }
 
+// allowAll is allow (extending while keyed) for each key, all of them
+// counting the frame: one transmission measured several ways (per account,
+// per address). The frame passes only when every key lets it.
+func (g *bridgeTxGate) allowAll(keys []string, now time.Time) (ok, firstDrop bool) {
+	ok = true
+	for _, k := range keys {
+		o, f := g.allow(k, now, true)
+		ok = ok && o
+		firstDrop = firstDrop || f
+	}
+	return ok, firstDrop
+}
+
 // bridgeOnChannel: is (agency, channel) served by an enabled LMR or Zello
 // bridge, and does that bridge allow guests to transmit? Caller holds s.mu
 // (read is enough).
@@ -159,9 +172,22 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 	// at all (tx_rule.go). The guest rule and the time limit below still
 	// apply to those who may.
 	target, refused := s.txRefusalLocked(client)
+	// The transmit time is counted per login account and per address, not
+	// per callsign: a login that JOINs a fresh callsign does not get a fresh
+	// 60 seconds.
+	acct := s.accountKeyLocked(client)
 	s.mu.RUnlock()
 
 	key := userKey(client.AgencyID, client.Username) + "#" + itoa(client.Channel)
+	var timeKeys []string
+	if client.Addr != nil {
+		timeKeys = append(timeKeys, "addr#"+client.Addr.String()+"#"+itoa(client.Channel))
+	}
+	if acct != "" {
+		timeKeys = append(timeKeys, "acct#"+acct+"#"+itoa(client.Channel))
+	} else {
+		timeKeys = append(timeKeys, key)
+	}
 	if refused != "" {
 		// Told once per transmission; one log line and one activity entry per
 		// burst, not per frame.
@@ -186,7 +212,7 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 		}
 		return false
 	}
-	ok, first := s.bridgeTx.allow(key, now, true)
+	ok, first := s.bridgeTx.allowAll(timeKeys, now)
 	if first {
 		log.Printf("%s bridge ch %d [%s]: %q reached the %s transmit limit — dropped until it unkeys",
 			kind, client.Channel, client.AgencyID, client.Username, bridgeMaxTx)

@@ -1704,7 +1704,7 @@ func (s *Server) handleDeleteZelloBridge(w http.ResponseWriter, r *http.Request)
 
 func zelloErr(w http.ResponseWriter, code int, msg string) {
 	w.WriteHeader(code)
-	w.Write([]byte(fmt.Sprintf(`{"error":%q}`, msg)))
+	writeErrorBody(w, msg)
 }
 
 // ===== Zello Work REST API: list channels =====

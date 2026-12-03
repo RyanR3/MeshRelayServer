@@ -17,11 +17,11 @@ package main
 //   - A session is its key and number, not an ip:port: a phone that changes
 //     network keeps its session, and nobody else can speak for its address.
 //   - The proof of the password uses a salted, slow-to-guess verifier, so what
-//     the server holds for the secure sign-in is not itself a login.
+//     the server holds for the sign-in is not itself a login.
 //
-// The old protocol keeps working beside it, so older apps still sign in with
-// it. A phone that has pinned this server's key (from the QR or a secure
-// sign-in) does not go back to the old protocol for this server.
+// It is the only sign-in: the old challenge-response protocol (0x0D / 0x08)
+// and plaintext sessions were removed. An app that still tries it is told to
+// update (server.go, sendUpdateNotice).
 
 import (
 	"bytes"
@@ -147,8 +147,8 @@ func (s *Server) identityFingerprint() string {
 
 // --- verifier (SCRAM-style) ----------------------------------------------------
 //
-// The credential a phone holds is a password or a device key. Both sides start
-// from P = lowercase hex SHA-256 of it (what users.json already stores), then:
+// The credential a phone holds is a password, a device key or a QR token.
+// Both sides start from P = lowercase hex SHA-256 of it, then:
 //
 //	salt           = SHA-256("MRS1-salt" | server public key | username)
 //	SaltedPassword = PBKDF2-HMAC-SHA256(P, salt, 100000, 32)
@@ -157,7 +157,8 @@ func (s *Server) identityFingerprint() string {
 //	ServerKey      = HMAC(SaltedPassword, "Server Key")
 //
 // The phone proves it holds ClientKey; the server proves it holds ServerKey.
-// The server needs only StoredKey and ServerKey.
+// The server needs only StoredKey and ServerKey, and stores only those
+// (credentials.go).
 
 type scramVerifier struct {
 	storedKey [32]byte
@@ -180,10 +181,13 @@ func scramDerive(hashHex string, serverPub []byte, username string) (clientKey [
 	return
 }
 
-// verifierFor returns the verifier for a stored credential hash, computing it
-// once (the derivation is deliberately slow) and remembering it. Never call
-// it with s.mu held.
-func (s *Server) verifierFor(hashHex, username string) scramVerifier {
+// tokenVerifier returns the verifier of a QR token (its hash) for a login
+// name, deriving it once (deliberately slow) and remembering it. QR tokens
+// live in memory only (a one-time token for 15 minutes, a guest event's for
+// the event), so their verifiers are made on demand; warmTokenVerifier makes
+// one as soon as the token exists, so that a sign-in does not wait for it.
+// Never call it with s.mu held.
+func (s *Server) tokenVerifier(hashHex, username string) scramVerifier {
 	key := hashHex + "|" + username
 	s.verifierMu.Lock()
 	if v, ok := s.verifiers[key]; ok {
@@ -203,6 +207,24 @@ func (s *Server) verifierFor(hashHex, username string) scramVerifier {
 	s.verifierMu.Unlock()
 	return v
 }
+
+// warmTokenVerifier derives a new QR token's verifier in the background.
+func (s *Server) warmTokenVerifier(token, username string) {
+	if s.identityKey() == nil {
+		return
+	}
+	go s.tokenVerifier(hashPassword(token), username)
+}
+
+// dummyScram stands in for a credential when a name is no account, so that
+// the reply to an unknown name costs what a known one does (one proof
+// check; no credential needs a slow derivation at sign-in any more).
+var dummyScram = func() scramVerifier {
+	var v scramVerifier
+	rand.Read(v.storedKey[:])
+	rand.Read(v.serverKey[:])
+	return v
+}()
 
 // scramCheck: does proof show knowledge of the ClientKey behind v, for this
 // handshake (authMessage)?  proof = ClientKey XOR HMAC(StoredKey, authMessage).
@@ -268,7 +290,8 @@ type secHelloKeys struct {
 }
 
 func (s *Server) secDeriveHello(eC, cNonce []byte, addr string, slot int64) (*secHelloKeys, error) {
-	mac := hmac.New(sha256.New, challengeKey())
+	s.hsGate.agreements.Add(1)
+	mac := hmac.New(sha256.New, serverSecretKey())
 	mac.Write([]byte("MRS1-hello"))
 	mac.Write(eC)
 	mac.Write(cNonce)
@@ -299,7 +322,7 @@ func (s *Server) secDeriveHello(eC, cNonce []byte, addr string, slot int64) (*se
 		return nil, err
 	}
 	k := &secHelloKeys{slot: byte(slot), eS: eS}
-	copy(k.sNonce[:], computeHmacSha256(challengeKey(), append([]byte("MRS1-snonce"), seed...)))
+	copy(k.sNonce[:], computeHmacSha256(serverSecretKey(), append([]byte("MRS1-snonce"), seed...)))
 	k.th1 = secHash([]byte("MRS1-th1"), eC, cNonce, eS.PublicKey().Bytes(), s.identityPublic(), k.sNonce[:])
 	k.prk = hkdf.Extract(sha256.New, append(dhEE, dhSE...), []byte("MRS1"))
 	k.hsC2S = secExpand(k.prk, "MRS1 hs c2s", k.th1[:])
@@ -309,7 +332,7 @@ func (s *Server) secDeriveHello(eC, cNonce []byte, addr string, slot int64) (*se
 }
 
 func secCookie(addr string, slot int64) []byte {
-	mac := hmac.New(sha256.New, challengeKey())
+	mac := hmac.New(sha256.New, serverSecretKey())
 	mac.Write([]byte("MRS1-cookie"))
 	mac.Write([]byte(addr))
 	var sb [8]byte
@@ -334,6 +357,11 @@ type secSession struct {
 	hsHash   [32]byte
 	reply    []byte // the auth reply, re-sent if the phone repeats its auth
 	created  time.Time
+	authSeq  uint64 // arrival order of the auth that made it (handleSecAuth)
+	// Moves to a new address (secMoveAddr): a budget, and when a refused
+	// one was last logged. Under mu.
+	moves     tokenBucket
+	moveNoted time.Time
 }
 
 type secTable struct {
@@ -365,9 +393,21 @@ func secNonce(ctr uint32) []byte {
 	return n
 }
 
-// seal wraps one packet for this session.
+// A session's counters never come near wrapping (a wrapped counter would
+// reuse an AES-GCM nonce under the same key): at secCounterLimit packets in
+// either direction the session is ended (endWornSession) and the phone
+// signs in again, as after any lost session. A phone needs months of
+// continuous traffic to get there.
+const secCounterLimit uint32 = 1 << 31
+
+// seal wraps one packet for this session; nil once the session has used up
+// its counter (the packet is not sent).
 func (ss *secSession) seal(inner []byte) []byte {
 	ctr := atomic.AddUint32(&ss.send, 1)
+	if ctr >= secCounterLimit || ctr == 0 {
+		atomic.StoreUint32(&ss.send, secCounterLimit) // never wraps
+		return nil
+	}
 	out := make([]byte, 9, 9+len(inner)+16)
 	out[0] = PacketTypeSecData
 	binary.BigEndian.PutUint32(out[1:5], ss.id)
@@ -376,27 +416,30 @@ func (ss *secSession) seal(inner []byte) []byte {
 }
 
 // open checks and decrypts one packet; nil when it is forged, replayed or old.
-func (ss *secSession) open(pkt []byte) []byte {
+// newest is true when the packet's counter is above every counter seen
+// before: a packet that was late, or held back and sent later, is not.
+func (ss *secSession) open(pkt []byte) (inner []byte, newest bool) {
 	if len(pkt) < 9+16 {
-		return nil
+		return nil, false
 	}
 	ctr := binary.BigEndian.Uint32(pkt[5:9])
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if !ss.closing.IsZero() || ctr == 0 {
-		return nil
+		return nil, false
 	}
 	if ctr <= ss.recvHigh {
 		d := ss.recvHigh - ctr
 		if d >= secReplayWindow || ss.recvMask&(1<<d) != 0 {
-			return nil // too old, or seen before
+			return nil, false // too old, or seen before
 		}
 	}
 	inner, err := ss.c2s.Open(nil, secNonce(ctr), pkt[9:], pkt[:9])
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	if ctr > ss.recvHigh {
+	newest = ctr > ss.recvHigh
+	if newest {
 		shift := ctr - ss.recvHigh
 		if shift >= secReplayWindow {
 			ss.recvMask = 0
@@ -408,7 +451,7 @@ func (ss *secSession) open(pkt []byte) []byte {
 	} else {
 		ss.recvMask |= 1 << (ss.recvHigh - ctr)
 	}
-	return inner
+	return inner, newest
 }
 
 // secSessionForAddr: the live or closing session bound to addr, if any.
@@ -432,19 +475,6 @@ func (s *Server) secCloseAddr(addr string) {
 		}
 		ss.mu.Unlock()
 	}
-}
-
-// secDropAddr removes the session at addr at once (the address switched to
-// the old protocol).
-func (s *Server) secDropAddr(addr string) {
-	s.sec.mu.Lock()
-	if ss := s.sec.byAddr[addr]; ss != nil {
-		delete(s.sec.byAddr, addr)
-		delete(s.sec.byID, ss.id)
-		delete(s.sec.byHs, ss.hsHash)
-		atomic.StoreInt64(&s.sec.count, int64(len(s.sec.byID)))
-	}
-	s.sec.mu.Unlock()
 }
 
 // secReap drops sessions that were ended, and sessions whose address is no
@@ -477,8 +507,26 @@ func (s *Server) secReap(now time.Time) {
 
 // --- packet entry points --------------------------------------------------------
 
-// handleSecurePacket takes every 0x40-0x45 packet.
+// handleSecurePacket takes every 0x40-0x45 packet. Its arrival order is
+// now (packets from the read loop come through handleHandshakeAt instead,
+// stamped when they were read).
 func (s *Server) handleSecurePacket(data []byte, addr *net.UDPAddr) {
+	s.handleSecurePacketAt(data, addr, s.rxSeq.Add(1))
+}
+
+// handleHandshakeAt is handlePacket for a handshake packet read as number
+// seq (ordered_dispatch.go).
+func (s *Server) handleHandshakeAt(data []byte, addr *net.UDPAddr, seq uint64) {
+	if len(data) == 0 || addr == nil || isConsoleAddr(addr) {
+		return
+	}
+	defer s.recoverPacket(data[0], addr)
+	if data[0] >= PacketTypeSecHello && data[0] <= PacketTypeSecRetry {
+		s.handleSecurePacketAt(data, addr, seq)
+	}
+}
+
+func (s *Server) handleSecurePacketAt(data []byte, addr *net.UDPAddr, seq uint64) {
 	if s.identityKey() == nil {
 		return
 	}
@@ -486,7 +534,7 @@ func (s *Server) handleSecurePacket(data []byte, addr *net.UDPAddr) {
 	case PacketTypeSecHello:
 		s.handleSecHello(data, addr)
 	case PacketTypeSecAuth:
-		s.handleSecAuth(data, addr)
+		s.handleSecAuth(data, addr, seq)
 	case PacketTypeSecData:
 		s.handleSecData(data, addr)
 	}
@@ -498,6 +546,7 @@ func (s *Server) handleSecHello(data []byte, addr *net.UDPAddr) {
 		return
 	}
 	if locked, _, _ := s.pttAuthLimit.blocked(addr.IP.String()); locked {
+		s.hsGate.drop(hsDropLocked)
 		return
 	}
 	now := time.Now()
@@ -527,10 +576,16 @@ func (s *Server) handleSecHello(data []byte, addr *net.UDPAddr) {
 		retry()
 		return
 	}
+	// The key agreement's CPU budget (handshake_gate.go).
+	if !s.hsGate.allowHello(addr) {
+		retry()
+		return
+	}
 	k, err := s.secDeriveHello(data[2:34], data[34:50], addr.String(), slot)
 	if err != nil {
 		return
 	}
+	s.hsGate.markHello(addr, slot)
 	// reply: 0x41 | ver | slot | eS[32] | S[32] | sNonce[16] | tag[32]
 	out := make([]byte, 0, 3+32+32+16+32)
 	out = append(out, PacketTypeSecHelloReply, secVersion, k.slot)
@@ -543,7 +598,14 @@ func (s *Server) handleSecHello(data []byte, addr *net.UDPAddr) {
 
 // auth: 0x42 | ver | slot | eC[32] | cNonce[16] | nonce[12] | ciphertext
 // plaintext: str username | str agency | flags | proof[32] | str client
-func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
+//
+// seq is the packet's arrival order: the session it makes replaces the one
+// at this address only if that one came from an EARLIER auth. A phone that
+// gave up waiting (the handshake queue was long) signs in again; its first
+// auth, still queued, used to be finished after the second and replace the
+// session the phone was using: the phone then heard nothing for ~35 s until
+// its watchdog reconnected it (0.5-1.4% of phones in big reconnect storms).
+func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 	const head = 3 + 32 + 16 + 12
 	if len(data) < head+16 || data[1] != secVersion {
 		return
@@ -558,6 +620,16 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	}
 	if slot < 0 {
 		return // hello too old: the phone starts again
+	}
+	// Before any key agreement: an address locked out of the encrypted
+	// sign-in, and the CPU budget (handshake_gate.go). A locked address is
+	// not answered (its hellos are not either).
+	if locked, _, _ := s.pttAuthLimit.blocked(addr.IP.String()); locked {
+		s.hsGate.drop(hsDropLocked)
+		return
+	}
+	if !s.hsGate.allowAuth(addr, slot) {
+		return
 	}
 	eC, cNonce, nonce, ct := data[3:35], data[35:51], data[51:63], data[63:]
 	k, err := s.secDeriveHello(eC, cNonce, addr.String(), slot)
@@ -617,23 +689,27 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	// name only (identity.go).
 	type candCred struct {
 		user     *UserAccount
-		hash     string
+		stored   *Verifier // a stored verifier (password, device key)
+		tokHash  string    // or a QR token's hash, verified from the cache
 		token    string
 		deviceID string
 	}
 	var creds []candCred
 	var accts []string
+	tag := s.identityTag()
 	s.mu.RLock()
 	candidates := s.signInCandidatesLocked(agency, username)
 	for _, c := range candidates {
 		u := c.user
 		accts = append(accts, strings.ToLower(userKey(u.AgencyID, u.Username)))
-		if c.through == nil && u.PasswordHash != "" {
-			creds = append(creds, candCred{user: u, hash: u.PasswordHash})
+		if c.through == nil && u.Password.usableFor(username, tag) {
+			creds = append(creds, candCred{user: u, stored: u.Password})
 		}
 		for _, d := range u.Devices {
 			if c.through == nil || c.through[d.ID] {
-				creds = append(creds, candCred{user: u, hash: d.Hash, deviceID: d.ID})
+				if v := d.verifierFor(username, tag); v != nil {
+					creds = append(creds, candCred{user: u, stored: v, deviceID: d.ID})
+				}
 			}
 		}
 		if c.through != nil {
@@ -641,7 +717,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 		}
 		for t, et := range s.enrollmentTokens {
 			if et.Username == u.Username && et.AgencyID == u.AgencyID && enrollTokenUsable(et, addr, now) {
-				creds = append(creds, candCred{user: u, hash: hashPassword(et.Token), token: t})
+				creds = append(creds, candCred{user: u, tokHash: hashPassword(et.Token), token: t})
 			}
 		}
 	}
@@ -650,17 +726,28 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 		accts = []string{"?:" + strings.ToLower(strings.TrimSpace(username))}
 	}
 	ip := addr.IP.String()
-	if locked, left, what := s.pttAuthLimit.blocked(ip, accts...); locked {
-		log.Printf("Auth refused: %s locked for %s more (too many wrong passwords) — user %q from %s",
-			what, left.Round(time.Second), username, addr)
+	if locked, _, _ := s.pttAuthLimit.blocked(ip, accts...); locked {
+		s.preauthLog.lockedRefusal()
 		fail("Too many attempts — try again in a few minutes")
 		return
 	}
 
+	if len(creds) == 0 {
+		// An unknown name costs what a known one does: one proof check.
+		scramCheck(dummyScram, authMessage[:], proof)
+	}
 	var match *candCred
 	var matchV scramVerifier
 	for i := range creds {
-		v := s.verifierFor(creds[i].hash, username)
+		var v scramVerifier
+		if creds[i].stored != nil {
+			var ok bool
+			if v, ok = creds[i].stored.scram(); !ok {
+				continue
+			}
+		} else {
+			v = s.tokenVerifier(creds[i].tokHash, username)
+		}
 		if scramCheck(v, authMessage[:], proof) {
 			match, matchV = &creds[i], v
 			break
@@ -668,12 +755,12 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	}
 	if match == nil {
 		if len(candidates) == 0 {
-			log.Printf("Auth failed: unknown user %q from %s (secure)", username, addr)
+			s.preauthLog.printf(preauthAuthFail, addr.IP, "Auth failed: unknown user %q from %s (secure)", username, addr)
 		} else {
-			log.Printf("Auth failed: wrong password for user %q from %s (secure)", username, addr)
+			s.preauthLog.printf(preauthAuthFail, addr.IP, "Auth failed: wrong password for user %q from %s (secure)", username, addr)
 		}
 		if s.pttAuthLimit.failed(ip, accts...) {
-			log.Printf("Auth lockout: too many wrong passwords (user %q from %s)", username, addr)
+			s.preauthLog.printf(preauthAuthFail, addr.IP, "Auth lockout: too many wrong passwords (user %q from %s)", username, addr)
 		}
 		fail("Invalid username or password")
 		return
@@ -682,12 +769,20 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	if s.testSecAfterVerify != nil {
 		s.testSecAfterVerify() // test-only: an admin acts while the lock is released
 	}
+	// A one-time QR gets a new device key: made before the lock is taken.
+	var newKey *preparedDeviceKey
+	if match.token != "" {
+		if newKey, err = s.newPreparedDeviceKey(username); err != nil {
+			fail("Server error — try again")
+			return
+		}
+	}
 	s.mu.Lock()
 	// The account may have changed while the lock was released (deleted,
 	// renamed, disabled, its password reset or its phone signed out): the
 	// name must still lead to it, with this credential.
 	user := match.user
-	stillGood, former := s.credStillValidLocked(agency, username, user, match.hash, match.token, match.deviceID)
+	stillGood, former := s.credStillValidLocked(agency, username, user, match.stored, match.token, match.deviceID)
 	if stillGood && match.token != "" {
 		et := s.enrollmentTokens[match.token]
 		stillGood = et != nil && enrollTokenUsable(et, addr, now)
@@ -695,6 +790,24 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	if !stillGood {
 		s.mu.Unlock()
 		fail("Invalid username or password")
+		return
+	}
+	if msg := s.tooOldMessageLocked(clientName); msg != "" {
+		// The right credential from an app older than the server requires
+		// (client_version.go): told to update. Not a failed sign-in (no
+		// lockout, a QR is not used up), and nothing is changed.
+		s.mu.Unlock()
+		if s.oldClientNote.noteEvery("old#"+strings.ToLower(username)+"#"+addr.IP.String(), now, 10*time.Minute) {
+			log.Printf("Sign-in refused: %q from %s runs %q, older than this server requires (min_client_versions)", username, addr, clientName)
+		}
+		fail(msg)
+		return
+	}
+	if s.staleAuthLocked(addr, seq) {
+		// The phone has signed in again since sending this; it no longer
+		// waits for the answer. Nothing is changed and nothing is sent.
+		s.mu.Unlock()
+		s.hsGate.drop(hsDropStale)
 		return
 	}
 	if s.userDisabledLocked(user) {
@@ -708,7 +821,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 		fail("Invalid username or password")
 		return
 	}
-	msg, err := s.completeSignInLocked(user, match.token, match.deviceID, addr, nil)
+	msg, err := s.completeSignInLocked(user, match.token, match.deviceID, addr, newKey)
 	if err == nil {
 		if sess, ok := s.authSessions[addr.String()]; ok {
 			sess.client = clientName
@@ -716,20 +829,25 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 		}
 		msg += s.afterDeviceSignInLocked(user, agency, match.deviceID, former)
 	}
-	s.mu.Unlock()
+	// Read under the lock: the dashboard can rename or move the account at
+	// any moment (a data race before).
+	goodKey := strings.ToLower(userKey(user.AgencyID, user.Username))
 	if err != nil {
+		s.mu.Unlock()
 		fail("Server error — try again")
 		return
 	}
-	s.pttAuthLimit.succeeded(ip, strings.ToLower(userKey(user.AgencyID, user.Username)))
 
-	// The session: keys from the same agreement, bound to this exact exchange.
+	// The session: keys from the same agreement, bound to this exact
+	// exchange. Installed under s.mu, so the staleness check above and the
+	// install are one step for every sign-in at this address.
 	ss := &secSession{
 		c2s:     secAEAD(secExpand(k.prk, "MRS1 data c2s", th3[:])),
 		s2c:     secAEAD(secExpand(k.prk, "MRS1 data s2c", th3[:])),
 		addr:    addr,
 		hsHash:  th3,
 		created: now,
+		authSeq: seq,
 	}
 	s.sec.mu.Lock()
 	s.sec.init()
@@ -751,7 +869,18 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr) {
 	s.sec.byHs[th3] = ss
 	atomic.StoreInt64(&s.sec.count, int64(len(s.sec.byID)))
 	s.sec.mu.Unlock()
+	s.mu.Unlock()
+	s.pttAuthLimit.succeeded(ip, goodKey)
 	s.sendRaw(ss.reply, addr)
+}
+
+// staleAuthLocked: the session signed in at addr came from an auth that
+// arrived after the one numbered seq. Caller holds s.mu.
+func (s *Server) staleAuthLocked(addr *net.UDPAddr, seq uint64) bool {
+	s.sec.mu.RLock()
+	defer s.sec.mu.RUnlock()
+	old := s.sec.byAddr[addr.String()]
+	return old != nil && old.authSeq > seq
 }
 
 // data: 0x44 | session[4] | counter[4] | ciphertext
@@ -765,21 +894,25 @@ func (s *Server) handleSecData(data []byte, addr *net.UDPAddr) {
 	if ss == nil {
 		return
 	}
-	inner := ss.open(data)
+	inner, newest := ss.open(data)
 	if inner == nil || len(inner) == 0 {
 		return
 	}
+	if binary.BigEndian.Uint32(data[5:9]) >= secCounterLimit {
+		s.endWornSession(ss)
+		return
+	}
 	// A genuine packet from a new address: the phone changed network. Its
-	// sign-in and its client record follow it.
+	// sign-in and its client records follow it, but only when the packet is
+	// the newest the session has sent (a packet held back on the path and
+	// sent later from elsewhere is not), within a budget of moves, and never
+	// onto an address where someone else is signed in (secMoveAddr).
 	ss.mu.Lock()
 	old := ss.addr
 	moved := old.String() != addr.String()
-	if moved {
-		ss.addr = addr
-	}
 	ss.mu.Unlock()
-	if moved {
-		s.secMoveAddr(ss, old, addr)
+	if moved && (!newest || !s.secMoveAddr(ss, old, addr, time.Now())) {
+		return
 	}
 	if inner[0] >= PacketTypeSecHello && inner[0] <= PacketTypeSecRetry {
 		return // no nesting
@@ -787,23 +920,89 @@ func (s *Server) handleSecData(data []byte, addr *net.UDPAddr) {
 	s.handlePlainPacket(inner, addr)
 }
 
-// secMoveAddr carries a session's sign-in from one address to another.
-func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr) {
+// endWornSession ends a session whose counter reached secCounterLimit. It
+// ends quietly (no sign-out message, which the apps treat as "signed out on
+// purpose"): the phone hears nothing more, its watchdog reconnects and it
+// signs in again with a fresh session.
+func (s *Server) endWornSession(ss *secSession) {
+	ss.mu.Lock()
+	addr := ss.addr.String()
+	ss.mu.Unlock()
+	s.mu.Lock()
+	if s.secSessionForAddr(addr) == ss {
+		s.forgetAddrAuthLocked(addr)
+	}
+	s.mu.Unlock()
+	ss.mu.Lock()
+	if ss.closing.IsZero() {
+		ss.closing = time.Now()
+	}
+	ss.mu.Unlock()
+	log.Printf("Secure session %08x at %s ended: its packet counter is used up; the phone signs in again", ss.id, addr)
+}
+
+// Session moves. A phone that changes network moves its session a few times
+// at most (Wi-Fi to mobile and back); more than that is someone replaying
+// the phone's packets from other addresses.
+const (
+	secMoveBurst = 6
+	secMoveEvery = 10 * time.Second // one more move allowed per this interval
+)
+
+// secMoveAddr carries a session's sign-in from one address to another, and
+// reports whether it did. It moves only what belongs to this session: the
+// address's sign-in and the client records of the session's own login
+// account at the old address. A record of another account that happened to
+// share the old address stays where it is. It refuses (and the packet is
+// dropped) when the new address is signed in by someone else, or when the
+// session has used up its moves.
+//
+// What it cannot tell: whether the phone really receives at the new address
+// (a challenge sent there and echoed back would prove it). That needs a
+// client change; see docs/SECURE_PROTOCOL.md, "Session moves".
+func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr, now time.Time) bool {
 	f, t := from.String(), to.String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.sec.mu.Lock()
+	defer s.sec.mu.Unlock()
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.addr.String() != f {
+		return ss.addr.String() == t // another packet moved it meanwhile
+	}
+	if other := s.sec.byAddr[t]; other != nil && other != ss {
+		other.mu.Lock()
+		live := other.closing.IsZero()
+		other.mu.Unlock()
+		if live {
+			s.noteMoveRefused(ss, f, t, "another secure session is signed in there", now)
+			return false
+		}
+	}
+	if _, signedIn := s.authenticatedAddrs[t]; signedIn {
+		s.noteMoveRefused(ss, f, t, "another sign-in is at that address", now)
+		return false
+	}
+	if !ss.moves.take(monoNanos(now), float64(time.Second)/float64(secMoveEvery), secMoveBurst) {
+		s.noteMoveRefused(ss, f, t, "too many moves", now)
+		return false
+	}
+	ss.addr = to
 	if s.sec.byAddr[f] == ss {
 		delete(s.sec.byAddr, f)
 	}
 	s.sec.byAddr[t] = ss
-	s.sec.mu.Unlock()
 
-	s.mu.Lock()
+	acct := s.authAccounts[f]
 	if ag, ok := s.authenticatedAddrs[f]; ok {
 		s.authenticatedAddrs[t] = ag
 		delete(s.authenticatedAddrs, f)
+		s.authMirror.Delete(f)
+		s.authMirror.Store(t, struct{}{})
 	}
-	if a, ok := s.authAccounts[f]; ok {
-		s.authAccounts[t] = a
+	if acct != "" {
+		s.authAccounts[t] = acct
 		delete(s.authAccounts, f)
 	}
 	if a, ok := s.authSessions[f]; ok {
@@ -811,12 +1010,22 @@ func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr) {
 		delete(s.authSessions, f)
 	}
 	for _, c := range s.clients {
-		if c.Addr != nil && c.Addr.String() == f {
+		if c.Addr != nil && c.Addr.String() == f && acct != "" && c.Account == acct {
 			c.Addr = to
 		}
 	}
-	s.mu.Unlock()
 	log.Printf("Secure session %08x moved %s -> %s", ss.id, f, t)
+	return true
+}
+
+// noteMoveRefused logs a refused move at most once a minute per session.
+// Caller holds ss.mu.
+func (s *Server) noteMoveRefused(ss *secSession, from, to, why string, now time.Time) {
+	if now.Sub(ss.moveNoted) < time.Minute {
+		return
+	}
+	ss.moveNoted = now
+	log.Printf("Secure session %08x not moved %s -> %s: %s", ss.id, from, to, why)
 }
 
 func secReadStr(r *bytes.Reader) (string, error) {

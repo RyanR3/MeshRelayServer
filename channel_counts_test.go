@@ -99,7 +99,7 @@ func ccPhone(t *testing.T, s *Server, sink *secSink, agency, name string, ch int
 	if s.users[userKey(agency, name)] == nil {
 		addUser(s, agency, name, name+"-password-123")
 	}
-	if ok, msg, _ := loginWith(t, s, sink, addr, name, agency, name+"-password-123", 0); !ok {
+	if ok, msg := loginWith(t, s, sink, addr, name, agency, name+"-password-123"); !ok {
 		t.Fatalf("login %s/%s: %s", agency, name, msg)
 	}
 	join(s, addr, name, ch)
@@ -520,7 +520,7 @@ func TestCountsFullOnSubscribeSignInAndListChange(t *testing.T) {
 
 	// A new sign-in from another address: a FULL at the JOIN.
 	r2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 222), Port: 39999}
-	if ok, msg, _ := loginWith(t, s, sink, r2, "r", "a1", "r-password-123", 0); !ok {
+	if ok, msg := loginWith(t, s, sink, r2, "r", "a1", "r-password-123"); !ok {
 		t.Fatal(msg)
 	}
 	join(s, r2, "r", 0)
@@ -929,5 +929,40 @@ func BenchmarkCountsFullRecompute(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s.countsMarkAll()
 		s.countsRun(now.Add(time.Duration(i+1)*time.Second), "")
+	}
+}
+
+// The safety net still corrects a count nobody marked, within one sweep
+// cycle, working out only a slice of the phones per step.
+func TestCountsSweepIsSpreadAndStillCorrects(t *testing.T) {
+	s, sink := ccServer(t)
+	watcher := ccPhone(t, s, sink, "a1", "watch", 3, ccFlags)
+	other := ccPhone(t, s, sink, "a1", "other", 4, 0)
+	ccTake(t, sink, watcher)
+	// "other" moves onto channel 3 behind the counts' back (no countsMark).
+	s.mu.Lock()
+	c := s.clients[userKey("a1", "other")]
+	s.channels[channelKey("a1", 4)].mu.Lock()
+	delete(s.channels[channelKey("a1", 4)].Clients, userKey("a1", "other"))
+	s.channels[channelKey("a1", 4)].mu.Unlock()
+	c.Channel = 3
+	s.channels[channelKey("a1", 3)].mu.Lock()
+	s.channels[channelKey("a1", 3)].Clients[userKey("a1", "other")] = c
+	s.channels[channelKey("a1", 3)].mu.Unlock()
+	s.mu.Unlock()
+	_ = other
+	now := time.Now().Add(time.Minute)
+	got := false
+	for i := 0; i < countsSweepSlots+1 && !got; i++ {
+		now = now.Add(countsSweepEvery / countsSweepSlots)
+		s.countsRun(now, "")
+		for _, p := range ccTake(t, sink, watcher) {
+			if v, ok := p.vals[3]; ok && v.n == 1 { // "other" (the phone itself is not counted)
+				got = true
+			}
+		}
+	}
+	if !got {
+		t.Fatal("the sweep never corrected the count")
 	}
 }

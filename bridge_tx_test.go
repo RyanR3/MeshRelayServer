@@ -134,7 +134,7 @@ func TestCallsignOfAnotherAccountIsRefused(t *testing.T) {
 	s.lmrBridges["b1"] = &LMRBridge{ID: "b1", Username: "gw1", OwnerAgencyID: "a1", Agencies: []string{"a1"}, Channel: 100, Enabled: true}
 
 	phone := udp(7001)
-	loginWith(t, s, sink, phone, "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, phone, "bob", "a1", "bob-password-123")
 	for _, squat := range []string{"Chief1", "chief1", "gw1"} {
 		join(s, phone, squat, 0)
 		if len(s.clients) != 0 {
@@ -148,7 +148,7 @@ func TestCallsignOfAnotherAccountIsRefused(t *testing.T) {
 	}
 	// The gateway joins as itself and is recognised as the gateway.
 	gwAddr := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 7002}
-	loginWith(t, s, sink, gwAddr, "gw1", "a1", "gateway-password-1", 0)
+	loginWith(t, s, sink, gwAddr, "gw1", "a1", "gateway-password-1")
 	join(s, gwAddr, "gw1", 100)
 	gw := s.clients[userKey("a1", "gw1")]
 	if gw == nil || s.ownLMRBridge(gw) == nil {

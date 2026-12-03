@@ -4,10 +4,7 @@
 package main
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/csv"
@@ -17,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"net/url"
@@ -59,14 +57,17 @@ func (s *Server) StartWeb() error {
 		}()
 	}
 
-	// Use http.Server with timeouts to prevent stuck connections from blocking the server
-	srv := &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
+	// Time-outs and size limits for connections nobody has signed in on yet
+	// (web_limits.go).
+	srv := s.newWebServer(addr, handler)
+	// "http: TLS handshake error from ..." and the like come from anyone who
+	// connects: budgeted, like the UDP port's (preauth_log.go).
+	srv.ErrorLog = log.New(httpErrorLog{s}, "", 0)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
 	}
+	ln = newConnLimitListener(ln, webConnsPerAddr, s.trustedProxyIP)
 
 	// TLS: if cert and key are configured, serve HTTPS. The certificate is
 	// re-read from disk when the files change, so a Let's Encrypt renewal
@@ -77,30 +78,31 @@ func (s *Server) StartWeb() error {
 		if err != nil {
 			return err
 		}
-		srv.TLSConfig = &tls.Config{
-			MinVersion:     tls.VersionTLS12,
-			GetCertificate: reloader.get,
+		srv.TLSConfig = webTLSConfig(reloader)
+		s.webCerts = reloader
+		if s.config.selfSignedCert {
+			go s.watchSelfSignedHosts(10 * time.Minute)
 		}
 		log.Printf("Web GUI server starting on https://localhost%s (TLS enabled)", addr)
-		return srv.ListenAndServeTLS("", "")
+		return srv.ServeTLS(ln, "", "")
 	}
 
 	if s.config.TrustProxy {
 		log.Printf("Web GUI server starting on http://%s (HTTPS terminated by the reverse proxy)", addr)
-		return srv.ListenAndServe()
+		return srv.Serve(ln)
 	}
 	// No TLS — warn if binding to non-loopback
 	log.Printf("WARNING: Web dashboard running without TLS on %s — admin credentials transmitted in cleartext", addr)
 	log.Printf("WARNING: Set tls_cert_file and tls_key_file in config.json to enable TLS")
 	log.Printf("Web GUI server starting on http://localhost%s", addr)
-	return srv.ListenAndServe()
+	return srv.Serve(ln)
 }
 
 // webHandler builds the dashboard's HTTP handler: routes, the role matrix,
 // session checks and security headers. Split out of StartWeb so tests can
 // drive the real router.
 func (s *Server) webHandler() http.Handler {
-	return securityHeaders(s.authMiddleware(s.webRouter()))
+	return s.securityHeaders(limitBodies(s.csrfGuard(s.authMiddleware(s.webRouter()))))
 }
 
 // webRouter registers every dashboard / console route.
@@ -141,6 +143,8 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/clients", s.handleClients).Methods("GET")
 	api.HandleFunc("/channels", s.handleChannels).Methods("GET")
 	api.HandleFunc("/groups", s.requireSuperAdmin(s.handleGroups)).Methods("GET")
+	api.HandleFunc("/adhoc-groups", s.requireSuperAdmin(s.handleAdhocGroups)).Methods("GET")
+	api.HandleFunc("/adhoc-groups/{agency}/{channel}", s.requireSuperAdmin(s.handleDissolveAdhocGroup)).Methods("DELETE")
 	// MCX Step 4: get/set a channel's MCX group type.
 	api.HandleFunc("/channel-group-types", s.handleGetChannelGroupTypes).Methods("GET")
 	api.HandleFunc("/channel-group-types", s.handleSetChannelGroupType).Methods("POST")
@@ -426,9 +430,6 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// loginBcryptSlots bounds concurrent dashboard password checks.
-var loginBcryptSlots = make(chan struct{}, 4)
-
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -449,7 +450,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// is guarded only under a guess from many addresses, and then still
 	// accepts the addresses that have signed in to it before.
 	ip := s.clientIP(r)
-	acct := strings.ToLower(userKey(req.AgencyID, req.Username))
+	// Case-folded the way the account lookup below matches (EqualFold), so
+	// "ſ" for "s" and the like count against the same account.
+	acct := foldKey(userKey(req.AgencyID, req.Username))
+	// One password check at a time per address (web_login_gate.go): the
+	// failure is counted before the same address can try again, so a burst
+	// cannot get past the limit below.
+	unreserve, ok := webPasswordGate.reserve(ip)
+	if !ok {
+		refuseAddrBusy(w)
+		return
+	}
+	defer unreserve()
 	if locked, left, what := s.loginLimit.blocked(ip, acct); locked {
 		mins := int(left.Minutes()) + 1
 		log.Printf("Web login refused (%s locked %s more after too many wrong passwords): %q [%q] from %s",
@@ -492,17 +504,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	// At most a few password checks at once: each costs a bcrypt, and the
-	// login page is open to the internet.
-	loginBcryptSlots <- struct{}{}
-	ok := false
+	// login page is open to the internet. The queue is short and bounded.
+	unslot, got := webPasswordGate.slot()
+	if !got {
+		refuseGateBusy(w, webPasswordGate.wait)
+		return
+	}
+	ok = false
 	if exists && !snap.SSO { // SSO accounts sign in through the identity provider only
-		ok = checkPassword(req.Password, snap.PasswordHash)
+		ok = checkDashboardPassword(req.Password, snap.PasswordHash)
+		if !isSlowHash(snap.PasswordHash) {
+			// An old unsalted hash answers in microseconds: add the bcrypt
+			// cost so the response time does not single these accounts out.
+			checkDashboardPassword(req.Password, dummyPasswordHash())
+		}
 	} else {
 		// Same bcrypt cost as a real account, so the response time does not
 		// reveal which usernames exist.
-		checkPassword(req.Password, dummyPasswordHash())
+		checkDashboardPassword(req.Password, dummyPasswordHash())
 	}
-	<-loginBcryptSlots
+	unslot()
 	disabled := false
 	if ok {
 		s.mu.RLock()
@@ -536,10 +557,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.loginLimit.succeeded(ip, strings.ToLower(adminKey))
+	s.loginLimit.succeeded(ip, foldKey(adminKey))
+	s.removeInitialPasswordFile(adminKey)
 
 	// Transparently migrate legacy SHA-256 hashes to bcrypt on successful login
-	if !strings.HasPrefix(snap.PasswordHash, "$2a$") && !strings.HasPrefix(snap.PasswordHash, "$2b$") {
+	if !isBcryptHash(snap.PasswordHash) {
 		if newHash, err := hashPasswordSecure(req.Password); err == nil {
 			s.mu.Lock()
 			admin.PasswordHash = newHash
@@ -695,6 +717,32 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(groups)
 }
 
+// handleAdhocGroups lists the live ad-hoc groups (super admin): they share
+// the 50-98 block with mutual aid, so a full block can be cleared here.
+func (s *Server) handleAdhocGroups(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.groupMgr.adhocGroupList())
+}
+
+// handleDissolveAdhocGroup dissolves one ad-hoc group (super admin).
+func (s *Server) handleDissolveAdhocGroup(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	vars := mux.Vars(r)
+	ch, err := strconv.Atoi(vars["channel"])
+	key := channelKey(vars["agency"], ch)
+	if err != nil || s.groupMgr.adhocInfo(key) == nil {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"ad-hoc group not found"}`))
+		return
+	}
+	a := s.groupMgr.removeAdhoc(key)
+	if a != nil {
+		s.dissolveAdhocChannel(key, a.channel, a.name)
+		log.Printf("Ad-hoc group %q (ch %d) [%s] dissolved from the dashboard", a.name, a.channel, vars["agency"])
+	}
+	w.Write([]byte(`{"ok":true}`))
+}
+
 // handleGetConfig / handleUpdateConfig: super_admin only (routed through
 // requireSuperAdmin and the role matrix; checked here again because the
 // config holds server-wide settings).
@@ -709,31 +757,16 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(&cfg)
 }
 
-func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	if !isSuperAdmin(s.getSession(r)) {
-		w.Header().Set("Content-Type", "application/json")
-		writeJSONError(w, http.StatusForbidden, "super admin access required")
-		return
+// saveConfig writes the config to the file the server was started with
+// (-config), not to "config.json" in the working directory. The server lock
+// is held for reading while the settings are encoded.
+func (s *Server) saveConfig() error {
+	if s.configFile == "" {
+		return nil // no config file (tests, or defaults only)
 	}
-	// Merge onto the current config: fields the request leaves out, and
-	// settings that never appear in JSON (environment-only ones such as the
-	// manage token), keep their values. A full replace wiped them.
-	newConfig := *s.config
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&newConfig); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid config")
-		return
-	}
-
-	// Update config (would require restart for some changes)
-	s.config = &newConfig
-
-	// Save to file
-	if err := s.config.Save("config.json"); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.config.Save(s.configFile)
 }
 
 // handleGetChannelGroupTypes returns the configured MCX group types and broadcast
@@ -769,6 +802,19 @@ func (s *Server) handleGetChannelGroupTypes(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// maxGroupTypesPerAgency caps one agency's entries in the server-wide config.
+const maxGroupTypesPerAgency = 500
+
+func countKeysWithPrefix(m map[string]string, prefix string) int {
+	n := 0
+	for k := range m {
+		if strings.HasPrefix(k, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
 // handleSetChannelGroupType sets one channel's MCX group type (and broadcast user
 // for broadcast type). Body: {agency_id, channel, group_type, broadcast_user}.
 func (s *Server) handleSetChannelGroupType(w http.ResponseWriter, r *http.Request) {
@@ -778,11 +824,25 @@ func (s *Server) handleSetChannelGroupType(w http.ResponseWriter, r *http.Reques
 		GroupType     string `json:"group_type"`
 		BroadcastUser string `json:"broadcast_user"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write([]byte(`{"error":"invalid request"}`))
 		return
+	}
+	// A channel number the server can have, and a broadcast user that is a
+	// valid callsign: these entries go into the server-wide config.json.
+	if req.Channel < 0 || req.Channel > DirChannelMax {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusBadRequest, "invalid channel")
+		return
+	}
+	if req.GroupType == GroupTypeBroadcast {
+		if err := validateAccountName(req.BroadcastUser); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusBadRequest, "broadcast user: "+err.Error())
+			return
+		}
 	}
 	// Agency admins can only edit their own agency.
 	if session := s.getSession(r); !isSuperAdmin(session) {
@@ -811,6 +871,12 @@ func (s *Server) handleSetChannelGroupType(w http.ResponseWriter, r *http.Reques
 		delete(s.config.ChannelGroupTypes, key)
 		delete(s.config.BroadcastUsers, key)
 	} else {
+		if _, had := s.config.ChannelGroupTypes[key]; !had && countKeysWithPrefix(s.config.ChannelGroupTypes, req.AgencyID+":") >= maxGroupTypesPerAgency {
+			s.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("an agency can set a group type on at most %d channels", maxGroupTypesPerAgency))
+			return
+		}
 		s.config.ChannelGroupTypes[key] = req.GroupType
 		if req.GroupType == GroupTypeBroadcast {
 			s.config.BroadcastUsers[key] = req.BroadcastUser
@@ -819,7 +885,9 @@ func (s *Server) handleSetChannelGroupType(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	s.mu.Unlock()
-	_ = s.config.Save("config.json")
+	if err := s.saveConfig(); err != nil {
+		log.Printf("Saving the config after a group-type change: %v", err)
+	}
 
 	// Push updated group info to everyone currently on that channel.
 	s.broadcastGroupInfo(req.AgencyID, req.Channel)
@@ -912,6 +980,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	// The dashboard sends nothing but control frames on this socket.
+	conn.SetReadLimit(4 << 10)
 	atomic.AddInt64(&s.wsConnCount, 1)
 	defer atomic.AddInt64(&s.wsConnCount, -1)
 
@@ -1130,7 +1200,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		if err := s.AddDispatchUser(req.Username, req.Name, req.Password, req.AgencyID); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
-			w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
+			writeErrorBody(w, err.Error())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1148,7 +1218,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
-		w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
+		writeErrorBody(w, err.Error())
 		return
 	}
 	// MCX Step 3: apply provisioned floor priority if given.
@@ -1186,6 +1256,10 @@ func (s *Server) handleUserCsvTemplate(w http.ResponseWriter, r *http.Request) {
 // columns username,name,password,agency_id,role and creates each user via the
 // same AddUser path as single creation. Returns a per-row result so the admin
 // sees exactly which rows succeeded, were skipped (already exist), or errored.
+// maxBulkUserRows: users per CSV upload (each admin row costs a bcrypt; the
+// body itself is capped at 1 MB by limitBodies).
+const maxBulkUserRows = 2000
+
 func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 	session := s.getSession(r)
 
@@ -1206,13 +1280,19 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(fmt.Sprintf(`{"error":"could not parse CSV: %s"}`, err.Error())))
+		writeErrorBody(w, fmt.Sprintf("could not parse CSV: %s", err.Error()))
 		return
 	}
 	if len(rows) == 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write([]byte(`{"error":"CSV is empty"}`))
+		return
+	}
+	if len(rows) > maxBulkUserRows+1 { // +1: the header row
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		writeErrorBody(w, fmt.Sprintf("too many rows: at most %d users per upload", maxBulkUserRows))
 		return
 	}
 
@@ -1253,6 +1333,17 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	results := []rowResult{}
 	created, skipped, failed := 0, 0, 0
+
+	// The phone passwords' verifiers (credentials.go), made on all CPUs
+	// first: each is deliberately slow.
+	var pairs [][2]string
+	for i := dataStart; i < len(rows); i++ {
+		if u, pw, role := get(rows[i], "username"), get(rows[i], "password"), get(rows[i], "role"); u != "" && pw != "" && role != "dispatch" &&
+			validateNewAccountName(u) == nil && validateNewPassword(pw) == nil {
+			pairs = append(pairs, [2]string{u, pw})
+		}
+	}
+	verifiers := s.verifiersFor(pairs)
 
 	for i := dataStart; i < len(rows); i++ {
 		row := rows[i]
@@ -1340,7 +1431,7 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		token, err := s.AddUser(username, name, password, agencyID, role)
+		token, err := s.addUser(username, name, password, agencyID, role, verifiers[username+"\x00"+password])
 		if err != nil {
 			if strings.Contains(err.Error(), "exists") {
 				skipped++
@@ -1410,7 +1501,7 @@ func (s *Server) handleGenerateEnrollToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	token := s.GenerateEnrollmentToken(user.Username, user.AgencyID, user.PasswordHash)
+	token := s.GenerateEnrollmentToken(user.Username, user.AgencyID)
 	s.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1469,10 +1560,33 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A new password: its phone verifier, for the name the account will
+	// have (credentials.go), and its dashboard hash, before the lock.
+	var newPw *Verifier
+	var newBh string
+	if req.Password != nil && *req.Password != "" {
+		finalName := username
+		if req.NewUsername != nil && *req.NewUsername != "" {
+			finalName = *req.NewUsername
+		}
+		if newPw = s.passwordVerifier(*req.Password, finalName); newPw == nil {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusInternalServerError, errNoIdentity.Error())
+			return
+		}
+		bh, err := hashPasswordSecure(*req.Password)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusBadRequest, "this password cannot be used: "+err.Error())
+			return
+		}
+		newBh = bh
+	}
+
 	// Phone sessions this edit ends, finished after the lock is released
 	// (deferred first, so it runs after the Unlock below), with why.
 	var kicks, renameKicks []expiredGuestKick
-	renameWhy, moveWarning := "", ""
+	renameWhy, moveWarning, passwordWarning := "", "", ""
 	ssoRelinked, moved := false, false
 	defer func() {
 		if len(kicks) > 0 {
@@ -1562,6 +1676,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`{"error":"a user with that username already exists in the target agency"}`))
 			return
 		}
+		if newAgency != agencyID {
+			if err := s.checkAgencyRoomLocked(s.agencies[newAgency]); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				writeJSONError(w, http.StatusConflict, err.Error())
+				return
+			}
+		}
 		if k := findKeyFold(s.webAdmins, newAdminKey); admin != nil && k != "" && k != adminKey {
 			w.Header().Set("Content-Type", "application/json")
 			writeJSONError(w, http.StatusConflict, "a dashboard login with that username already exists")
@@ -1582,18 +1703,14 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	// Update password
 	adminPasswordChanged := false
-	if req.Password != nil && *req.Password != "" {
-		user.PasswordHash = hashPassword(*req.Password)
+	if newPw != nil {
+		user.Password, user.PasswordHash = newPw, ""
 		// The old password's phone sessions end; QR-enrolled phones keep
 		// their own keys.
 		kicks = append(kicks, s.takeSessionsLocked(oldKey, func(c string) bool { return c == credPassword })...)
 		// Also update web admin password if applicable
 		if admin != nil {
-			if bh, err := hashPasswordSecure(*req.Password); err == nil {
-				admin.PasswordHash = bh
-			} else {
-				admin.PasswordHash = hashPassword(*req.Password)
-			}
+			admin.PasswordHash = newBh
 			adminPasswordChanged = true
 		}
 	}
@@ -1625,6 +1742,15 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			// phones with a device key connect again without a new QR code.
 			renameKicks = s.takeAccountSessionsLocked(oldKey)
 			renameWhy = "Your account was moved to another agency — connect again"
+		}
+		// The phone password is stored as a verifier salted with the login
+		// name (credentials.go): under a new name it no longer signs in
+		// until a new one is set (unless one was set in this edit, or the
+		// account gets its old name back). The dashboard password is not
+		// affected.
+		if newPw == nil && user.Password != nil && user.Password.Name != newUsername {
+			passwordWarning = fmt.Sprintf("The phone password of %q was made for its old login name and does not sign in as %q: set a new password (phones enrolled by QR code keep working).",
+				username, newUsername)
 		}
 		// A move with a rename: the phones still join under the old name
 		// (their callsign), which another account may have in the new
@@ -1733,8 +1859,8 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		"username":  newUsername,
 		"agency_id": newAgency,
 	}
-	if moveWarning != "" {
-		out["warning"] = moveWarning
+	if warn := strings.TrimSpace(moveWarning + " " + passwordWarning); warn != "" {
+		out["warning"] = warn
 	}
 	json.NewEncoder(w).Encode(out)
 }
@@ -1784,7 +1910,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
+		writeErrorBody(w, err.Error())
 		return
 	}
 	s.revokeWebSessions(userKey(agencyID, username), "")
@@ -1833,6 +1959,60 @@ func (s *Server) handleSignOutPhones(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "removed": n})
 }
 
+// passwordTargetLocked: is the account the caller's own, and is it an admin
+// (an agency admin's phone account, or any agency or super admin dashboard
+// login)? Takes the server lock for reading.
+func (s *Server) passwordTargetLocked(session *WebSession, agencyID, username string) (self, admin bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := userKey(agencyID, username)
+	loginKey := ""
+	if u := s.users[findKeyFold(s.users, key)]; u != nil {
+		if u.Role == "admin" || u.Role == "super_admin" {
+			admin = true
+		}
+		if k, a := s.dashboardLoginLocked(u); a != nil {
+			loginKey = k
+			if a.Role == "agency_admin" || a.Role == "super_admin" {
+				admin = true
+			}
+		}
+	}
+	if k := findKeyFold(s.webAdmins, key); k != "" {
+		if loginKey == "" {
+			loginKey = k
+		}
+		if a := s.webAdmins[k]; a.Role == "agency_admin" || a.Role == "super_admin" {
+			admin = true
+		}
+	}
+	self = session != nil && loginKey != "" && strings.EqualFold(loginKey, session.adminKey)
+	return self, admin
+}
+
+// forcePasswordChange marks the account's dashboard login (if it has one) as
+// having to choose a new password at its next sign-in.
+func (s *Server) forcePasswordChange(agencyID, username string) {
+	s.mu.Lock()
+	key := userKey(agencyID, username)
+	admin := s.webAdmins[key]
+	if u := s.users[key]; u != nil {
+		if _, a := s.dashboardLoginLocked(u); a != nil {
+			admin = a
+		}
+	}
+	changed := admin != nil && !admin.SSO && !admin.MustChangePassword
+	if changed {
+		admin.MustChangePassword = true
+	}
+	s.mu.Unlock()
+	if changed {
+		if err := s.saveWebAdminsUnlocked(); err != nil {
+			log.Printf("Saving web admins after a password reset: %v", err)
+		}
+	}
+}
+
 func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	username := vars["username"]
@@ -1841,8 +2021,9 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	session := s.getSession(r)
 	if !isSuperAdmin(session) {
 		agencyID = session.AgencyID
-		// Agency admins can edit "user", "admin" and own-agency dispatch
-		// passwords (not super_admin)
+		// Agency admins can set the passwords of their agency's users and
+		// dispatch logins; another admin's only a server admin can reset
+		// (an agency admin could otherwise take over a peer's account).
 		if !s.agencyAdminMayManage(session.AgencyID, username) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
@@ -1850,11 +2031,24 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	self, targetIsAdmin := s.passwordTargetLocked(session, agencyID, username)
+	if self {
+		// One's own password is changed on the change-password page, which
+		// asks for the current one: a stolen session must not be enough.
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusForbidden, "change your own password with Change Password (it asks for your current password)")
+		return
+	}
+	if targetIsAdmin && !isSuperAdmin(session) {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusForbidden, "only a server admin can reset another admin's password")
+		return
+	}
 
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write([]byte(`{"error":"invalid request"}`))
@@ -1870,12 +2064,15 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	if err := s.UpdatePassword(agencyID, username, req.Password); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
+		writeErrorBody(w, err.Error())
 		return
 	}
 
 	s.revokeWebSessions(userKey(agencyID, username), "")
-	log.Printf("Password updated for user: %q [%s]", username, agencyID)
+	// The admin who set it knows it: the account's dashboard login must
+	// choose its own at the next sign-in.
+	s.forcePasswordChange(agencyID, username)
+	log.Printf("Password updated for user: %q [%s] by %q", username, agencyID, session.Username)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status":"ok"}`))
@@ -1991,14 +2188,23 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	// limits as the login page.
 	s.mu.RLock()
 	var mustChange bool
-	var curHash string
+	var curHash, pttName string
 	if admin, ok := s.webAdmins[session.adminKey]; ok {
 		mustChange, curHash = admin.MustChangePassword, admin.PasswordHash
+	}
+	if u, ok := s.users[session.adminKey]; ok {
+		pttName = u.Username
 	}
 	s.mu.RUnlock()
 	if !mustChange {
 		ip := s.clientIP(r)
-		acct := strings.ToLower(session.adminKey)
+		acct := foldKey(session.adminKey)
+		unreserve, reserved := webPasswordGate.reserve(ip)
+		if !reserved {
+			refuseAddrBusy(w)
+			return
+		}
+		defer unreserve()
 		if locked, left, _ := s.loginLimit.blocked(ip, acct); locked {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Retry-After", strconv.Itoa(int(left.Seconds())+1))
@@ -2006,9 +2212,13 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 			fmt.Fprintf(w, `{"error":"too many attempts, try again in %d minute(s)"}`, int(left.Minutes())+1)
 			return
 		}
-		loginBcryptSlots <- struct{}{}
-		ok := req.CurrentPassword != "" && curHash != "" && checkPassword(req.CurrentPassword, curHash)
-		<-loginBcryptSlots
+		unslot, got := webPasswordGate.slot()
+		if !got {
+			refuseGateBusy(w, webPasswordGate.wait)
+			return
+		}
+		ok := req.CurrentPassword != "" && curHash != "" && checkDashboardPassword(req.CurrentPassword, curHash)
+		unslot()
 		if !ok {
 			if s.loginLimit.failed(ip, acct) {
 				log.Printf("Web login lockout: too many wrong current passwords on change-password for %q [%q] from %s",
@@ -2036,6 +2246,20 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Hashed before taking the server lock: a bcrypt held under it stalled
+	// every packet for a quarter of a second.
+	newHash, err := hashPasswordSecure(req.NewPassword)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"error":"failed to hash password"}`))
+		return
+	}
+	// The phone account's verifier (credentials.go), also before the lock.
+	var pttPw *Verifier
+	if pttName != "" {
+		pttPw = s.passwordVerifier(req.NewPassword, pttName)
+	}
 	s.mu.Lock()
 	admin, exists := s.webAdmins[session.adminKey]
 	if !exists {
@@ -2043,14 +2267,6 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte(`{"error":"admin not found"}`))
-		return
-	}
-	newHash, err := hashPasswordSecure(req.NewPassword)
-	if err != nil {
-		s.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(`{"error":"failed to hash password"}`))
 		return
 	}
 	admin.PasswordHash = newHash
@@ -2068,9 +2284,11 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	// entry too, and changing only the dashboard hash leaves the app unable to
 	// log in with the new password — the two stores must not drift apart.
 	pttSynced := false
-	if user, ok := s.users[session.adminKey]; ok {
-		user.PasswordHash = hashPassword(req.NewPassword)
+	if user, ok := s.users[session.adminKey]; ok && pttPw != nil && user.Username == pttPw.Name {
+		user.Password, user.PasswordHash = pttPw, ""
 		pttSynced = true
+	} else if ok {
+		log.Printf("Password change: the phone password of %q was not changed (the account changed meanwhile, or no identity key)", username)
 	}
 	s.mu.Unlock()
 
@@ -2086,6 +2304,7 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	s.removeInitialPasswordFile(session.adminKey)
 	log.Printf("Web admin password changed for: %q [%s]", username, session.AgencyID)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"status":"ok"}`))
@@ -2202,7 +2421,7 @@ func (s *Server) handleCreateAgency(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
+		writeErrorBody(w, fmt.Sprintf("failed to save: %s", err.Error()))
 		return
 	}
 
@@ -2253,7 +2472,7 @@ func (s *Server) handleUpdateAgency(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
+		writeErrorBody(w, fmt.Sprintf("failed to save: %s", err.Error()))
 		return
 	}
 
@@ -2411,7 +2630,7 @@ func (s *Server) handleCreateAgencyAdmin(w http.ResponseWriter, r *http.Request)
 
 	if err := s.saveWebAdminsUnlocked(); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
+		writeErrorBody(w, fmt.Sprintf("failed to save: %s", err.Error()))
 		return
 	}
 
@@ -2494,7 +2713,7 @@ func (s *Server) handleCreateMutualAid(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.agencies[aid]; !ok {
 			s.mu.Unlock()
 			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(fmt.Sprintf(`{"error":"agency %s not found"}`, aid)))
+			writeErrorBody(w, fmt.Sprintf("agency %s not found", aid))
 			return
 		}
 	}
@@ -2549,7 +2768,7 @@ func (s *Server) handleCreateMutualAid(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.saveMutualAid(); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(fmt.Sprintf(`{"error":"failed to save: %s"}`, err.Error())))
+		writeErrorBody(w, fmt.Sprintf("failed to save: %s", err.Error()))
 		return
 	}
 
@@ -2713,7 +2932,7 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 	ev, err := s.CreateGuestEvent(req.Name, ownerAgencyID, req.Channel, expiresAt, createdBy, req.Agencies)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
+		writeErrorBody(w, err.Error())
 		return
 	}
 
@@ -2824,7 +3043,7 @@ func (s *Server) handleDeleteGuestEvent(w http.ResponseWriter, r *http.Request) 
 
 	if err := s.DeleteGuestEvent(id); err != nil {
 		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())))
+		writeErrorBody(w, err.Error())
 		return
 	}
 
@@ -2952,7 +3171,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		old.end("superseded")
 	}
 	s.mu.Lock()
-	s.clients[key] = virtualClient
+	s.putClientLocked(key, virtualClient) // agency_index.go
+	s.noteClientCountLocked()             // consoles count toward max_clients, never refused
 	s.dispatchConns[key] = dc
 	s.emergencyMembersChanged()
 	s.countsMarkAll() // consoles set a channel's console flag (channel_counts.go)
@@ -3048,8 +3268,12 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 				}
 				switch msg.Type {
 				case "channel":
-					// Changing channel mid-transmission ends the transmission.
+					// Changing channel mid-transmission ends the transmission,
+					// and talk goes to the channel again, not a unit.
 					s.dispatchPTT(key, &dc.tx, false)
+					dc.tx.mu.Lock()
+					dc.tx.direct = nil
+					dc.tx.mu.Unlock()
 					s.mu.Lock()
 					if c, ok := s.clients[key]; ok {
 						c.Channel = msg.Channel
@@ -3083,6 +3307,10 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					}
 				case "ptt":
 					s.dispatchPTT(key, &dc.tx, msg.Down)
+				case "direct":
+					// Talk to one unit instead of the channel; user "" = back
+					// to the channel (dispatch_direct.go).
+					s.consoleSetDirect(key, &dc.tx, msg.Agency, msg.User)
 				case "status":
 					s.mu.RLock()
 					c := s.clients[key]
@@ -3164,7 +3392,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					c.LastHeartbeat = time.Now()
 				} else {
 					virtualClient.LastHeartbeat = time.Now()
-					s.clients[key] = virtualClient
+					s.putClientLocked(key, virtualClient)
 				}
 			}
 			s.mu.Unlock()
@@ -3289,7 +3517,7 @@ func fetchLatestRelease() (*GitHubRelease, error) {
 		return c.release, nil
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := releaseHTTPClient(10 * time.Second)
 	req, err := http.NewRequest("GET", githubReleasesAPI+"/latest", nil)
 	if err != nil {
 		return nil, err
@@ -3374,49 +3602,42 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	release := *rel
 
-	latestVersion := strings.TrimPrefix(release.TagName, "v")
-	currentVersion := strings.TrimPrefix(Version, "v")
-	updateAvailable := latestVersion != currentVersion || Version == "dev"
-
-	var binaryURL, webURL, checksumURL, binaryName string
-	for _, asset := range release.Assets {
-		// The public download URL; no token, no API asset URL.
-		dlURL := asset.BrowserDownloadURL
-		// Pick the asset matching THIS machine's architecture. Raspberry Pi
-		// deployments are aarch64 and releases ship both; without this the
-		// updater always took the amd64 "ptt-server-linux" and installed a
-		// binary that could not execute. A generic name is the last resort,
-		// and an exact arch match always wins over one already chosen.
-		if asset.Name == archBinaryAsset() {
-			binaryURL = dlURL
-			binaryName = asset.Name
-		} else if binaryName != archBinaryAsset() &&
-			(asset.Name == "ptt-server-linux" || asset.Name == "ptt-server") {
-			binaryURL = dlURL
-			binaryName = asset.Name
-		}
-		if asset.Name == "web.tar.gz" {
-			webURL = dlURL
-		}
-		if asset.Name == "SHA256SUMS" {
-			checksumURL = dlURL
-		}
-	}
-
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	cmp := compareVersions(release.TagName, Version)
+	updateAvailable := cmp > 0 || Version == "dev"
+	plan, planErr := planFromRelease(&release)
+	out := map[string]interface{}{
 		"current_version":  Version,
 		"latest_version":   release.TagName,
-		"update_available": updateAvailable,
-		"release_notes":    release.Body,
-		"release_url":      release.HTMLURL,
-		"binary_url":       binaryURL,
-		"binary_name":      binaryName,
-		"web_url":          webURL,
-		"checksum_url":     checksumURL,
-		"assets_found":     binaryURL != "",
-	})
+		"update_available": updateAvailable && planErr == nil,
+		// The newest release is older than this server (a pre-release or a
+		// test build is running): installing it is a downgrade, which the
+		// apply route refuses unless confirm_downgrade is sent.
+		"downgrade":     cmp < 0 && Version != "dev",
+		"release_notes": release.Body,
+		"release_url":   release.HTMLURL,
+		"assets_found":  planErr == nil,
+	}
+	if planErr != nil {
+		out["message"] = planErr.Error()
+	} else {
+		// For display only: /api/update/apply takes no addresses.
+		out["binary_url"] = plan.BinaryURL
+		out["binary_name"] = plan.BinaryName
+		out["web_url"] = plan.WebURL
+		out["checksum_url"] = plan.SumsURL
+		out["signed"] = plan.SigURL != ""
+	}
+	json.NewEncoder(w).Encode(out)
 }
 
+// startUpdate runs an update in the background (a variable so tests can see
+// the plan without installing anything).
+var startUpdate = (*Server).performUpdate
+
+// handleUpdateApply installs the latest release. The download addresses are
+// the server's own, from its GitHub lookup; anything in the request other
+// than confirm_downgrade is ignored. A release that is not newer than the
+// running server is refused unless confirm_downgrade is true.
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if s.config.isManaged() {
@@ -3435,52 +3656,58 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	s.updateStatus.mu.RUnlock()
 
 	var req struct {
-		BinaryURL   string `json:"binary_url"`
-		BinaryName  string `json:"binary_name"`
-		WebURL      string `json:"web_url"`
-		ChecksumURL string `json:"checksum_url"`
+		ConfirmDowngrade bool `json:"confirm_downgrade"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.BinaryURL == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "binary_url is required"})
-		return
-	}
-
-	// Public release downloads only (browser_download_url).
-	allowedPrefixes := []string{
-		"https://github.com/RyanR3/MeshRelayServer/",
-	}
-
-	validateURL := func(u string) bool {
-		for _, prefix := range allowedPrefixes {
-			if strings.HasPrefix(u, prefix) {
-				return true
-			}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil && err != io.EOF {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "invalid request"})
+			return
 		}
-		return false
 	}
 
-	if !validateURL(req.BinaryURL) {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "Binary URL not in allowlist"})
+	rel, err := fetchLatestRelease()
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
-
-	if req.WebURL != "" && !validateURL(req.WebURL) {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "Web URL not in allowlist"})
+	if rel == nil {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "No releases found on GitHub"})
 		return
 	}
-
-	if req.ChecksumURL != "" && !validateURL(req.ChecksumURL) {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "Checksum URL not in allowlist"})
+	plan, err := planFromRelease(rel)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
+	if Version != "dev" && compareVersions(rel.TagName, Version) <= 0 && !req.ConfirmDowngrade {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": fmt.Sprintf("%s is not newer than the running %s; send confirm_downgrade to install it anyway",
+				rel.TagName, Version),
+			"downgrade": true,
+		})
+		return
+	}
+	if req.ConfirmDowngrade && compareVersions(rel.TagName, Version) <= 0 {
+		sess := s.getSession(r)
+		who := ""
+		if sess != nil {
+			who = sess.Username
+		}
+		log.Printf("Update: %q confirmed installing %s over %s (not newer)", who, rel.TagName, Version)
+	}
 
-	go s.performUpdate(req.BinaryURL, req.BinaryName, req.WebURL, req.ChecksumURL)
+	s.updateStatus.mu.Lock()
+	s.updateStatus.InProgress = true
+	s.updateStatus.Error = ""
+	s.updateStatus.mu.Unlock()
+	go startUpdate(s, plan)
 
-	json.NewEncoder(w).Encode(map[string]string{"status": "update_started"})
+	json.NewEncoder(w).Encode(map[string]string{"status": "update_started", "version": rel.TagName})
 }
 
 func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
@@ -3502,13 +3729,13 @@ func (s *Server) setUpdateStatus(stage string, progress int, message string, err
 	}
 }
 
-func (s *Server) performUpdate(binaryURL, binaryName, webURL, checksumURL string) {
+func (s *Server) performUpdate(plan *updatePlan) {
 	s.updateStatus.mu.Lock()
 	s.updateStatus.InProgress = true
 	s.updateStatus.Error = ""
 	s.updateStatus.mu.Unlock()
 
-	log.Printf("Starting server update...")
+	log.Printf("Starting server update to %s...", plan.Tag)
 
 	execPath, err := os.Executable()
 	if err != nil {
@@ -3528,81 +3755,10 @@ func (s *Server) performUpdate(binaryURL, binaryName, webURL, checksumURL string
 	// working directory), not necessarily web/ next to the binary.
 	webDir := s.config.webDir()
 
-	// Stage 1: Download binary
-	s.setUpdateStatus("downloading", 10, "Downloading new binary...", "")
-	log.Printf("Downloading binary from: %s", binaryURL)
-
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Get(binaryURL)
+	tmpBinary, tmpWebDir, err := s.stageUpdate(plan, installDir, webDir)
 	if err != nil {
-		s.setUpdateStatus("error", 10, "", "Failed to download binary: "+err.Error())
-		return
+		return // status already set
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		s.setUpdateStatus("error", 10, "", fmt.Sprintf("Download failed with status %d", resp.StatusCode))
-		return
-	}
-
-	tmpBinary := filepath.Join(installDir, "ptt-server.new")
-	outFile, err := os.Create(tmpBinary)
-	if err != nil {
-		s.setUpdateStatus("error", 10, "", "Failed to create temp file: "+err.Error())
-		return
-	}
-	const maxBinarySize = 100 * 1024 * 1024 // 100 MB
-	limitedReader := io.LimitReader(resp.Body, maxBinarySize+1)
-	written, err := io.Copy(outFile, limitedReader)
-	if err != nil {
-		outFile.Close()
-		os.Remove(tmpBinary)
-		s.setUpdateStatus("error", 20, "", "Failed to write binary: "+err.Error())
-		return
-	}
-	outFile.Close()
-	if written > maxBinarySize {
-		os.Remove(tmpBinary)
-		s.setUpdateStatus("error", 20, "", "Binary exceeds maximum allowed size (100 MB)")
-		return
-	}
-	os.Chmod(tmpBinary, 0755)
-
-	// Verify SHA-256 checksum if a checksums file is available in the release
-	s.setUpdateStatus("verifying", 25, "Verifying binary checksum...", "")
-	verified, checksumErr := s.verifyBinaryChecksum(tmpBinary, binaryName, checksumURL)
-	if checksumErr != nil {
-		// FAIL CLOSED: cannot verify => do not install.
-		os.Remove(tmpBinary)
-		log.Printf("Checksum verification could not complete: %v", checksumErr)
-		s.setUpdateStatus("error", 25, "",
-			"Binary checksum could not be verified (checksum file missing or "+
-				"unreachable) — update aborted")
-		return
-	}
-	if !verified {
-		// hash mismatch — possible tampering
-		os.Remove(tmpBinary)
-		s.setUpdateStatus("error", 25, "",
-			"Binary checksum verification FAILED — possible tampering")
-		return
-	}
-	log.Printf("Binary checksum verified successfully")
-
-	// Stage 2: Download web files
-	var tmpWebDir string
-	if webURL != "" {
-		s.setUpdateStatus("downloading", 30, "Downloading web files...", "")
-		log.Printf("Downloading web files from: %s", webURL)
-
-		tmpWebDir = filepath.Clean(webDir) + ".new"
-		if err := downloadAndExtractTarGz(webURL, tmpWebDir); err != nil {
-			os.Remove(tmpBinary)
-			s.setUpdateStatus("error", 30, "", "Failed to download web files: "+err.Error())
-			return
-		}
-	}
-
 	// Stage 3: Backup
 	s.setUpdateStatus("backing_up", 50, "Creating backup...", "")
 	log.Printf("Creating backup...")
@@ -3664,158 +3820,90 @@ func archBinaryAsset() string {
 	return "ptt-server-linux"
 }
 
-// verifyBinaryChecksum downloads the SHA256SUMS file and verifies the binary's
-// hash against it. binaryName is the real asset filename (e.g. "ptt-server-linux")
-// used to look up the entry in SHA256SUMS. Returns (true, nil) if verified,
-// (false, nil) if hash mismatch, or (false, err) if checksum file unavailable.
-// NOTE: caller treats any error as fatal (fail closed) — only (true, nil) proceeds.
-func (s *Server) verifyBinaryChecksum(binaryPath, binaryName, checksumURL string) (bool, error) {
-	if checksumURL == "" {
-		return false, fmt.Errorf("no checksum URL provided")
-	}
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(checksumURL)
-	if err != nil {
-		return false, fmt.Errorf("failed to download checksums: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return false, fmt.Errorf("checksum file not found (status %d)", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024)) // 10 KB max for checksum file
-	if err != nil {
-		return false, fmt.Errorf("failed to read checksums: %w", err)
-	}
-
-	log.Printf("Checksum verification: looking for binary_name=%q in SHA256SUMS", binaryName)
-
-	// Parse SHA256SUMS format: "hash  filename\n"
-	// Try exact match first, then try common binary names as fallback
-	var expectedHash string
-	namesToTry := []string{binaryName}
-	// Only fall back to the generic amd64 name when that is actually this
-	// machine's architecture. Falling back on arm64 would happily verify the
-	// wrong binary and install something that cannot run.
-	if binaryName != "ptt-server-linux" && archBinaryAsset() == "ptt-server-linux" {
-		namesToTry = append(namesToTry, "ptt-server-linux")
-	}
-	if binaryName != "ptt-server" {
-		namesToTry = append(namesToTry, "ptt-server")
-	}
-
-	lines := strings.Split(string(body), "\n")
-	for _, name := range namesToTry {
-		if name == "" {
-			continue
+// stageUpdate downloads and verifies everything an update installs, before
+// anything is replaced: the binary (as ptt-server.new beside the running
+// one) and the web files (unpacked into <web_dir>.new). Every file must match
+// the release's SHA256SUMS; on any failure nothing is left staged.
+func (s *Server) stageUpdate(plan *updatePlan, installDir, webDir string) (tmpBinary, tmpWebDir string, err error) {
+	fail := func(progress int, msg string, e error) (string, string, error) {
+		if tmpBinary != "" {
+			os.Remove(tmpBinary)
 		}
-		for _, line := range lines {
-			parts := strings.Fields(line)
-			if len(parts) == 2 && parts[1] == name {
-				expectedHash = parts[0]
-				break
-			}
+		if tmpWebDir != "" {
+			os.RemoveAll(tmpWebDir)
 		}
-		if expectedHash != "" {
-			break
+		if e != nil {
+			log.Printf("Update aborted at %d%%: %v", progress, e)
+			msg += ": " + e.Error()
 		}
-	}
-	if expectedHash == "" {
-		return false, fmt.Errorf("no checksum entry found for %s in SHA256SUMS content: %s", binaryName, string(body))
+		s.setUpdateStatus("error", progress, "", msg)
+		return "", "", errors.New(msg)
 	}
 
-	// Compute actual hash
-	f, err := os.Open(binaryPath)
+	s.setUpdateStatus("verifying", 5, "Downloading checksums...", "")
+	sums, err := fetchReleaseSums(plan.SumsURL, plan.SigURL)
 	if err != nil {
-		return false, fmt.Errorf("failed to open binary for hashing: %w", err)
+		// FAIL CLOSED: cannot verify => do not install.
+		return fail(5, "Release checksums could not be verified, update aborted", err)
 	}
-	defer f.Close()
 
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
-		return false, fmt.Errorf("failed to hash binary: %w", err)
+	s.setUpdateStatus("downloading", 10, "Downloading new binary...", "")
+	log.Printf("Downloading binary from: %s", plan.BinaryURL)
+	tmpBinary = filepath.Join(installDir, "ptt-server.new")
+	if err := downloadToFile(plan.BinaryURL, tmpBinary, 100<<20, 5*time.Minute); err != nil {
+		tmpBinary = ""
+		return fail(10, "Failed to download binary", err)
 	}
-	actualHash := hex.EncodeToString(hasher.Sum(nil))
+	s.setUpdateStatus("verifying", 25, "Verifying binary checksum...", "")
+	if err := sums.verify(tmpBinary, binaryNames(plan.BinaryName)...); err != nil {
+		return fail(25, "Binary checksum verification FAILED, update aborted", err)
+	}
+	os.Chmod(tmpBinary, 0o755)
+	log.Printf("Binary checksum verified successfully")
 
-	log.Printf("Checksum verification: expected=%s actual=%s match=%v", expectedHash, actualHash, actualHash == expectedHash)
-	return actualHash == expectedHash, nil
+	if plan.WebURL != "" {
+		s.setUpdateStatus("downloading", 30, "Downloading web files...", "")
+		log.Printf("Downloading web files from: %s", plan.WebURL)
+		tgz := filepath.Join(installDir, "web.tar.gz.new")
+		defer os.Remove(tgz)
+		if err := downloadToFile(plan.WebURL, tgz, 200<<20, 5*time.Minute); err != nil {
+			return fail(30, "Failed to download web files", err)
+		}
+		if err := sums.verify(tgz, "web.tar.gz"); err != nil {
+			return fail(35, "Web files checksum verification FAILED, update aborted", err)
+		}
+		tmpWebDir = filepath.Clean(webDir) + ".new"
+		os.RemoveAll(tmpWebDir)
+		if err := extractWebTarGz(tgz, tmpWebDir); err != nil {
+			return fail(40, "Failed to unpack web files", err)
+		}
+		log.Printf("Web files checksum verified successfully")
+	}
+	return tmpBinary, tmpWebDir, nil
 }
 
-func downloadAndExtractTarGz(url string, destDir string) error {
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Get(url)
+// verifyBinaryChecksum checks a downloaded release file against the
+// release's SHA256SUMS (and its signature, see updater.go). Returns (true,
+// nil) when it matches, (false, nil) on a mismatch, (false, err) when the
+// checksums could not be fetched or have no line for it. Callers treat
+// anything but (true, nil) as fatal.
+func (s *Server) verifyBinaryChecksum(binaryPath, binaryName, checksumURL, sigURL string) (bool, error) {
+	sums, err := fetchReleaseSums(checksumURL, sigURL)
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("download failed with status %d", resp.StatusCode)
+	names := []string{binaryName}
+	if strings.HasPrefix(binaryName, "ptt-server") {
+		names = binaryNames(binaryName)
 	}
-
-	os.MkdirAll(destDir, 0755)
-
-	const maxTarGzSize = 200 * 1024 * 1024 // 200 MB
-	limitedBody := io.LimitReader(resp.Body, maxTarGzSize+1)
-
-	gzReader, err := gzip.NewReader(limitedBody)
-	if err != nil {
-		return fmt.Errorf("gzip error: %w", err)
+	if err := sums.verify(binaryPath, names...); err != nil {
+		if strings.HasPrefix(err.Error(), "no SHA256SUMS line") {
+			return false, err
+		}
+		log.Printf("Checksum verification of %s failed: %v", binaryName, err)
+		return false, nil
 	}
-	defer gzReader.Close()
-
-	// Resolve destDir to absolute for path traversal checks
-	absDestDir, err := filepath.Abs(destDir)
-	if err != nil {
-		return fmt.Errorf("failed to resolve destination: %w", err)
-	}
-
-	tarReader := tar.NewReader(gzReader)
-	for {
-		header, err := tarReader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-
-		name := strings.TrimPrefix(header.Name, "web/")
-		if name == "" || name == "." {
-			continue
-		}
-
-		// Path traversal protection: ensure target stays inside destDir
-		target := filepath.Join(absDestDir, name)
-		cleanTarget := filepath.Clean(target)
-		if !strings.HasPrefix(cleanTarget, absDestDir+string(filepath.Separator)) && cleanTarget != absDestDir {
-			return fmt.Errorf("tar entry %q attempts path traversal outside destination", header.Name)
-		}
-
-		switch header.Typeflag {
-		case tar.TypeDir:
-			os.MkdirAll(cleanTarget, 0755)
-		case tar.TypeReg:
-			// Reject individual files over 50 MB
-			if header.Size > 50*1024*1024 {
-				return fmt.Errorf("tar entry %q exceeds 50 MB limit (%d bytes)", header.Name, header.Size)
-			}
-			os.MkdirAll(filepath.Dir(cleanTarget), 0755)
-			f, err := os.Create(cleanTarget)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(f, io.LimitReader(tarReader, header.Size+1)); err != nil {
-				f.Close()
-				return err
-			}
-			f.Close()
-		}
-	}
-
-	return nil
+	return true, nil
 }
 
 func copyFile(src, dst string) error {
@@ -3893,6 +3981,7 @@ func copyDir(src, dst string) error {
 // file is logged and the previous certificate stays in service.
 type certReloader struct {
 	certFile, keyFile string
+	trusted           atomic.Bool // publicly trusted (HSTS is sent), web_tls.go
 	mu                sync.Mutex
 	cert              *tls.Certificate
 	certMod, keyMod   time.Time
@@ -3910,6 +3999,7 @@ func newCertReloader(certFile, keyFile string) (*certReloader, error) {
 		return nil, fmt.Errorf("loading TLS certificate: %w", err)
 	}
 	r.cert, r.certMod, r.keyMod, r.lastCheck = &cert, cm, km, time.Now()
+	r.trusted.Store(publiclyTrusted(&cert))
 	if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 		log.Printf("TLS certificate loaded: %q, expires %s", leaf.Subject.CommonName, leaf.NotAfter.Format(time.RFC3339))
 	}
@@ -3942,6 +4032,7 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 				log.Printf("TLS certificate changed on disk but failed to load, keeping current certificate: %v", err)
 			} else {
 				r.cert, r.certMod, r.keyMod = &cert, cm, km
+				r.trusted.Store(publiclyTrusted(&cert))
 				if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 					log.Printf("TLS certificate reloaded: %q, expires %s", leaf.Subject.CommonName, leaf.NotAfter.Format(time.RFC3339))
 				} else {

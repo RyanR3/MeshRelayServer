@@ -78,6 +78,18 @@ type TakConfig struct {
 	// whose consoles get messages from TAK users no agency has written to.
 	// Empty or unknown: the fallback in resolveTakMasterHome.
 	HomeAgency string `json:"home_agency,omitempty"`
+	// The TAK server's identity (tak_trust.go): the pinned public key
+	// (SHA-256 of its SPKI) when its certificate is not a CA-signed server
+	// certificate, when it was pinned, and a different key seen since,
+	// refused until an admin trusts it.
+	ServerPin   string `json:"server_pin,omitempty"`
+	ServerPinAt string `json:"server_pin_at,omitempty"`
+	PinPending  string `json:"server_pin_pending,omitempty"`
+	// AllowLocal: may connect to an address on this machine (set up by a
+	// server admin). LocalChecked: a link saved before this setting existed
+	// was looked at once (tak_trust.go).
+	AllowLocal   bool `json:"allow_local,omitempty"`
+	LocalChecked bool `json:"local_checked,omitempty"`
 }
 
 // TakUnit is a TAK user seen on the stream.
@@ -113,6 +125,9 @@ type takConn struct {
 	// peerFP: SHA-256 of the certificate the streaming port presented on the
 	// last connect (hex), used to recognise the same TAK server twice.
 	peerFP string
+	// peerMode: how the last connect's certificate was trusted ("ca",
+	// "pinned", "tofu"; tak_trust.go).
+	peerMode string
 	// chatPeers (master only, tak_master.go): TAK user UID -> agency -> when
 	// that agency's console last messaged the user. Routes the user's
 	// replies. Memory only, guarded by mu.
@@ -165,11 +180,23 @@ func (s *Server) loadTakConnections() {
 		return
 	}
 	m := s.tak()
+	checked := false
+	for i := range cfgs {
+		if !cfgs[i].LocalChecked && !cfgs[i].Managed && !cfgs[i].AllowLocal {
+			grandfatherLocalTak(&cfgs[i], cfgs[i].AgencyID)
+			checked = true
+		}
+	}
 	m.mu.Lock()
 	for _, c := range cfgs {
 		m.cfgs[c.AgencyID] = c
 	}
 	m.mu.Unlock()
+	if checked {
+		if err := s.saveTakConnections(); err != nil {
+			log.Printf("TAK: saving connections: %v", err)
+		}
+	}
 	for _, c := range cfgs {
 		if c.Enabled && c.CertPEM != "" {
 			s.startTak(c)
@@ -209,7 +236,7 @@ func takEnroll(cfg *TakConfig, password string) error {
 func takEnrollVerified(cfg *TakConfig, password string, trustPEMs []string) error {
 	tlsCfg := &tls.Config{InsecureSkipVerify: true}
 	if len(trustPEMs) > 0 {
-		tlsCfg = enrollTLSConfig(trustPEMs)
+		tlsCfg = enrollTLSConfig(trustPEMs, cfg.Host)
 	}
 	return takEnrollWith(cfg, password, tlsCfg, nil)
 }
@@ -395,6 +422,9 @@ func takEnrollWith(cfg *TakConfig, password string, tlsCfg *tls.Config, control 
 		}
 	}
 	cfg.EnrolledAt = time.Now().Format(time.RFC3339)
+	// A new enrollment (a new server, new credentials): the next connect
+	// decides afresh how the server is recognised (tak_trust.go).
+	cfg.ServerPin, cfg.ServerPinAt, cfg.PinPending = "", "", ""
 	return nil
 }
 
@@ -410,18 +440,20 @@ func urlQueryEscape(s string) string {
 	return b.String()
 }
 
-// tlsConfig: client certificate + the TAK CA as the only trusted root. TAK
-// servers are usually reached by IP with certificates for a hostname, so the
-// chain is verified but the name is not.
+// tlsConfig: the enrolled client certificate, and the TAK server checked by
+// verifyTakServer (tak_trust.go). TAK servers are usually reached by IP with
+// certificates for a host name, so the name is not checked.
 func (c *TakConfig) tlsConfig() (*tls.Config, error) {
+	return c.tlsConfigFor(nil)
+}
+
+// tlsConfigFor is tlsConfig; seen (when set) gets the handshake's verdict.
+func (c *TakConfig) tlsConfigFor(seen func(takPeer, error)) (*tls.Config, error) {
 	cert, err := tls.X509KeyPair([]byte(c.CertPEM), []byte(c.KeyPEM))
 	if err != nil {
 		return nil, fmt.Errorf("stored TAK certificate is invalid: %w", err)
 	}
-	pool := x509.NewCertPool()
-	for _, p := range c.CAPEMs {
-		pool.AppendCertsFromPEM([]byte(p))
-	}
+	check := *c // the settings as of this connection
 	return &tls.Config{
 		// Always present the enrolled certificate. With Certificates, Go
 		// only sends it when its issuer matches the server's list of
@@ -433,27 +465,11 @@ func (c *TakConfig) tlsConfig() (*tls.Config, error) {
 		},
 		InsecureSkipVerify: true, // replaced by VerifyPeerCertificate below
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(c.CAPEMs) == 0 {
-				return nil // no CA from enrollment: accept (logged at connect)
+			p, err := check.verifyTakServer(raw)
+			if seen != nil {
+				seen(p, err)
 			}
-			if len(raw) == 0 {
-				return errors.New("TAK server sent no certificate")
-			}
-			leaf, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			inter := x509.NewCertPool()
-			for _, r := range raw[1:] {
-				if ic, err := x509.ParseCertificate(r); err == nil {
-					inter.AddCert(ic)
-				}
-			}
-			_, err = leaf.Verify(x509.VerifyOptions{Roots: pool, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
-			if err != nil {
-				return fmt.Errorf("TAK server certificate not signed by its enrollment CA: %w", err)
-			}
-			return nil
+			return err
 		},
 		MinVersion: tls.VersionTLS12,
 	}, nil
@@ -543,16 +559,28 @@ func (t *takConn) run() {
 }
 
 func (t *takConn) session() error {
-	tlsCfg, err := t.cfg.tlsConfig()
+	var peer takPeer
+	t.mu.Lock()
+	cfg := t.cfg
+	t.mu.Unlock()
+	tlsCfg, err := cfg.tlsConfigFor(func(p takPeer, _ error) { peer = p })
 	if err != nil {
 		return err
 	}
 	t.setStatus("connecting", "")
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := tls.DialWithDialer(d, "tcp", net.JoinHostPort(t.cfg.Host, strconv.Itoa(t.cfg.StreamPort)), tlsCfg)
+	// Loopback and link-local addresses only for a link a server admin or
+	// the platform set up (tak_trust.go), checked after DNS.
+	d := takDialer(15*time.Second, cfg.allowLocalDial(t.master))
+	conn, err := tls.DialWithDialer(d, "tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.StreamPort)), tlsCfg)
 	if err != nil {
+		var pin *errTakPinChanged
+		if errors.As(err, &pin) {
+			t.s.takPinRefused(t, pin)
+			return pin
+		}
 		return fmt.Errorf("connect: %w", err)
 	}
+	t.s.takPeerSeen(t, peer)
 	peerFP := ""
 	if pc := conn.ConnectionState().PeerCertificates; len(pc) > 0 {
 		sum := sha256.Sum256(pc[0].Raw)
@@ -1151,11 +1179,13 @@ func (s *Server) clientKindLocked(c *Client) string {
 	if c.SentText {
 		return clientText
 	}
-	name := strings.ToLower(strings.TrimSpace(s.authSessions[c.Addr.String()].client))
-	switch {
-	case strings.HasPrefix(name, "android "), name == "ios", strings.HasPrefix(name, "ios "):
+	// The kind is the token before the first space or slash, so a version
+	// after it ("ios 1.2.0", "atak-plugin 1.5") changes nothing
+	// (client_version.go).
+	switch kind, _ := parseClientName(s.authSessions[c.Addr.String()].client); kind {
+	case "android", "ios":
 		return clientText
-	case name == "atak-plugin":
+	case "atak-plugin":
 		return clientATAKPlugin
 	}
 	return clientUnknown
@@ -1602,6 +1632,7 @@ func takCfgStatus(out map[string]interface{}, cfg TakConfig, tc *takConn) {
 		out["status"], out["error"], out["tak_users"] = tc.status, tc.errMsg, len(tc.units)
 		tc.mu.Unlock()
 	}
+	takTrustStatus(out, cfg, tc)
 }
 
 func (s *Server) handleGetTak(w http.ResponseWriter, r *http.Request) {
@@ -1631,6 +1662,9 @@ func (s *Server) handleUpdateTak(w http.ResponseWriter, r *http.Request) {
 		Remove     bool   `json:"remove"`
 		// The enrollment certificate the admin confirmed (SHA-256, hex).
 		TrustFingerprint string `json:"trust_fingerprint"`
+		// Trust the TAK server's new certificate (its key fingerprint, as
+		// shown on the dashboard), refused since it changed (tak_trust.go).
+		AcceptServerPin string `json:"accept_server_pin"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
@@ -1638,6 +1672,10 @@ func (s *Server) handleUpdateTak(w http.ResponseWriter, r *http.Request) {
 	}
 	if isSuper && req.AgencyID != "" {
 		agencyID = req.AgencyID
+	}
+	if req.AcceptServerPin != "" {
+		s.handleAcceptTakPin(w, r, agencyID, req.AcceptServerPin)
+		return
 	}
 	s.mu.RLock()
 	_, known := s.agencies[agencyID]
@@ -1670,9 +1708,16 @@ func (s *Server) handleUpdateTak(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "TAK server address is required")
 		return
 	}
-	reEnroll := req.Password != "" || !existed || host != cfg.Host || req.Username != cfg.Username || req.EnrollPort != cfg.EnrollPort
+	// Any change of where the link goes (ports included) needs the TAK
+	// password again: the new address is checked like a new server.
+	reEnroll := req.Password != "" || !existed || host != cfg.Host || req.Username != cfg.Username ||
+		positiveOr(req.EnrollPort, 8446) != positiveOr(cfg.EnrollPort, 8446) ||
+		positiveOr(req.StreamPort, 8089) != positiveOr(cfg.StreamPort, 8089) ||
+		positiveOr(req.APIPort, 8443) != positiveOr(cfg.APIPort, 8443)
 	cfg.AgencyID, cfg.Host, cfg.Enabled = agencyID, host, req.Enabled
 	cfg.Managed = false
+	// Only a server admin may point the server at this machine.
+	cfg.AllowLocal, cfg.LocalChecked = isSuper, true
 	cfg.StreamPort, cfg.EnrollPort = req.StreamPort, req.EnrollPort
 	if cfg.StreamPort <= 0 {
 		cfg.StreamPort = 8089
@@ -1716,6 +1761,43 @@ func (s *Server) handleUpdateTak(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(1500 * time.Millisecond) // let the first connect attempt report
 	} else {
 		s.stopTak(agencyID)
+	}
+	json.NewEncoder(w).Encode(s.takStatusJSON(agencyID))
+}
+
+// handleAcceptTakPin: an admin trusts the TAK server's new certificate.
+func (s *Server) handleAcceptTakPin(w http.ResponseWriter, r *http.Request, agencyID, fp string) {
+	m := s.tak()
+	m.mu.Lock()
+	cfg, ok := m.cfgs[agencyID]
+	var err error
+	if ok {
+		if err = acceptTakPin(&cfg, fp); err == nil {
+			m.cfgs[agencyID] = cfg
+		}
+	}
+	m.mu.Unlock()
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "no TAK connection for this agency")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err := s.saveTakConnections(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	who := ""
+	if sess := s.getSession(r); sess != nil {
+		who = sess.Username
+	}
+	log.Printf("TAK [%s]: %q trusted the TAK server's new certificate (key SHA-256 %s)", agencyID, who, cfg.ServerPin)
+	s.activityLog.Add("tak_pin_accepted", who, "Trusted the TAK server's new certificate: "+fingerprintShort(cfg.ServerPin), agencyID)
+	if cfg.Enabled {
+		s.startTak(cfg)
+		time.Sleep(1500 * time.Millisecond) // let the first connect attempt report
 	}
 	json.NewEncoder(w).Encode(s.takStatusJSON(agencyID))
 }
@@ -1783,7 +1865,9 @@ func (c *TakConfig) apiClient() (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}, nil
+	// The master link has no agency; it is a server admin's (tak_trust.go).
+	d := takDialer(10*time.Second, c.allowLocalDial(c.AgencyID == ""))
+	return &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: tc, DialContext: d.DialContext}}, nil
 }
 
 // takAllGroups returns TAK's raw group list for this certificate (both

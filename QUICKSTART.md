@@ -50,8 +50,11 @@ Press Ctrl+C to stop.
 
 ```bash
 sudo ufw allow 5000/udp
-sudo ufw allow 8080/tcp
+sudo ufw allow from 192.168.0.0/16 to any port 8080 proto tcp   # dashboard: your own network only
 ```
+
+Do not forward the dashboard to the internet (use a VPN). See
+[docs/HARDENING.md](docs/HARDENING.md).
 
 ## ☐ Step 7: Install as Service
 
@@ -60,7 +63,10 @@ sudo ufw allow 8080/tcp
 sudo nano /etc/systemd/system/ptt-server.service
 ```
 
-Paste content from `ptt-server.service` file (update YOUR_USERNAME first!)
+Paste content from `ptt-server.service` file (update YOUR_USERNAME first!). Better:
+run `sudo ./install.sh`, which sets up a dedicated service user with no sudo and
+everything below; a login user with sudo running the server means anything that
+takes over the server is root.
 
 ```bash
 sudo systemctl daemon-reload

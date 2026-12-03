@@ -147,6 +147,13 @@ recipient, by:
   this or another agency, is not touched. A rename within the agency keeps
   it.
 
+An emergency is always raised under the callsign record the phone is signed
+in as: an alert naming `callsign (anything)` counts as that callsign's own
+(it used to raise a separate emergency per label, tied to no account). One
+phone (one signed-in address) has at most one emergency at a time: an alert
+for a second callsign at the same address, while the first is active, is
+not raised.
+
 Every clear is a normal one: the agency's phones (with the repeats below),
 its consoles, its TAK 911 cancel, other agencies' recipients, the EMERGENCY
 channel's floor (a queued recording plays next) and any radio its audio was

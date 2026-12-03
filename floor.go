@@ -238,6 +238,8 @@ type deferredTx struct {
 	frames   []deferredFrame
 	complete bool // sender has released PTT
 	started  time.Time
+	bytes    int64 // memory its frames hold, as counted against the limits
+	capped   bool  // a frame was refused by a limit (logged once)
 }
 
 type deferredFrame struct {
@@ -248,6 +250,15 @@ type deferredFrame struct {
 const (
 	deferredMaxFrames = 3000 // ~60 s at 20 ms frames
 	deferredFrameMs   = 20   // replay pacing
+
+	// Memory a queued recording may hold, besides its frame count: per
+	// talker, per channel and for the whole server. A real 20 ms frame is
+	// about 60-150 bytes (Opus) and at most 640 (16 kHz PCM), so 10 minutes
+	// of Opus is about 3 MB; frames are capped at maxAudioFrameBytes.
+	deferredMaxBytesPerTalker  = 8 << 20
+	deferredMaxBytesPerChannel = 16 << 20
+	deferredMaxBytesTotal      = 64 << 20
+	deferredFrameOverhead      = 64 // per stored frame, besides its bytes
 )
 
 // floorChannel is the floor state for one agency-scoped channel key.
@@ -261,6 +272,9 @@ type floorChannel struct {
 	// ones still being recorded (sender has not released yet) by user.
 	deferred  []*deferredTx
 	recording map[string]*deferredTx
+	// deferredBytes: what the channel's recordings hold (including one
+	// being replayed). Under the controller's mu.
+	deferredBytes int64
 }
 
 // FloorController arbitrates the talk floor per channel key ("agencyID:channel").
@@ -268,6 +282,29 @@ type FloorController struct {
 	mu       sync.Mutex
 	channels map[string]*floorChannel
 	server   *Server
+	// deferredBytes: what every queued recording holds, server-wide.
+	deferredBytes int64
+}
+
+// forgetDeferred takes a recording that is finished with (replayed, or its
+// channel dropped) out of the memory accounting. Caller holds fc.mu.
+func (fc *FloorController) forgetDeferred(c *floorChannel, d *deferredTx) {
+	c.deferredBytes -= d.bytes
+	fc.deferredBytes -= d.bytes
+	d.bytes = 0
+}
+
+// trimDeferred keeps only the frames from i on (a replay was interrupted)
+// and counts what they hold. Caller holds fc.mu.
+func (fc *FloorController) trimDeferred(c *floorChannel, d *deferredTx, i int) {
+	d.frames = d.frames[i:]
+	var b int64
+	for _, f := range d.frames {
+		b += int64(len(f.audioData) + deferredFrameOverhead)
+	}
+	c.deferredBytes += b - d.bytes
+	fc.deferredBytes += b - d.bytes
+	d.bytes = b
 }
 
 func NewFloorController(s *Server) *FloorController {
@@ -404,6 +441,9 @@ func (fc *FloorController) ReleaseAgency(agencyID string) {
 	for key, c := range fc.channels {
 		if strings.HasPrefix(key, prefix) {
 			fc.interruptPlayback(c)
+			for _, d := range c.deferred {
+				fc.forgetDeferred(c, d)
+			}
 			delete(fc.channels, key)
 		}
 	}
@@ -446,7 +486,27 @@ func (fc *FloorController) RecordDeferred(key, user string, packet *AudioPacket,
 	if d == nil || len(d.frames) >= limit {
 		return
 	}
+	cost := int64(len(audioData) + deferredFrameOverhead)
+	if d.bytes+cost > deferredMaxBytesPerTalker || c.deferredBytes+cost > deferredMaxBytesPerChannel ||
+		fc.deferredBytes+cost > deferredMaxBytesTotal {
+		if !d.capped {
+			d.capped = true
+			log.Printf("Floor %s: queued recording of %q stopped at %d frames (%d KB): memory limit for queued audio reached",
+				key, user, len(d.frames), d.bytes>>10)
+		}
+		return
+	}
+	// One copy of the audio: the parsed packet's audio is the tail of the
+	// relay-ready frame, so point it there instead of keeping both.
+	if n := len(packet.AudioData); n > 0 && n <= len(audioData) && bytes.Equal(audioData[len(audioData)-n:], packet.AudioData) {
+		cp := *packet
+		cp.AudioData = audioData[len(audioData)-n:]
+		packet = &cp
+	}
 	d.frames = append(d.frames, deferredFrame{packet: packet, audioData: audioData})
+	d.bytes += cost
+	c.deferredBytes += cost
+	fc.deferredBytes += cost
 }
 
 // deferredPos is the 1-based position of a recording in the replay queue.
@@ -512,16 +572,19 @@ func (fc *FloorController) replay(key string, channel int, c *floorChannel, h *f
 		select {
 		case <-h.cancel:
 			fc.mu.Lock()
-			if i < len(d.frames) {
-				d.frames = d.frames[i:]
-				c.deferred = append([]*deferredTx{d}, c.deferred...)
-			}
+			fc.requeueRemainder(key, c, d, i)
 			fc.mu.Unlock()
 			return
 		default:
 		}
 		fc.mu.Lock()
 		if c.holder != h {
+			select {
+			case <-h.cancel: // interrupted meanwhile: the rest plays later
+				fc.requeueRemainder(key, c, d, i)
+			default:
+				fc.forgetDeferred(c, d)
+			}
 			fc.mu.Unlock()
 			return
 		}
@@ -545,6 +608,7 @@ func (fc *FloorController) replay(key string, channel int, c *floorChannel, h *f
 			}
 		}
 		if done {
+			fc.forgetDeferred(c, d)
 			fc.releaseAndAdvance(key, channel, c)
 			fc.mu.Unlock()
 			return
@@ -555,6 +619,18 @@ func (fc *FloorController) replay(key string, channel int, c *floorChannel, h *f
 		}
 		time.Sleep(deferredFrameMs * time.Millisecond)
 	}
+}
+
+// requeueRemainder puts what is left of an interrupted replay back at the
+// front of the channel's replay queue (or, when the channel was dropped
+// meanwhile, forgets it). Caller holds fc.mu.
+func (fc *FloorController) requeueRemainder(key string, c *floorChannel, d *deferredTx, i int) {
+	if fc.channels[key] != c || (i >= len(d.frames) && d.complete) {
+		fc.forgetDeferred(c, d)
+		return
+	}
+	fc.trimDeferred(c, d, i)
+	c.deferred = append([]*deferredTx{d}, c.deferred...)
 }
 
 // NoteAudio marks that the holder is still transmitting (resets dead-man timer).
@@ -769,6 +845,7 @@ func (s *Server) handleFloorRequest(req *FloorRequest, addr *net.UDPAddr) {
 	if c := s.senderClient(req.User, addr); c != nil {
 		cp := *c
 		client = &cp
+		req.User = c.Username // the record's own name (sender_auth.go)
 		// Server-authoritative priority from the login account (ignore the
 		// client-claimed value).
 		acct = s.accountFor(c)
@@ -851,6 +928,28 @@ func (s *Server) handleFloorRequest(req *FloorRequest, addr *net.UDPAddr) {
 	}
 }
 
+// otherEmergencyAtAddr returns another callsign of agencyID whose client
+// record is at addr and has an active emergency, or "".
+func (s *Server) otherEmergencyAtAddr(agencyID, user string, addr *net.UDPAddr) string {
+	var users []string
+	for _, e := range s.activeEmergencyCalls(agencyID) {
+		if e.User != user {
+			users = append(users, e.User)
+		}
+	}
+	if len(users) == 0 {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range users {
+		if c := s.clients[userKey(agencyID, u)]; c != nil && c.Addr != nil && c.Addr.String() == addr.String() {
+			return u
+		}
+	}
+	return ""
+}
+
 // SetUserPriority sets a user's provisioned floor priority (1-4) and persists it.
 // Priority 0 or out-of-range leaves the account's priority as default RESPONDER.
 func (s *Server) SetUserPriority(agencyID, username string, priority int) {
@@ -879,6 +978,9 @@ func (s *Server) handleEmergencyAlert(alert *EmergencyAlert, addr *net.UDPAddr) 
 	if c := s.senderClient(alert.User, addr); c != nil {
 		cp := *c
 		client = &cp
+		// The record's own name: a "callsign (label)" form used to raise a
+		// separate emergency per label, tied to no account (sender_auth.go).
+		alert.User = c.Username
 		acct := s.accountFor(c)
 		isSupervisor = acct != nil && (acct.Role == "admin" || acct.Role == "super_admin")
 	}
@@ -892,6 +994,17 @@ func (s *Server) handleEmergencyAlert(alert *EmergencyAlert, addr *net.UDPAddr) 
 	key := channelKey(client.AgencyID, client.Channel)
 	if alert.Active {
 		first := !s.emergencyActiveFor(client.AgencyID, alert.User)
+		// One emergency per phone: another callsign at this address that is
+		// already in emergency is the one the phone has.
+		if first {
+			if other := s.otherEmergencyAtAddr(client.AgencyID, alert.User, addr); other != "" {
+				if s.lmrTxNote.note("emerg#"+addr.String(), time.Now()) {
+					log.Printf("Emergency from %q [%s] at %s not raised: %q at the same address is already in emergency",
+						alert.User, client.AgencyID, addr, other)
+				}
+				return
+			}
+		}
 		var fix *emergencyFix
 		if alert.HasFix {
 			fix = &emergencyFix{Lat: alert.Lat, Lon: alert.Lon, At: time.Now()}

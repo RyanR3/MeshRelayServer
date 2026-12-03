@@ -155,8 +155,12 @@ echo -e "  Using Go $(go_version "$GO_BIN") ($GO_BIN)"
 # Step 2: Service user (it must exist before ownership is sorted out)
 echo -e "${YELLOW}[2/7] Checking service user...${NC}"
 if ! id "$SERVICE_USER" &>/dev/null; then
-    useradd -r -s /bin/false "$SERVICE_USER"
-    echo -e "  Created user: ${SERVICE_USER}"
+    # A system account: no home, no login shell, no password, not in sudo.
+    # Its one sudo right (restarting this service) is set up below.
+    NOLOGIN="$(command -v nologin || echo /usr/sbin/nologin)"
+    [ -x "$NOLOGIN" ] || NOLOGIN=/bin/false
+    useradd --system --no-create-home --home-dir /nonexistent --shell "$NOLOGIN" "$SERVICE_USER"
+    echo -e "  Created system user: ${SERVICE_USER} (no login, no sudo except restarting ${SERVICE_NAME})"
 else
     echo -e "  User ${SERVICE_USER} already exists"
 fi
@@ -274,14 +278,15 @@ rm -rf "$BUILD_TMP"
 trap - EXIT
 echo -e "  ${GREEN}Built version: ${VERSION}${NC}"
 
-# Step 5: Create config if missing
+# Step 5: Create config if missing. A new install serves the dashboard over
+# HTTPS from the start, with the server's own self-signed certificate (for
+# this machine's addresses; its fingerprint is printed at the end), until a
+# real certificate is configured. Plain HTTP sent admin passwords in the clear.
 echo -e "${YELLOW}[5/7] Checking config...${NC}"
+NEW_CONFIG=0
 if [ ! -f "$INSTALL_DIR/config.json" ]; then
-    if [ -f "$INSTALL_DIR/config.json.example" ]; then
-        cp "$INSTALL_DIR/config.json.example" "$INSTALL_DIR/config.json"
-        echo -e "  Created config.json from template"
-    else
-        cat > "$INSTALL_DIR/config.json" << 'CONF'
+    NEW_CONFIG=1
+    cat > "$INSTALL_DIR/config.json" << 'CONF'
 {
   "ptt_port": 5000,
   "web_port": 8080,
@@ -290,13 +295,18 @@ if [ ! -f "$INSTALL_DIR/config.json" ]; then
   "log_level": "INFO",
   "users_file": "users.json",
   "web_admins_file": "web_admins.json",
-  "agencies_file": "agencies.json"
+  "agencies_file": "agencies.json",
+  "tls_self_signed": true
 }
 CONF
-        echo -e "  Created default config.json"
-    fi
+    echo -e "  Created config.json (dashboard on HTTPS with a self-signed certificate)"
 else
     echo -e "  config.json exists (preserved)"
+    if ! grep -qE '"(tls_cert_file|tls_self_signed|trust_proxy)"' "$INSTALL_DIR/config.json"; then
+        echo -e "  ${YELLOW}The dashboard is served over plain HTTP: passwords cross the network in the clear.${NC}"
+        echo -e "  ${YELLOW}To serve it over HTTPS with the server's own certificate, add \"tls_self_signed\": true${NC}"
+        echo -e "  ${YELLOW}to config.json and restart (the address becomes https://...:8080).${NC}"
+    fi
 fi
 
 # Restrict sensitive data files to the service user, owner-read/write only
@@ -350,13 +360,18 @@ else
     echo -e "  ${YELLOW}systemd is not running here: service file written, not enabled or started${NC}"
 fi
 
-# Firewall
+# Firewall: the phones' UDP port for everyone; the dashboard only from the
+# local networks (an earlier install's wider rule is left as it is). Admins
+# elsewhere come in over a VPN, or from addresses you allow (docs/HARDENING.md).
 if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "active"; then
     ufw allow 5000/udp comment 'MeshRelay PTT' >/dev/null 2>&1 || true
-    ufw allow 8080/tcp comment 'MeshRelay Dashboard' >/dev/null 2>&1 || true
-    echo -e "  Firewall: opened UDP 5000 and TCP 8080"
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+        ufw allow from "$net" to any port 8080 proto tcp comment 'MeshRelay Dashboard (LAN)' >/dev/null 2>&1 || true
+    done
+    echo -e "  Firewall: opened UDP 5000 to all, TCP 8080 (dashboard) to local networks only"
+    echo -e "  To let one more admin address in: sudo ufw allow from <address> to any port 8080 proto tcp"
 else
-    echo -e "  Firewall: UFW not active (configure manually if needed)"
+    echo -e "  Firewall: UFW not active (see docs/HARDENING.md for rules)"
 fi
 
 # Sudoers: restrict ptt user to only restart its own service (for self-update)
@@ -372,12 +387,14 @@ echo -e "${YELLOW}============================================${NC}"
 echo -e "${YELLOW}  ACTION REQUIRED: Router Port Forwarding${NC}"
 echo -e "${YELLOW}============================================${NC}"
 echo ""
-echo -e "  Log into your router and forward these ports to this server:"
+echo -e "  Log into your router and forward this port to this server:"
 echo ""
-echo -e "  ${GREEN}UDP 5000${NC}  → PTT audio (required for all clients)"
-echo -e "  ${GREEN}TCP 8080${NC}  → Web dashboard (required if accessing remotely)"
-echo -e "  ${GREEN}TCP 443${NC}   → HTTPS dashboard (required if you set up a domain below)"
-echo -e "  ${GREEN}TCP 80${NC}    → Temp only during domain cert setup (can close after)"
+echo -e "  ${GREEN}UDP 5000${NC}  → PTT audio (required for phones outside this network)"
+echo -e "  ${GREEN}TCP 80${NC}    → Only during the optional domain certificate setup below (close it after)"
+echo ""
+echo -e "  ${YELLOW}Do NOT forward the dashboard (TCP 8080 / 443) to the internet.${NC} Reach it from"
+echo -e "  the local network, over a VPN (WireGuard, Tailscale, your router's VPN), or allow"
+echo -e "  only your admins' addresses in the firewall. See docs/HARDENING.md."
 echo ""
 if [ "$PUBLIC_IP" != "unknown" ]; then
     echo -e "  This server's public IP appears to be: ${GREEN}${PUBLIC_IP}${NC}"
@@ -438,9 +455,13 @@ PYEOF
         # Also allow the service to bind to port 443
         setcap 'cap_net_bind_service=+ep' "${INSTALL_DIR}/ptt-server" 2>/dev/null || true
 
-        # Open port 443, close 8080
+        # The dashboard moves to 443 (local networks only, like 8080 before;
+        # see docs/HARDENING.md to allow an admin's address), 8080 closes.
         if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "active"; then
-            ufw allow 443/tcp comment 'MeshRelay Dashboard HTTPS' >/dev/null 2>&1 || true
+            for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+                ufw allow from "$net" to any port 443 proto tcp comment 'MeshRelay Dashboard HTTPS (LAN)' >/dev/null 2>&1 || true
+                ufw delete allow from "$net" to any port 8080 proto tcp >/dev/null 2>&1 || true
+            done
             ufw delete allow 8080/tcp >/dev/null 2>&1 || true
             ufw delete allow 80/tcp >/dev/null 2>&1 || true
         fi
@@ -473,8 +494,16 @@ HOOK
         fi
     fi
 else
-    echo -e "  Skipping — dashboard will be available over HTTP"
-    DASHBOARD_URL="http://$(hostname -I 2>/dev/null | awk '{print $1}'):8080"
+    if grep -q '"tls_self_signed": *true' "$INSTALL_DIR/config.json" 2>/dev/null; then
+        echo -e "  Skipping — the dashboard uses the server's own self-signed HTTPS certificate"
+        DASHBOARD_URL="https://$(hostname -I 2>/dev/null | awk '{print $1}'):8080"
+    elif grep -q '"tls_cert_file"' "$INSTALL_DIR/config.json" 2>/dev/null; then
+        echo -e "  Skipping — a certificate is already configured"
+        DASHBOARD_URL="https://$(hostname -I 2>/dev/null | awk '{print $1}'):$(sed -n 's/.*"web_port": *\([0-9]*\).*/\1/p' "$INSTALL_DIR/config.json" | head -n1)"
+    else
+        echo -e "  Skipping — dashboard will be available over HTTP"
+        DASHBOARD_URL="http://$(hostname -I 2>/dev/null | awk '{print $1}'):8080"
+    fi
 fi
 
 # Step 7: Start service
@@ -495,9 +524,20 @@ if systemctl is-active --quiet "$SERVICE_NAME"; then
     echo -e "${GREEN}============================================${NC}"
     echo ""
     echo -e "  Dashboard:  ${GREEN}${DASHBOARD_URL}${NC}"
-    echo -e "  Login:      Get initial admin password with:"
-    echo -e "              journalctl -u ${SERVICE_NAME} --no-pager -o cat | grep -A1 'INITIAL ADMIN PASSWORD'"
+    if [ -f "${INSTALL_DIR}/initial_admin_password.txt" ]; then
+        echo -e "  Login:      admin, one-time password (deleted at your first sign-in):"
+        echo -e "              sudo cat ${INSTALL_DIR}/initial_admin_password.txt"
+    else
+        echo -e "  Login:      your existing dashboard accounts"
+    fi
+    SELF_CRT="${INSTALL_DIR}/tls/selfsigned.crt"
+    if [ -f "$SELF_CRT" ] && grep -q '"tls_self_signed": *true' "$INSTALL_DIR/config.json" 2>/dev/null &&
+        command -v openssl >/dev/null 2>&1; then
+        echo -e "  Certificate: self-signed. Your browser will warn once; accept it only if it shows"
+        echo -e "              SHA-256 $(openssl x509 -in "$SELF_CRT" -noout -fingerprint -sha256 | sed 's/.*=//')"
+    fi
     echo -e "  PTT Port:   UDP 5000"
+    echo -e "  Hardening:  docs/HARDENING.md (firewall, VPN, service sandbox, backups)"
     echo ""
     echo -e "  Logs:       journalctl -u ${SERVICE_NAME} -f"
     echo -e "  Status:     systemctl status ${SERVICE_NAME}"

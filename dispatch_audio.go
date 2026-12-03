@@ -18,6 +18,8 @@ package main
 // JSON text frames, browser -> server:
 //   {"type":"channel","channel":N}   tune the console
 //   {"type":"ptt","down":true|false} key / unkey (floor request / release)
+// Talking to one unit instead of the channel ("direct"), and a unit's direct
+// reply (0xA1): dispatch_direct.go.
 
 import (
 	"encoding/binary"
@@ -141,12 +143,21 @@ type dispatchTX struct {
 	talkAs string
 	talkCh int
 	talkOK bool
+	// direct: the one unit the console talks to instead of its channel
+	// (dispatch_direct.go); nil = its channel. directRate*: frames this second.
+	direct       *directTarget
+	directRateAt time.Time
+	directRateN  int
 }
 
 // dispatchPTT keys or unkeys a console. With floor control on for its agency
 // the console asks for the floor like a phone (at COMMAND priority); the
 // answer reaches the browser through deliverToDispatch.
 func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
+	if t := tx.directTargetOf(); t != nil {
+		s.directPTT(key, tx, t, down) // talking to one unit (dispatch_direct.go)
+		return
+	}
 	s.mu.RLock()
 	c := s.clients[key]
 	var username, agency string
@@ -244,6 +255,14 @@ func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
 func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 	tx.mu.Lock()
 	keyed := tx.keyed
+	if direct := tx.direct; direct != nil {
+		// Talking to one unit, not the channel (dispatch_direct.go).
+		tx.mu.Unlock()
+		if keyed {
+			s.directAudioIn(key, tx, direct, opus)
+		}
+		return
+	}
 	if keyed {
 		tx.frames++
 	}

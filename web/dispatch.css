@@ -407,3 +407,23 @@ kbd { background: var(--surface3); border: 1px solid var(--border2); border-radi
 .mini-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .picker-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; color: var(--text2); font-size: 11px; }
 .ch-icon { width: 18px; height: 18px; border-radius: 4px; object-fit: contain; vertical-align: -4px; margin-right: 6px; flex-shrink: 0; }
+
+/* ── Direct talk: one unit, not the channel (dispatch_direct.go) ── */
+.tx-panel.direct { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.tx-panel.direct .tx-channel-name { color: var(--accent2); }
+.tx-panel.direct .ptt-btn { background: radial-gradient(circle at 50% 40%, #0D2A52, #0A1F3D); color: var(--accent2); border-color: var(--accent); box-shadow: 0 0 0 6px rgba(31,111,235,0.16); }
+.tx-panel.direct .ptt-btn.active { background: radial-gradient(circle at 50% 40%, #16427F, #0F305E); color: #DCEBFF; border-color: var(--accent2); box-shadow: 0 0 0 8px rgba(88,166,255,0.28); }
+.tx-direct-back { margin: 8px auto 0; display: block; background: var(--surface3); color: var(--text); border: 1px solid var(--accent); border-radius: 5px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
+.tx-direct-back:hover { background: rgba(31,111,235,0.15); }
+.direct-btn.on { color: var(--accent2); border-color: var(--accent); background: rgba(31,111,235,0.15); }
+.direct-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.unit-right .direct-btn { margin-top: 3px; }
+.unit-row.direct-target { box-shadow: inset 3px 0 0 var(--accent2); background: rgba(31,111,235,0.08); }
+.status-row.direct-from b { color: var(--accent2); }
+.status-row.direct-from .mini-btn { margin-left: auto; }
+.tx-notice { font-size: 11px; color: var(--text); background: rgba(31,111,235,0.12); border: 1px solid rgba(88,166,255,0.4); border-radius: 5px; padding: 6px 8px; }
+.popup-actions { flex-wrap: wrap; }
+/* Unit popup: four equal buttons, two over two. */
+.popup-actions.popup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; min-width: 220px; }
+.popup-actions.popup-grid button { width: 100%; min-height: 28px; padding: 5px 8px; border-radius: 999px; text-align: center; white-space: nowrap; }
+.popup-actions.popup-grid button:disabled { opacity: 0.5; cursor: not-allowed; }

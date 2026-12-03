@@ -15,7 +15,7 @@ const PLAN = {
   source: { server_version: 'v4.8.0', exported_at: '2026-11-26T01:00:00Z', exported_by: 'root', scope: '', has_identity_key: true },
   plan: {
     counts: { agency_create: 1, user_new: 1, user_replace: 0, user_skip: 1, dashboard_skip: 1 },
-    identity: { in_file: true, fingerprint: 'aaaabbbbccccdddd1111', current: 'eeeeffff00001111', replace: false, same: false },
+    identity: { in_file: true, fingerprint: 'aaaabbbbccccdddd1111', current: 'eeeeffff00001111', replace: false, same: false, stale_imported: 1, stale_here: 0 },
     items: [
       { kind: 'agency', agency: 'fire', name: 'Fire <b>Dept</b>', action: 'create' },
       { kind: 'user', agency: 'fire', name: 'medic', display: 'Medic "One"', role: 'user', phones: 1, action: 'new' },
@@ -107,10 +107,35 @@ window.__imgId = 'a1b2c3d4e5f60718a1b2c3d4e5f60718';
 window.__imgForms = [];
 window.__chans = [{ agency_id: 'fire', agency_name: 'Fire Dept', count: 3, limit: 50, default: 5, names: ['Ops', '', 'Tac'],
   images: [window.__imgId, '', '"><img src=x onerror=window.__xss2=1>'], logo: window.__imgId }];
+// The server refuses state-changing requests whose body a cross-site form
+// could send (web_csrf.go): every JSON body the dashboard sends must say
+// application/json; file uploads go as FormData.
+window.__ctViolations = [];
+window.__adhoc = [
+  { agency_id: 'fire', channel: 52, name: 'Car <b>wash</b>', created_by: 'unit7', created_at: '2026-12-02T10:00:00Z', members: 3 },
+  { agency_id: 'ems', channel: 51, name: 'Ambulance 2', created_by: 'medic1', created_at: '2026-12-02T09:00:00Z', members: 1 }
+];
+window.__adhocDeletes = [];
+window.__configBodies = [];
+window.__takPinBodies = [];
 window.fetch = async (url, opts) => {
   url = String(url);
   const method = (opts && opts.method) || 'GET';
   window.__calls.push(method + ' ' + url);
+  if (method !== 'GET' && opts && opts.body !== undefined && opts.body !== null && !(opts.body instanceof FormData)) {
+    const h = opts.headers || {};
+    const ct = h['Content-Type'] || h['content-type'] || '';
+    if (!/^application\/json/.test(ct)) window.__ctViolations.push(method + ' ' + url + ' (' + (ct || 'no Content-Type') + ')');
+  }
+  if (url === '/api/adhoc-groups' && method === 'GET') return json(snap(window.__adhoc));
+  const am = url.match(/^\/api\/adhoc-groups\/([^/]+)\/(\d+)$/);
+  if (am && method === 'DELETE') {
+    window.__adhocDeletes.push(decodeURIComponent(am[1]) + ':' + am[2]);
+    window.__adhoc = window.__adhoc.filter(g => !(g.agency_id === decodeURIComponent(am[1]) && String(g.channel) === am[2]));
+    return json({ ok: true });
+  }
+  if (url === '/api/config' && method === 'GET') return json({ max_clients: 100, min_client_versions: { android: '4.3.0' }, refuse_unversioned_clients: false });
+  if (url === '/api/config' && method === 'POST') { window.__configBodies.push(JSON.parse(opts.body)); return json({ status: 'ok' }); }
   let m;
   // Identity (identity_api.go): disable / enable / release / external IDs.
   if (/^\/api\/users\/[^/?]+\/(disable|enable|former-logins\/release)/.test(url) || /\/external-id/.test(url)) {
@@ -249,10 +274,13 @@ window.fetch = async (url, opts) => {
   }
   if (url.startsWith('/api/my-agency/tak/groups')) return json({ groups: [], selected: [] });
   if (url.startsWith('/api/my-agency/tak')) {
-    return json({ agency_id: 'fire', configured: true, host: 'tak.example.org', stream_port: 8089, enrolled: false, status: 'connected',
+    let pending = window.__takPinBodies.length ? '' : 'bb'.repeat(32);
+    if (method === 'PUT') { const b = JSON.parse(opts.body); if (b.accept_server_pin) { window.__takPinBodies.push(b); pending = ''; } }
+    return json({ agency_id: 'fire', configured: true, host: 'tak.example.org', stream_port: 8089, enrolled: false, status: pending ? 'error' : 'connected',
+      error: pending ? 'the TAK server\'s certificate changed' : '', server_pin: pending ? 'aa'.repeat(32) : 'bb'.repeat(32), server_pin_pending: pending, server_trust: pending ? '' : 'pinned',
       share_master: false, master: { configured: true, status: 'connected', home_agency_name: 'EMS' }, same_server_as_master: true, master_home: false });
   }
-  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1 },
+  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1, password_state: 'reset needed' },
     // Guests bob invited from the app (identity.go): one cut off only through
     // its inviter, one also disabled directly. They are in police: bob has
     // moved to fire since (the guests stay, still tied to him).

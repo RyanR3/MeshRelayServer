@@ -32,22 +32,46 @@ const selfSignedDir = "tls"
 
 // ensureSelfSignedTLS points the config at the self-signed certificate,
 // creating it (or re-creating it when the host list changed or it is close to
-// expiry).
+// expiry). An operator's own tls_cert_file is never touched. (A config saved
+// by an older version may name the self-signed pair itself as tls_cert_file:
+// that is still treated as the built-in one.)
 func ensureSelfSignedTLS(c *Config) error {
-	if c == nil || !c.TLSSelfSigned || c.TLSCertFile != "" {
+	if c == nil || !c.TLSSelfSigned {
 		return nil
 	}
 	certPath := filepath.Join(selfSignedDir, "selfsigned.crt")
 	keyPath := filepath.Join(selfSignedDir, "selfsigned.key")
-	hosts := normalizedHosts(c.TLSHosts)
-	if !selfSignedCurrent(certPath, keyPath, hosts) {
-		if err := writeSelfSigned(certPath, keyPath, hosts); err != nil {
-			return err
-		}
-		log.Printf("TLS: new self-signed dashboard certificate for %s", strings.Join(hosts, ", "))
+	if c.TLSCertFile != "" && filepath.Clean(c.TLSCertFile) != certPath {
+		return nil
 	}
 	c.TLSCertFile, c.TLSKeyFile = certPath, keyPath
+	c.selfSignedCert = true
+	changed, err := refreshSelfSigned(c)
+	if err != nil {
+		return err
+	}
+	fp := certFingerprint(certPath)
+	if changed {
+		log.Printf("TLS: new self-signed dashboard certificate for %s", strings.Join(selfSignedHosts(c), ", "))
+	}
+	log.Printf("TLS: self-signed dashboard certificate, fingerprint SHA-256 %s (compare it with what your browser shows)", fp)
 	return nil
+}
+
+// refreshSelfSigned re-issues the built-in certificate when the hosts it
+// should cover changed or it is near expiry; true when it did.
+func refreshSelfSigned(c *Config) (bool, error) {
+	if c == nil || !c.selfSignedCert {
+		return false, nil
+	}
+	hosts := selfSignedHosts(c)
+	if selfSignedCurrent(c.TLSCertFile, c.TLSKeyFile, hosts) {
+		return false, nil
+	}
+	if err := writeSelfSigned(c.TLSCertFile, c.TLSKeyFile, hosts); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func normalizedHosts(in []string) []string {
@@ -129,4 +153,21 @@ func writeSelfSigned(certPath, keyPath string, hosts []string) error {
 		return fmt.Errorf("writing TLS key: %w", err)
 	}
 	return os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
+}
+
+// noProxyWhenSelfServing: with the built-in self-signed certificate the
+// server terminates HTTPS itself, so no proxy is in front of it (Docker's IP
+// mode publishes the dashboard on every address). Forwarded headers are then
+// ignored even when proxy trust is on: Docker's own port forwarding makes
+// some clients arrive from the trusted gateway address, and their
+// X-Forwarded-For would be believed.
+func noProxyWhenSelfServing(c *Config) {
+	if c == nil || !c.TLSSelfSigned || !c.TrustProxy {
+		return
+	}
+	if c.TLSCertFile != "" && filepath.Clean(c.TLSCertFile) != filepath.Join(selfSignedDir, "selfsigned.crt") {
+		return // the operator's own certificate: proxy trust as configured
+	}
+	c.TrustProxy = false
+	log.Printf("Proxy headers ignored: the dashboard serves its own self-signed HTTPS, so nothing is in front of it")
 }

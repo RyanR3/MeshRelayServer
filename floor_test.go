@@ -27,7 +27,7 @@ func newFloorTestServer(t *testing.T, users ...string) (*Server, map[string][][]
 	s.channels["ag:0"] = ch
 	for i, u := range users {
 		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000 + i}
-		cl := &Client{Username: u, AgencyID: "ag", Channel: 0, Addr: addr}
+		cl := &Client{Username: u, AgencyID: "ag", Account: userKey("ag", u), Channel: 0, Addr: addr}
 		s.clients[userKey("ag", u)] = cl
 		ch.Clients[userKey("ag", u)] = cl
 		addrToUser[addr.String()] = u
@@ -164,7 +164,10 @@ func TestFloorEmergencyPreempts(t *testing.T) {
 func signInAll(s *Server) {
 	for k, c := range s.clients {
 		if c.Addr != nil {
-			s.recordAuthLocked(c.Addr.String(), c.AgencyID, k, credPassword)
+			if c.Account == "" {
+				c.Account = k
+			}
+			s.recordAuthLocked(c.Addr.String(), c.AgencyID, c.Account, credPassword)
 		}
 	}
 }

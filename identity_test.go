@@ -26,7 +26,7 @@ func identityServer(t *testing.T) (*Server, *secSink, http.Handler) {
 	s.agencies["default"] = &Agency{ID: "default", Name: "Watchtower", MaxUsers: 100}
 	addTestSession(s, "super", "root", "super_admin", "")
 	addTestSession(s, "a1admin", "chief", "agency_admin", "a1")
-	s.users[userKey("a1", "chief")] = &UserAccount{Username: "chief", AgencyID: "a1", Role: "admin", PasswordHash: hashPassword("chief-password-1")}
+	s.users[userKey("a1", "chief")] = &UserAccount{Username: "chief", AgencyID: "a1", Role: "admin", Password: tv("chief", "chief-password-1")}
 	return s, sink, s.webHandler()
 }
 
@@ -35,7 +35,7 @@ func identityServer(t *testing.T) (*Server, *secSink, http.Handler) {
 func enrollSecure(t *testing.T, s *Server, sink *secSink, port int, user, agency string) (*secPhone, string) {
 	t.Helper()
 	s.mu.Lock()
-	tok := s.GenerateEnrollmentToken(user, agency, "")
+	tok := s.GenerateEnrollmentToken(user, agency)
 	s.mu.Unlock()
 	p := &secPhone{t: t, s: s, sink: sink, addr: udp(port)}
 	if st := p.signIn(user, agency, tok); st != 1 {
@@ -132,49 +132,47 @@ func TestRenameKeepsEnrolledPhones(t *testing.T) {
 	}
 
 	// The phone signs in again exactly as it did before: old name + its key.
+	// It is not told to use the new name: the server holds only verifiers
+	// (credentials.go), so it has none of this key for the new name.
 	st, msg := secTry(t, s, sink, 5003, "alice", "a1", key)
-	if st != 1 || !strings.HasSuffix(msg, "|login=alice2|agency=a1") {
+	if st != 1 || strings.Contains(msg, "login=") {
 		t.Fatalf("secure, old name + device key: %d %q", st, msg)
 	}
 	if st, _ := secTry(t, s, sink, 5004, "alice", "", key); st != 1 {
 		t.Fatal("secure, old name without agency + device key refused")
 	}
-	ok, lmsg, _ := loginWith(t, s, sink, udp(5005), "alice", "a1", key, 0)
-	if !ok || !strings.Contains(lmsg, "|login=alice2|agency=a1") {
-		t.Fatalf("legacy, old name + device key: %v %q", ok, lmsg)
+	if st, _ := secTry(t, s, sink, 5005, "alice2", "a1", key); st == 1 {
+		t.Fatal("the device key signed in under a name it has no verifier for")
 	}
 
 	// Never the password or a QR code through the old name.
-	if login(t, s, sink, udp(5006), "alice", "a1", "alice-password-1") {
-		t.Fatal("legacy: password accepted through a former login")
-	}
 	if st, _ := secTry(t, s, sink, 5007, "alice", "a1", "alice-password-1"); st == 1 {
-		t.Fatal("secure: password accepted through a former login")
+		t.Fatal("password accepted through a former login")
 	}
 	s.mu.Lock()
-	tok := s.GenerateEnrollmentToken("alice2", "a1", "")
+	tok := s.GenerateEnrollmentToken("alice2", "a1")
 	s.mu.Unlock()
 	if st, _ := secTry(t, s, sink, 5008, "alice", "a1", tok); st == 1 {
 		t.Fatal("QR token accepted through a former login")
 	}
-	if login(t, s, sink, udp(5009), "alice", "a1", tok) {
-		t.Fatal("legacy: QR token accepted through a former login")
+	// The password's verifier is salted with the old name: it does not sign
+	// in under the new one until an admin sets a new password (the rename
+	// said so).
+	if login(t, s, sink, udp(5010), "alice2", "a1", "alice-password-1") {
+		t.Fatal("the old password's verifier signed in under the new name")
 	}
-	// The password works under the new name.
-	if !login(t, s, sink, udp(5010), "alice2", "a1", "alice-password-1") {
-		t.Fatal("password under the new name refused")
+	if !strings.Contains(rec.Body.String(), "set a new password") {
+		t.Fatalf("rename did not warn about the password: %s", rec.Body)
 	}
-
-	// A future app stores the new name: the former login is then released
-	// by itself, and the old name is free again.
-	if st, msg := secTry(t, s, sink, 5011, "alice2", "a1", key); st != 1 || strings.Contains(msg, "login=") {
-		t.Fatalf("new name + device key: %d %q", st, msg)
+	mustCode(t, doReq(h, "PUT", "/api/users/alice2?agency=a1", "super", `{"password":"alice-new-password-2"}`), 200, "new password")
+	if !login(t, s, sink, udp(5013), "alice2", "a1", "alice-new-password-2") {
+		t.Fatal("the new password under the new name refused")
 	}
-	if len(s.users["a1:alice2"].FormerLogins) != 0 {
-		t.Fatalf("former login kept after the phone moved to the new name: %+v", s.users["a1:alice2"].FormerLogins)
+	if len(s.users["a1:alice2"].FormerLogins) != 1 {
+		t.Fatal("the former login was released while its phone still needs it")
 	}
-	if st, _ := secTry(t, s, sink, 5012, "alice", "a1", key); st == 1 {
-		t.Fatal("old name still works after it was released")
+	if st, _ := secTry(t, s, sink, 5012, "alice", "a1", key); st != 1 {
+		t.Fatal("the enrolled phone stopped signing in")
 	}
 }
 
@@ -241,8 +239,9 @@ func TestRenameAndMoveKeepsPhones(t *testing.T) {
 	if u == nil || u.ExternalID != "u-100" || u.ExternalSource != "directory" {
 		t.Fatalf("external ID did not stay with the moved account: %+v", u)
 	}
+	// No "|login=" hint: the key has no verifier for the new name.
 	st, msg := secTry(t, s, sink, 5202, "alice", "a1", key)
-	if st != 1 || !strings.HasSuffix(msg, "|login=al|agency=a2") {
+	if st != 1 || strings.Contains(msg, "login=") {
 		t.Fatalf("old agency + old name + key: %d %q", st, msg)
 	}
 	if s.authAccounts[udp(5202).String()] != "a2:al" {
@@ -347,7 +346,7 @@ func TestRenameRefusedForGatewayAndGuests(t *testing.T) {
 	}
 	mustCode(t, doReq(h, "PUT", "/api/users/gw?agency=a1", "super", `{"new_agency_id":"a2"}`), http.StatusConflict, "move gateway")
 	exp := time.Now().Add(time.Hour)
-	s.users["a1:guest-1"] = &UserAccount{Username: "guest-1", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("x"), GuestExpiresAt: &exp}
+	s.users["a1:guest-1"] = &UserAccount{Username: "guest-1", AgencyID: "a1", Role: "user", Password: tv("guest-1", "x"), GuestExpiresAt: &exp}
 	mustCode(t, doReq(h, "PUT", "/api/users/guest-1?agency=a1", "super", `{"new_username":"g2"}`), http.StatusConflict, "rename guest")
 	// Name and password edits still work.
 	mustCode(t, doReq(h, "PUT", "/api/users/gw?agency=a1", "super", `{"name":"Gateway"}`), 200, "edit gateway name")
@@ -385,7 +384,7 @@ func TestDisabledCannotSignInAnyPath(t *testing.T) {
 	addTestSession(s, "alicedash", "alice", "agency_admin", "a1")
 	s.webAdmins["a1:alice"].PasswordHash = hashPassword("alice-dashboard-pw")
 	s.mu.Lock()
-	tok := s.GenerateEnrollmentToken("alice", "a1", "")
+	tok := s.GenerateEnrollmentToken("alice", "a1")
 	s.mu.Unlock()
 
 	rec := doReq(h, "POST", "/api/users/alice/disable?agency=a1", "super", `{"reason":"left the agency"}`)
@@ -394,7 +393,7 @@ func TestDisabledCannotSignInAnyPath(t *testing.T) {
 	if u.Disabled == nil || u.Disabled.By != "root" || u.Disabled.Reason != "left the agency" || u.Disabled.At == "" {
 		t.Fatalf("disabled record: %+v", u.Disabled)
 	}
-	if len(u.Devices) != 1 || u.PasswordHash == "" {
+	if len(u.Devices) != 1 || u.Password == nil {
 		t.Fatal("disabling removed phones or the password")
 	}
 	// Live phone session ended, told why; dashboard session ended.
@@ -420,7 +419,7 @@ func TestDisabledCannotSignInAnyPath(t *testing.T) {
 	if st, msg := secTry(t, s, sink, 5603, "alice", "a1", "alice-password-1"); !wrong(st, msg) {
 		t.Fatalf("secure password: %d %q", st, msg)
 	}
-	ok, msg, _ := loginWith(t, s, sink, udp(5604), "alice", "a1", "alice-password-1", 0)
+	ok, msg := loginWith(t, s, sink, udp(5604), "alice", "a1", "alice-password-1")
 	if ok || msg != "Invalid username or password" {
 		t.Fatalf("legacy password: %v %q", ok, msg)
 	}
@@ -498,7 +497,7 @@ func TestDisableRules(t *testing.T) {
 	s, _, h := identityServer(t)
 	addUser(s, "a1", "alice", "alice-password-1")
 	addUser(s, "a2", "zed", "zed-password-11")
-	s.users["a1:boss"] = &UserAccount{Username: "boss", AgencyID: "a1", Role: "super_admin", PasswordHash: hashPassword("boss-password-1")}
+	s.users["a1:boss"] = &UserAccount{Username: "boss", AgencyID: "a1", Role: "super_admin", Password: tv("boss", "boss-password-1")}
 	s.webAdmins["a1:boss"] = &WebAdmin{Username: "boss", Role: "super_admin", PasswordHash: hashPassword("boss-password-1")}
 	s.webAdmins["a1:desk"] = &WebAdmin{Username: "desk", AgencyID: "a1", Role: "dispatch", PasswordHash: hashPassword("desk-password-1")}
 
@@ -576,22 +575,19 @@ func TestSignInRaceWithAdminChanges(t *testing.T) {
 	if st, _ := secTry(t, s, sink, 5803, "alice", "a1", "alice-password-1"); st == 1 {
 		t.Fatal("password through a name renamed in flight")
 	}
+	// The key has no verifier for alice2 (never its name): refused before
+	// any proof check.
+	if st, msg := secTry(t, s, sink, 5804, "alice2", "a1", key); st == 1 {
+		t.Fatalf("alice2 was never this device's name, yet it signed in: %q", msg)
+	}
 	// A device key in flight across a rename still signs in, through the
 	// former login (and does not release it).
 	s.testSecAfterVerify = func() {
 		s.testSecAfterVerify = nil
-		doReq(h, "PUT", "/api/users/alice2?agency=a1", "super", `{"new_username":"alice3"}`)
+		doReq(h, "PUT", "/api/users/alice2?agency=a1", "super", `{"new_username":"alice4"}`)
 	}
-	st, msg := secTry(t, s, sink, 5804, "alice2", "a1", key)
-	if st == 1 {
-		t.Fatalf("alice2 was never this device's name, yet it signed in: %q", msg)
-	}
-	s.testSecAfterVerify = func() {
-		s.testSecAfterVerify = nil
-		doReq(h, "PUT", "/api/users/alice3?agency=a1", "super", `{"new_username":"alice4"}`)
-	}
-	st, msg = secTry(t, s, sink, 5805, "alice", "a1", key)
-	if st != 1 || !strings.HasSuffix(msg, "|login=alice4|agency=a1") || len(s.users["a1:alice4"].FormerLogins) == 0 {
+	st, msg := secTry(t, s, sink, 5805, "alice", "a1", key)
+	if st != 1 || strings.Contains(msg, "login=") || len(s.users["a1:alice4"].FormerLogins) == 0 {
 		t.Fatalf("device key across a rename in flight: %d %q", st, msg)
 	}
 }
@@ -631,7 +627,7 @@ func TestOIDCRefusesDisabledAccount(t *testing.T) {
 	f := newFakeIdP(t)
 	s := newWebTestServer(t)
 	s.oidc = f.provider()
-	s.users[userKey("fire", "jdoe")] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "admin", PasswordHash: hashPassword("x"),
+	s.users[userKey("fire", "jdoe")] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "admin", Password: tv("jdoe", "x"),
 		Disabled: &AccountDisabled{At: time.Now().Format(time.RFC3339), By: "root"}}
 	if rec := ssoLogin(t, s, f, "meshrelay-fire-admins"); sessionCookie(rec) != "" {
 		t.Fatal("SSO signed in a disabled account")
@@ -697,14 +693,16 @@ func TestExternalIDs(t *testing.T) {
 		t.Fatal("users list does not show it")
 	}
 	// A rename keeps it.
-	mustCode(t, doReq(h, "PUT", "/api/users/alice?agency=a1", "super", `{"new_username":"alice2"}`), 200, "rename")
+	// (With a new password: the old one's verifier is salted with the old
+	// name, credentials.go.)
+	mustCode(t, doReq(h, "PUT", "/api/users/alice?agency=a1", "super", `{"new_username":"alice2","password":"alice-password-2"}`), 200, "rename")
 	if a, n, ok := s.LookupUserByExternalID("directory", "u-1"); !ok || a != "a1" || n != "alice2" {
 		t.Fatal("lookup after rename")
 	}
 	// Never sent to a phone.
 	phone := udp(6001)
 	sink.take(phone)
-	mustLogin(t, s, sink, phone, "alice2", "a1", "alice-password-1")
+	mustLogin(t, s, sink, phone, "alice2", "a1", "alice-password-2")
 	join(s, phone, "alice2", 0)
 	for _, p := range sink.take(phone) {
 		if strings.Contains(string(p), "u-1") || strings.Contains(string(p), "directory") {
@@ -741,7 +739,7 @@ func TestMigrationCarriesIdentity(t *testing.T) {
 	file := exportFile(t, src, "", true)
 
 	dst, dsink := migDest(t)
-	dst.users["a1:taken"] = &UserAccount{Username: "taken", AgencyID: "a1", PasswordHash: hashPassword("x"), ExternalSource: "directory", ExternalID: "u-9"}
+	dst.users["a1:taken"] = &UserAccount{Username: "taken", AgencyID: "a1", Password: verifierOn(dst, "taken", "x"), ExternalSource: "directory", ExternalID: "u-9"}
 	res := importFile(t, dst, file, migrationOptions{CreateAgencies: true, UseIdentityKey: true}, "")
 	if res.Users < 2 {
 		t.Fatalf("import result %+v", res)
@@ -773,8 +771,8 @@ func TestMigrationIdentityConflicts(t *testing.T) {
 	file := exportFile(t, src, "a1", false)
 
 	dst, _ := migDest(t)
-	dst.users["a1:alice"] = &UserAccount{Username: "alice", AgencyID: "a1", PasswordHash: hashPassword("x")}
-	dst.users["a1:other"] = &UserAccount{Username: "other", AgencyID: "a1", PasswordHash: hashPassword("x"), ExternalSource: "directory", ExternalID: "u-9"}
+	dst.users["a1:alice"] = &UserAccount{Username: "alice", AgencyID: "a1", Password: verifierOn(dst, "alice", "x")}
+	dst.users["a1:other"] = &UserAccount{Username: "other", AgencyID: "a1", Password: verifierOn(dst, "other", "x"), ExternalSource: "directory", ExternalID: "u-9"}
 	p, _, err := openExport(file, migPass)
 	if err != nil {
 		t.Fatal(err)
@@ -917,13 +915,13 @@ func TestInviterDisableCutsOffInvitedGuests(t *testing.T) {
 		t.Fatal("an unused invite of a disabled account is still valid")
 	}
 	// Every sign-in path: the wrong-password answer.
-	if ok, msg, _ := loginWith(t, s, sink, udp(7010), "guest-gina", "a1", ginaPw, 0); ok || msg != "Invalid username or password" {
+	if ok, msg := loginWith(t, s, sink, udp(7010), "guest-gina", "a1", ginaPw); ok || msg != "Invalid username or password" {
 		t.Fatalf("legacy: %v %q", ok, msg)
 	}
 	if st, msg := secTry(t, s, sink, 7011, "guest-gina", "a1", ginaPw); st == 1 || msg != "Invalid username or password" {
 		t.Fatalf("secure: %d %q", st, msg)
 	}
-	if ok, _, _ := loginWith(t, s, sink, udp(7012), "guest-gina", "", ginaPw, 0); ok {
+	if ok, _ := loginWith(t, s, sink, udp(7012), "guest-gina", "", ginaPw); ok {
 		t.Fatal("legacy without an agency (name-only fallback)")
 	}
 	// ... logged distinctly.
@@ -1073,10 +1071,10 @@ func TestGuestsCannotInviteGuestsAndChains(t *testing.T) {
 	}
 	exp := time.Now().Add(time.Hour)
 	s.mu.Lock()
-	s.users["a1:guest-deep"] = &UserAccount{Username: "guest-deep", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("deep-pw"),
+	s.users["a1:guest-deep"] = &UserAccount{Username: "guest-deep", AgencyID: "a1", Role: "user", Password: tv("guest-deep", "deep-pw"),
 		InvitedBy: "guest-gina", GuestExpiresAt: &exp}
-	s.users["a1:loop-x"] = &UserAccount{Username: "loop-x", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("x-pw"), InvitedBy: "loop-y", GuestExpiresAt: &exp}
-	s.users["a1:loop-y"] = &UserAccount{Username: "loop-y", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("y-pw"), InvitedBy: "loop-x", GuestExpiresAt: &exp}
+	s.users["a1:loop-x"] = &UserAccount{Username: "loop-x", AgencyID: "a1", Role: "user", Password: tv("loop-x", "x-pw"), InvitedBy: "loop-y", GuestExpiresAt: &exp}
+	s.users["a1:loop-y"] = &UserAccount{Username: "loop-y", AgencyID: "a1", Role: "user", Password: tv("loop-y", "y-pw"), InvitedBy: "loop-x", GuestExpiresAt: &exp}
 	s.users["a1:alice"].Disabled = &AccountDisabled{At: time.Now().Format(time.RFC3339)}
 	deep := s.userDisabledLocked(s.users["a1:guest-deep"])
 	loop := s.userDisabledLocked(s.users["a1:loop-x"])
@@ -1145,11 +1143,12 @@ func TestGuestCascadeAfterRenameMoveRestartImport(t *testing.T) {
 
 	// Export / import (guests included) to a new server: still cut off, and
 	// enabling the inviter there lets the guest in.
-	file := exportFile(t, s, "", false)
+	// (With the identity key: the credentials are verifiers salted with it.)
+	file := exportFile(t, s, "", true)
 	dst, dsink := migDest(t)
 	dst.webSessions = map[string]*WebSession{}
 	addTestSession(dst, "dsuper", "root2", "super_admin", "")
-	res := importFile(t, dst, file, migrationOptions{CreateAgencies: true, IncludeGuests: true}, "")
+	res := importFile(t, dst, file, migrationOptions{CreateAgencies: true, IncludeGuests: true, UseIdentityKey: true}, "")
 	if res.Users < 2 {
 		t.Fatalf("import: %+v", res)
 	}

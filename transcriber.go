@@ -788,7 +788,7 @@ func (t *Transcriber) fetchHelpers() ([]string, error) {
 	if Version != "dev" && Version != "" {
 		api = githubReleasesAPI + "/tags/" + Version
 	}
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Get(api)
+	resp, err := releaseHTTPClient(15 * time.Second).Get(api)
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach GitHub: %v", err)
 	}
@@ -807,6 +807,9 @@ func (t *Transcriber) fetchHelpers() ([]string, error) {
 	sums := ""
 	for _, a := range rel.Assets {
 		u := a.BrowserDownloadURL
+		if !releaseAssetURL(u, rel.TagName, a.Name) {
+			continue // only this repository's downloads for this release
+		}
 		urls[a.Name] = u
 		if a.Name == "SHA256SUMS" {
 			sums = u
@@ -824,7 +827,7 @@ func (t *Transcriber) fetchHelpers() ([]string, error) {
 			lastErr = err
 			continue
 		}
-		ok, err := t.s.verifyBinaryChecksum(tmp, name, sums)
+		ok, err := t.s.verifyBinaryChecksum(tmp, name, sums, urls["SHA256SUMS.sig"])
 		if err != nil || !ok {
 			os.Remove(tmp)
 			lastErr = fmt.Errorf("%s failed checksum verification", name)
@@ -842,28 +845,9 @@ func (t *Transcriber) fetchHelpers() ([]string, error) {
 	return got, nil
 }
 
+// downloadFile fetches a release asset (GitHub's download hosts only).
 func downloadFile(url, dest string, max int64) error {
-	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-	}
-	f, err := os.Create(dest)
-	if err != nil {
-		return err
-	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, max+1))
-	f.Close()
-	if err == nil && n > max {
-		err = fmt.Errorf("file too large")
-	}
-	if err != nil {
-		os.Remove(dest)
-	}
-	return err
+	return downloadToFile(url, dest, max, 10*time.Minute)
 }
 
 func fileSHA256(path string) (string, error) {

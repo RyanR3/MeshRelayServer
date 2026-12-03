@@ -184,21 +184,15 @@ offset at or past `total` gets an empty page (count 0) with the real `total`.
 
 * A response is one UDP datagram and is never larger than **1200 bytes**. The
   server returns fewer entries rather than fragmenting.
-* On a link **without** a secure session the response is never larger than the
-  request (the source address of a plain packet can be forged, and the server
-  never amplifies one). A client gets bigger pages there by padding its request
-  with trailing bytes (any value) after the last id, up to 1200 bytes.
-* Over a secure session the 1200-byte limit is the only one.
+* These packets travel only inside a secure session (servers from v4.15.0
+  accept nothing else), so the 1200-byte limit is the only one and padding is
+  not needed. (Servers up to v4.14.0 also served old-protocol phones over
+  plain links, where a response was never larger than the request and
+  clients padded their requests; such servers still do.)
 * The largest possible entry is **376 bytes** (1 + 66 id + 4 + 130 name + 66
   owner + 66 area + 26 service + 1 flags + 16 location) and the response header
-  is **19 bytes**, so a request of at least **395 bytes** always gets at least
-  one entry when one is left. For a client that sent heartbeat flag 0x08 an
-  entry can carry a 16-byte image id: the largest entry is then 392 bytes and
-  a request of at least 411 bytes always progresses (pad to 420). If the allowed reply is too small for the next
-  entry, the response has count 0 and the real `total`: `offset + count <
-  total` with count 0 means "pad the request and ask again", not "the list is
-  done". A client without heartbeat flag 0x08 that pads plain requests to 400
-  bytes always progresses; with the flag, pad to 420.
+  is **19 bytes**. For a client that sent heartbeat flag 0x08 an entry can
+  carry a 16-byte image id: the largest entry is then 392 bytes.
 
 ## 8. The version and CATALOG_CHANGED (0x3A), server to client
 

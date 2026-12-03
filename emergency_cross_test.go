@@ -51,7 +51,7 @@ func xPhoneOn(t *testing.T, s *Server, sink *secSink, agency, name string, ch in
 	if s.users[userKey(agency, name)] == nil {
 		addUser(s, agency, name, name+"-password-123")
 	}
-	if ok, msg, _ := loginWith(t, s, sink, addr, name, agency, name+"-password-123", 0); !ok {
+	if ok, msg := loginWith(t, s, sink, addr, name, agency, name+"-password-123"); !ok {
 		t.Fatalf("login %s/%s: %s", agency, name, msg)
 	}
 	join(s, addr, name, ch)
@@ -559,7 +559,7 @@ func TestCrossEmergencyReplay(t *testing.T) {
 		t.Fatalf("a queued caller is heard live: %+v", fr)
 	}
 	s.floor.Release("a1:99", EmergencyChannel, "alice") // alice lets go: recording complete
-	xEmergency(s, medic, "medic", xMA, false)            // medic cleared: alice's recording plays
+	xEmergency(s, medic, "medic", xMA, false)           // medic cleared: alice's recording plays
 	deadline := time.Now().Add(3 * time.Second)
 	var got []xFrame
 	for time.Now().Before(deadline) && len(got) < 3 {
@@ -595,7 +595,7 @@ func TestCrossEmergencyClears(t *testing.T) {
 	s, sink := xServer(t)
 	medic := xPhoneOn(t, s, sink, "a1", "medic", xMA, true)
 	bob := xPhoneOn(t, s, sink, "a2", "bob", xMA, true)
-	s.users[userKey("a2", "sup")] = &UserAccount{Username: "sup", AgencyID: "a2", Role: "admin", PasswordHash: hashPassword("sup-password-123")}
+	s.users[userKey("a2", "sup")] = &UserAccount{Username: "sup", AgencyID: "a2", Role: "admin", Password: tv("sup", "sup-password-123")}
 	sup := xPhoneOn(t, s, sink, "a2", "sup", xMA, true)
 	xEmergency(s, medic, "medic", xMA, true)
 
@@ -634,7 +634,7 @@ func TestCrossEmergencyClears(t *testing.T) {
 
 	// An a1 supervisor's cancel from a phone on the caller's channel.
 	xEmergency(s, medic, "medic", xMA, true)
-	s.users[userKey("a1", "chief")] = &UserAccount{Username: "chief", AgencyID: "a1", Role: "admin", PasswordHash: hashPassword("chief-password-123")}
+	s.users[userKey("a1", "chief")] = &UserAccount{Username: "chief", AgencyID: "a1", Role: "admin", Password: tv("chief", "chief-password-123")}
 	chief := xPhoneOn(t, s, sink, "a1", "chief", xMA, true)
 	sink.reset()
 	xEmergency(s, chief, "chief", xMA, false)

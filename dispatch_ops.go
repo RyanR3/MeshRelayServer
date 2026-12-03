@@ -44,6 +44,8 @@ const (
 	messageHistoryLen = 300
 	pendingPerUnit    = 20
 	pendingMessageTTL = 24 * time.Hour
+	// pendingUnitsMax: offline units with waiting messages, server-wide.
+	pendingUnitsMax = 5000
 )
 
 var unitStatusNames = map[uint8]string{
@@ -306,6 +308,15 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 			continue
 		}
 		o.mu.Lock()
+		if _, has := o.pending[r.key]; !has && len(o.pending) >= pendingUnitsMax {
+			o.prunePendingLocked(now)
+			if len(o.pending) >= pendingUnitsMax {
+				// Full of live queues (a console typing to invented unit
+				// names): this message is not queued.
+				o.mu.Unlock()
+				continue
+			}
+		}
 		q := append(o.pending[r.key], pendingMsg{data, now})
 		if len(q) > pendingPerUnit {
 			q = q[len(q)-pendingPerUnit:]
@@ -449,6 +460,16 @@ func (s *Server) messageHistory(consoleAgency string) []dispatchMsg {
 		}
 	}
 	return out
+}
+
+// prunePendingLocked drops queues whose messages have all expired. Caller
+// holds o.mu.
+func (o *dispatchOps) prunePendingLocked(now time.Time) {
+	for k, q := range o.pending {
+		if len(q) == 0 || now.Sub(q[len(q)-1].at) >= pendingMessageTTL {
+			delete(o.pending, k)
+		}
+	}
 }
 
 // deliverPending sends messages that waited for a unit that was offline.

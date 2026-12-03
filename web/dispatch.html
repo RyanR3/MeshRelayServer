@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay Command</title>
     <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
-    <link rel="stylesheet" href="dispatch.css?v=26">
+    <link rel="stylesheet" href="dispatch.css?v=28">
 </head>
 <body>
     <!-- Click-to-enable-audio banner (browsers block autoplay until a user gesture) -->
@@ -129,6 +129,7 @@
                 <div class="tx-channel">
                     <div class="tx-channel-name" id="tx-channel-name">—</div>
                     <div class="tx-channel-meta" id="tx-channel-meta"></div>
+                    <button id="tx-direct-back" class="tx-direct-back" style="display:none;" onclick="talkOnChannelAgain()">Back to channel</button>
                 </div>
                 <button id="ptt-btn" class="ptt-btn"
                         onmousedown="startPTT()" onmouseup="stopPTT()" onmouseleave="stopPTT()"
@@ -144,6 +145,8 @@
                     <div class="status-row" id="status-ready"><span class="status-dot dot-green"></span><span>Ready</span></div>
                     <div class="status-row" id="status-transmitting" style="display:none;"><span class="status-dot dot-red pulse"></span><span id="transmitting-text">Transmitting</span></div>
                     <div class="status-row" id="status-receiving" style="display:none;"><span class="status-dot dot-blue pulse"></span><span>Receiving — <span id="receiving-from"></span></span></div>
+                    <div class="status-row direct-from" id="status-direct-from" style="display:none;"></div>
+                    <div class="tx-notice" id="tx-notice" style="display:none;"></div>
                     <div class="status-row" id="status-mic-error" style="display:none;"><span class="status-dot dot-yellow"></span><span id="mic-error-text"></span></div>
                 </div>
                 <canvas id="audio-visualizer" class="audio-viz" width="300" height="44"></canvas>
@@ -195,6 +198,6 @@
     </div>
 
     <script src="vendor/leaflet/leaflet.js"></script>
-    <script src="dispatch.js?v=38"></script>
+    <script src="dispatch.js?v=40"></script>
 </body>
 </html>

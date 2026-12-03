@@ -83,7 +83,7 @@ func TestRefusedRenameChangesNothing(t *testing.T) {
 			t.Fatalf("%s: accepted", body)
 		}
 		u := s.users["a1:alice"]
-		if u == nil || u.PasswordHash != hashPassword("alice-password-1") || u.Name == "Alice X" {
+		if u == nil || !pwIs(s, u, "alice-password-1") || u.Name == "Alice X" {
 			t.Fatalf("%s: refused edit changed the account: %+v", body, u)
 		}
 		if !s.isAuthenticated(pw) {
@@ -189,7 +189,7 @@ func TestDeletingInviterDeletesItsGuests(t *testing.T) {
 	addUser(s, "a1", "bob", "bob-password-11")
 	exp := s.users["a1:guest-gina"].GuestExpiresAt
 	s.users["a1:guest-bobs"] = &UserAccount{Username: "guest-bobs", AgencyID: "a1", Role: "user",
-		PasswordHash: hashPassword("bobs-guest-pw"), InvitedBy: "bob", GuestExpiresAt: exp, LastLogin: "x"}
+		Password: tv("guest-bobs", "bobs-guest-pw"), InvitedBy: "bob", GuestExpiresAt: exp, LastLogin: "x"}
 
 	// The Delete dialog says how many guests go with it.
 	var list []map[string]interface{}
@@ -243,7 +243,7 @@ func TestOrphanedGuestIsCutOffAndRemoved(t *testing.T) {
 	s, sink, h := identityServer(t)
 	exp := time.Now().Add(time.Hour)
 	s.users["a1:guest-orph"] = &UserAccount{Username: "guest-orph", AgencyID: "a1", Role: "user",
-		PasswordHash: hashPassword("orphan-pw-1"), InvitedBy: "gone", GuestExpiresAt: &exp, LastLogin: "x"}
+		Password: tv("guest-orph", "orphan-pw-1"), InvitedBy: "gone", GuestExpiresAt: &exp, LastLogin: "x"}
 	if login(t, s, sink, udp(8301), "guest-orph", "a1", "orphan-pw-1") {
 		t.Fatal("a guest whose inviter no longer exists signed in")
 	}
@@ -269,7 +269,7 @@ func TestOrphanedGuestIsCutOffAndRemoved(t *testing.T) {
 	}
 	// The periodic sweep too.
 	s.users["a1:guest-orph2"] = &UserAccount{Username: "guest-orph2", AgencyID: "a1", Role: "user",
-		PasswordHash: hashPassword("orphan-pw-2"), InvitedBy: "nobody", GuestExpiresAt: &exp}
+		Password: tv("guest-orph2", "orphan-pw-2"), InvitedBy: "nobody", GuestExpiresAt: &exp}
 	s.mu.Lock()
 	s.removeExpiredInvitedGuests()
 	s.mu.Unlock()
@@ -288,7 +288,7 @@ func TestImportSkipsGuestWithoutInviter(t *testing.T) {
 	dst, _ := migDest(t)
 	dst.agencies["a1"] = &Agency{ID: "a1", Name: "A1", MaxUsers: 100}
 	dev := &DeviceKey{ID: "d1", Hash: hashPassword("k")}
-	dst.users["a1:other"] = &UserAccount{Username: "other", AgencyID: "a1", PasswordHash: hashPassword("x"),
+	dst.users["a1:other"] = &UserAccount{Username: "other", AgencyID: "a1", Password: verifierOn(dst, "other", "x"),
 		Devices: []*DeviceKey{dev}, FormerLogins: []*FormerLogin{{Name: "alice", AgencyID: "a1", Devices: []string{"d1"}}}}
 	p, _, err := openExport(file, migPass)
 	if err != nil {
@@ -341,8 +341,9 @@ func TestMovedPhoneJoinRefusalNamesTheNewLogin(t *testing.T) {
 		t.Fatalf("no move-time warning: %s", rec.Body)
 	}
 	phone := udp(8502)
-	ok, msg, _ := loginWith(t, s, sink, phone, "unit1", "a1", key, 0)
-	if !ok || !strings.Contains(msg, "|login=unit1-a|agency=a2") {
+	ok, msg := loginWith(t, s, sink, phone, "unit1", "a1", key)
+	// (No "|login=" hint: the key has no verifier for the new name.)
+	if !ok || strings.Contains(msg, "login=") {
 		t.Fatalf("former login sign-in: %v %q", ok, msg)
 	}
 	sink.take(phone)
@@ -359,12 +360,13 @@ func TestMovedPhoneJoinRefusalNamesTheNewLogin(t *testing.T) {
 	if c := s.clients["a2:unit1-a"]; c == nil || c.Account != "a2:unit1-a" {
 		t.Fatal("moved phone cannot join under its current name")
 	}
-	// No warning when the old name is free in the new agency.
+	// No callsign warning when the old name is free in the new agency
+	// (only the one about the password, made for the old name).
 	addUser(s, "a1", "unit2", "unit2-password-1")
 	rec = doReq(h, "PUT", "/api/users/unit2?agency=a1", "super", `{"new_username":"unit2-a","new_agency_id":"a2"}`)
 	mustCode(t, rec, 200, "move, old name free")
-	if strings.Contains(rec.Body.String(), `"warning"`) {
-		t.Fatalf("warning without a conflict: %s", rec.Body)
+	if strings.Contains(rec.Body.String(), "another account") || !strings.Contains(rec.Body.String(), "set a new password") {
+		t.Fatalf("warnings: %s", rec.Body)
 	}
 }
 
@@ -387,14 +389,14 @@ func planFor(t *testing.T, dst *Server, file []byte, opt migrationOptions, impor
 func TestImportCannotLockOutTheImporter(t *testing.T) {
 	// The source: root's phone account there is disabled.
 	src, _, _ := identityServer(t)
-	src.users["a1:root"] = &UserAccount{Username: "root", AgencyID: "a1", Role: "super_admin", PasswordHash: hashPassword("x"),
+	src.users["a1:root"] = &UserAccount{Username: "root", AgencyID: "a1", Role: "super_admin", Password: tv("root", "x"),
 		Disabled: &AccountDisabled{At: time.Now().UTC().Format(time.RFC3339), By: "someone"}}
 	file := exportFile(t, src, "", false)
 
 	// The importer is root on the destination, with a phone account in a1.
 	dst, _ := migDest(t)
 	dst.agencies["a1"] = &Agency{ID: "a1", Name: "A1", MaxUsers: 100}
-	dst.users["a1:root"] = &UserAccount{Username: "root", AgencyID: "a1", Role: "super_admin", PasswordHash: hashPassword("root-pw")}
+	dst.users["a1:root"] = &UserAccount{Username: "root", AgencyID: "a1", Role: "super_admin", Password: verifierOn(dst, "root", "root-pw")}
 	dst.webAdmins[":root"] = &WebAdmin{Username: "root", Role: "super_admin", PasswordHash: hashPassword("root-dash-pw"), PhoneAccount: "a1:root"}
 	opt := migrationOptions{CreateAgencies: true, Replace: true}
 	plan, err := planFor(t, dst, file, opt, ":root")
@@ -416,13 +418,13 @@ func TestImportCannotLockOutTheImporter(t *testing.T) {
 
 	// The last super admin who signs in with a password (boss) would be
 	// disabled by the file, while the importer signs in through SSO.
-	src.users["a1:boss"] = &UserAccount{Username: "boss", AgencyID: "a1", Role: "super_admin", PasswordHash: hashPassword("x"),
+	src.users["a1:boss"] = &UserAccount{Username: "boss", AgencyID: "a1", Role: "super_admin", Password: tv("boss", "x"),
 		Disabled: &AccountDisabled{At: time.Now().UTC().Format(time.RFC3339)}}
 	file = exportFile(t, src, "", false)
 	dst2, _ := migDest(t)
 	delete(dst2.webAdmins, ":admin")
 	dst2.agencies["a1"] = &Agency{ID: "a1", Name: "A1", MaxUsers: 100}
-	dst2.users["a1:boss"] = &UserAccount{Username: "boss", AgencyID: "a1", Role: "super_admin", PasswordHash: hashPassword("boss-pw")}
+	dst2.users["a1:boss"] = &UserAccount{Username: "boss", AgencyID: "a1", Role: "super_admin", Password: verifierOn(dst2, "boss", "boss-pw")}
 	dst2.webAdmins[":boss"] = &WebAdmin{Username: "boss", Role: "super_admin", PasswordHash: hashPassword("boss-dash-pw"), PhoneAccount: "a1:boss"}
 	dst2.webAdmins[":sso"] = &WebAdmin{Username: "sso", Role: "super_admin", SSO: true, Subject: "s-1", PasswordHash: "sso:x"}
 	if _, err := planFor(t, dst2, file, opt, ":sso"); err == nil || !strings.Contains(err.Error(), "super admin") {
@@ -493,7 +495,7 @@ func TestOIDCDisabledSurvivesRekey(t *testing.T) {
 	s := newWebTestServer(t)
 	s.oidc = f.provider()
 	s.webAdmins[":root"] = &WebAdmin{Username: "root", Role: "super_admin", PasswordHash: hashPassword("root-password-1")}
-	s.users["fire:jdoe"] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "admin", PasswordHash: hashPassword("x")}
+	s.users["fire:jdoe"] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "admin", Password: tv("jdoe", "x")}
 	if sessionCookie(ssoLogin(t, s, f, "meshrelay-fire-admins")) == "" || s.webAdmins["fire:jdoe"] == nil || !s.webAdmins["fire:jdoe"].SSO {
 		t.Fatal("control: first SSO sign-in")
 	}
@@ -527,7 +529,7 @@ func TestOIDCSuperAdminFollowsPhoneAccount(t *testing.T) {
 	s := newWebTestServer(t)
 	s.oidc = f.provider()
 	s.webAdmins[":root"] = &WebAdmin{Username: "root", Role: "super_admin", PasswordHash: hashPassword("root-password-1")}
-	s.users["fire:jdoe"] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "super_admin", PasswordHash: hashPassword("x")}
+	s.users["fire:jdoe"] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "super_admin", Password: tv("jdoe", "x")}
 	rec := ssoLogin(t, s, f, "meshrelay-super-admins")
 	tok := sessionCookie(rec)
 	if tok == "" || s.webAdmins[":jdoe"] == nil {
@@ -564,7 +566,8 @@ func TestUsersListMarksSelf(t *testing.T) {
 	if _, err := s.AddUser("boss", "", "boss-password-1", "a1", "super_admin"); err != nil {
 		t.Fatal(err)
 	}
-	reloadWebAdmins(t, s) // boss's dashboard login is now ":boss"
+	reloadWebAdmins(t, s)                           // boss's dashboard login is now ":boss"
+	s.webAdmins[":boss"].MustChangePassword = false // as after boss's first sign-in
 	addTestSession(s, "bosssess", "boss", "super_admin", "")
 	self := func(token string) map[string]bool {
 		var list []map[string]interface{}
@@ -601,10 +604,10 @@ func TestLoginNamesKeepTheReplyFormat(t *testing.T) {
 	// An existing account named "x|y" (made by an older version) that was
 	// renamed from "x": its phone signs in through the former login, with
 	// no hint that could be misread.
-	s.users["a1:x|y"] = &UserAccount{Username: "x|y", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("xy-password-11"),
-		Devices:      []*DeviceKey{{ID: "d1", Hash: hashPassword("devkey-secret-1")}},
+	s.users["a1:x|y"] = &UserAccount{Username: "x|y", AgencyID: "a1", Role: "user", Password: tv("x|y", "xy-password-11"),
+		Devices:      []*DeviceKey{{ID: "d1", Verifiers: []*Verifier{tv("x", "devkey-secret-1")}}},
 		FormerLogins: []*FormerLogin{{Name: "x", AgencyID: "a1", Devices: []string{"d1"}}}}
-	ok, msg, _ := loginWith(t, s, sink, udp(8601), "x", "a1", "devkey-secret-1", 0)
+	ok, msg := loginWith(t, s, sink, udp(8601), "x", "a1", "devkey-secret-1")
 	if !ok || strings.Contains(msg, "login=") {
 		t.Fatalf("former login of a name with '|': %v %q", ok, msg)
 	}
@@ -659,9 +662,9 @@ func TestImportCaseRekeyKeepsGuests(t *testing.T) {
 
 	dst, dsink := migDest(t)
 	dst.agencies["a1"] = &Agency{ID: "a1", Name: "A1", MaxUsers: 100}
-	dst.users["a1:Alice"] = &UserAccount{Username: "Alice", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("x")}
+	dst.users["a1:Alice"] = &UserAccount{Username: "Alice", AgencyID: "a1", Role: "user", Password: verifierOn(dst, "Alice", "x")}
 	exp := time.Now().Add(time.Hour)
-	dst.users["a1:guest-g"] = &UserAccount{Username: "guest-g", AgencyID: "a1", Role: "user", PasswordHash: hashPassword("guest-pw-11"),
+	dst.users["a1:guest-g"] = &UserAccount{Username: "guest-g", AgencyID: "a1", Role: "user", Password: verifierOn(dst, "guest-g", "guest-pw-11"),
 		InvitedBy: "Alice", GuestExpiresAt: &exp, LastLogin: "x"}
 	importFile(t, dst, file, migrationOptions{CreateAgencies: true, Replace: true}, "")
 	if dst.users["a1:alice"] == nil || dst.users["a1:Alice"] != nil {
@@ -686,7 +689,7 @@ func TestOIDCLinkSurvivesRenameAndGroupChange(t *testing.T) {
 	h := s.webHandler()
 	s.webAdmins[":root"] = &WebAdmin{Username: "root", Role: "super_admin", PasswordHash: hashPassword("root-password-1")}
 	addTestSession(s, "rootsess", "root", "super_admin", "")
-	s.users["fire:jdoe"] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "admin", PasswordHash: hashPassword("x")}
+	s.users["fire:jdoe"] = &UserAccount{Username: "jdoe", AgencyID: "fire", Role: "admin", Password: tv("jdoe", "x")}
 	if sessionCookie(ssoLogin(t, s, f, "meshrelay-fire-admins")) == "" {
 		t.Fatal("control: first SSO sign-in")
 	}

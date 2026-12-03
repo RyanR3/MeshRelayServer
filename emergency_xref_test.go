@@ -308,7 +308,7 @@ func TestEmergencyEndsWhenAccountGoneTick(t *testing.T) {
 // signInAgain: the phone at addr signs in again (a new session) and JOINs.
 func signInAgain(t *testing.T, s *Server, sink *secSink, addr *net.UDPAddr, agency, name string, ch int) {
 	t.Helper()
-	if ok, msg, _ := loginWith(t, s, sink, addr, name, agency, name+"-password-123", 0); !ok {
+	if ok, msg := loginWith(t, s, sink, addr, name, agency, name+"-password-123"); !ok {
 		t.Fatalf("login %s: %s", name, msg)
 	}
 	join(s, addr, name, ch)

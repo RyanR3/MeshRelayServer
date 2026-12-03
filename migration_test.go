@@ -47,8 +47,9 @@ func migSource(t *testing.T) *migFixture {
 	s.users[userKey("a1", "medic")].Priority = PriorityCommand
 	secret := strings.Repeat("ab", 32)
 	s.users[userKey("a1", "engine7")] = &UserAccount{Username: "engine7", AgencyID: "a1", Role: "user",
-		PasswordHash: hashPassword("engine-password-7"),
-		Devices:      []*DeviceKey{{ID: "0011223344556677", Hash: hashPassword(secret), CreatedAt: time.Now().Format(time.RFC3339), EnrolledFrom: "198.51.100.4"}}}
+		Password: tv("engine7", "engine-password-7"),
+		Devices: []*DeviceKey{{ID: "0011223344556677", Verifiers: []*Verifier{tv("engine7", secret)},
+			CreatedAt: time.Now().Format(time.RFC3339), EnrolledFrom: "198.51.100.4"}}}
 	addUser(s, "a2", "chief", "chief-ptt-password")
 	s.users[userKey("a2", "chief")].Role = "admin"
 	future, past := time.Now().Add(24*time.Hour), time.Now().Add(-time.Hour)
@@ -67,6 +68,12 @@ func migSource(t *testing.T) *migFixture {
 func migDest(t *testing.T) (*Server, *secSink) {
 	t.Helper()
 	s, sink := newSecServer(t)
+	// Another server: its own identity key.
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setIdentity(k)
 	s.identityPath = filepath.Join(t.TempDir(), "server_identity.key")
 	os.WriteFile(s.identityPath, []byte(hex.EncodeToString(s.identityKey().Bytes())+"\n"), 0o600)
 	for id := range s.agencies {
@@ -190,29 +197,41 @@ func TestMigrationRoundTripWithIdentityKey(t *testing.T) {
 	}
 }
 
-// Without the identity key the accounts still work (both sign-ins); the
-// new server has its own key, which a phone that pinned the old one refuses
-// at the same address.
+// Without the identity key the imported accounts come over, but their
+// credentials are verifiers salted with the old server's key: they sign in
+// nowhere here, and the preview says how many (credentials.go). An old-format
+// file (version 1, the unsalted hashes) is converted with this server's key
+// and signs in.
 func TestMigrationWithoutIdentityKey(t *testing.T) {
 	src := migSource(t)
 	dst, sink := migDest(t)
 	before := dst.identityPublic()
-	res := importFile(t, dst, exportFile(t, src.s, "", false), allOn, userKey("", "admin"))
+	file := exportFile(t, src.s, "", false)
+	p, _, err := openExport(file, migPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst.mu.Lock()
+	plan, err := dst.planImportLocked(p, allOn, userKey("", "admin"), time.Now())
+	dst.mu.Unlock()
+	if err != nil || plan.Identity.StaleImported != 3 || plan.Identity.StaleHere != 0 {
+		t.Fatalf("preview: stale %d/%d, %v", plan.Identity.StaleImported, plan.Identity.StaleHere, err)
+	}
+	res := importFile(t, dst, file, allOn, userKey("", "admin"))
 	if res.IdentityReplaced || !bytes.Equal(dst.identityPublic(), before) {
 		t.Fatal("identity changed without being asked")
 	}
 	if bytes.Equal(dst.identityPublic(), src.s.identityPublic()) {
 		t.Fatal("test servers share a key")
 	}
-	if !login(t, dst, sink, udp(9711), "medic", "a1", "medic-password-1") {
-		t.Fatal("password sign-in failed")
+	if dst.users["a1:medic"] == nil || login(t, dst, sink, udp(9711), "medic", "a1", "medic-password-1") {
+		t.Fatal("a verifier made for another server key signed in")
 	}
-	ph := &secPhone{t: t, s: dst, sink: sink, addr: udp(9712)} // first contact with the new server
-	if st := ph.signIn("medic", "a1", "medic-password-1"); st != 1 {
-		t.Fatal("secure sign-in on the new key failed")
+	if got := dst.passwordState(dst.users["a1:medic"]); got != "reset needed" {
+		t.Fatalf("password state %q", got)
 	}
 	// Asking for the key when the file has none is refused.
-	p, _, _ := openExport(exportFile(t, src.s, "", false), migPass)
+	p, _, _ = openExport(exportFile(t, src.s, "", false), migPass)
 	o := allOn
 	o.UseIdentityKey = true
 	if _, _, err := dst.applyImport(p, o, "", "admin"); err == nil {
@@ -274,16 +293,18 @@ func TestMigrationSkipReplaceAndSessions(t *testing.T) {
 	src := migSource(t)
 	file := exportFile(t, src.s, "", false)
 	dst, sink := migDest(t)
+	// The same identity key on both (moved before): the verifiers work here.
+	dst.setIdentity(src.s.identityKey())
 	dst.agencies["a1"] = &Agency{ID: "a1", Name: "Here", MaxUsers: 5}
 	dst.ensureAgencyChannels("a1")
 	addUser(dst, "a1", "medic", "old-medic-password")
 	addUser(dst, "a1", "Engine7", "old-engine-password") // same account, other case
-	dst.users["a1:Engine7"].Devices = []*DeviceKey{{ID: "0011223344556677", Hash: hashPassword(src.devSecret)}}
+	dst.users["a1:Engine7"].Devices = []*DeviceKey{{ID: "0011223344556677", Verifiers: []*Verifier{verifierOn(dst, "Engine7", src.devSecret)}}}
 	dst.webAdmins[userKey("", "root")] = &WebAdmin{Username: "root", Role: "super_admin", PasswordHash: hashPassword("importer-pw")}
 
 	// Skip (default).
 	res := importFile(t, dst, file, allOn, userKey("", "root"))
-	if dst.users["a1:medic"].PasswordHash != hashPassword("old-medic-password") || dst.agencies["a1"].Name != "Here" {
+	if !pwIs(dst, dst.users["a1:medic"], "old-medic-password") || dst.agencies["a1"].Name != "Here" {
 		t.Fatal("skip mode changed an existing account or agency")
 	}
 	if res.Agencies != 1 || dst.agencies["a2"] == nil {
@@ -306,7 +327,7 @@ func TestMigrationSkipReplaceAndSessions(t *testing.T) {
 	o := allOn
 	o.Replace = true
 	res = importFile(t, dst, file, o, userKey("", "root"))
-	if dst.users["a1:medic"].PasswordHash != hashPassword("medic-password-1") {
+	if !pwIs(dst, dst.users["a1:medic"], "medic-password-1") {
 		t.Fatal("replace did not replace")
 	}
 	if dst.users["a1:Engine7"] != nil || dst.users["a1:engine7"] == nil {
@@ -372,13 +393,13 @@ func TestMigrationValidatesRecords(t *testing.T) {
 			{ID: "ok", Name: "Twice"},
 		},
 		Users: []*UserAccount{
-			{Username: "good", AgencyID: "ok", PasswordHash: hashPassword("p")},
-			{Username: "<script>", AgencyID: "ok", PasswordHash: hashPassword("p")},
+			{Username: "good", AgencyID: "ok", Password: tv("good", "p")},
+			{Username: "<script>", AgencyID: "ok", Password: tv("<script>", "p")},
 			{Username: "nohash", AgencyID: "ok", PasswordHash: "secret"},
-			{Username: "dev", AgencyID: "ok", PasswordHash: hashPassword("p"), Devices: []*DeviceKey{{ID: "zz", Hash: "x"}}},
-			{Username: "role", AgencyID: "ok", PasswordHash: hashPassword("p"), Role: "root"},
-			{Username: "orphan", AgencyID: "nowhere", PasswordHash: hashPassword("p")},
-			{Username: "GOOD", AgencyID: "ok", PasswordHash: hashPassword("p")},
+			{Username: "dev", AgencyID: "ok", Password: tv("dev", "p"), Devices: []*DeviceKey{{ID: "zz", Hash: "x"}}},
+			{Username: "role", AgencyID: "ok", Password: tv("role", "p"), Role: "root"},
+			{Username: "orphan", AgencyID: "nowhere", Password: tv("orphan", "p")},
+			{Username: "GOOD", AgencyID: "ok", Password: tv("GOOD", "p")},
 			nil,
 		},
 		WebAdmins: []*WebAdmin{

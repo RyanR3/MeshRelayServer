@@ -92,7 +92,7 @@ new QR code:
 
 - The old `(agency, name)` becomes a **former login** of the account, listing
   the device keys enrolled under it (`former_logins` in `users.json`).
-- A sign-in (secure or the older challenge-response) under a former login is
+- A sign-in under a former login is
   accepted **only with one of those device keys**. Never with the password,
   never with a QR token, never for another account. (A stolen password plus
   an old name gets nothing; a device key is a 256-bit random secret only that
@@ -157,7 +157,8 @@ dashboard with the new name.
 ### Telling the phone its new name (server half only)
 
 A successful sign-in through a former login (or with a stale agency after a
-move) ends its reply message (not for a name that contains `|` or `=`) with:
+move) ends its reply message (not for a name that contains `|` or `=`), when
+the server holds a verifier of that device key for the current name, with:
 
 ```
 Authenticated[|domain=<d>]|login=<current name>|agency=<current agency id>
@@ -170,6 +171,21 @@ place of its old name and agency (the device key is unchanged, but the secure
 protocol's cached verifier must be derived again for the new name). Once a
 device key signs in with the current name and agency, the server drops it from
 the former login by itself, and the old name is freed when no phone needs it.
+
+The server stores verifiers, not the keys (docs/CREDENTIALS.md), and a
+verifier is salted with the login name, so it can only make one for a name
+while it still has the credential. It has verifiers for the names a key had
+when the server first converted its credentials (the current name and every
+former login listing the key), and for the name a QR enrolled it under. After
+a later rename the key has none for the new name: it keeps signing in under
+its old name, and the hint is not sent (an app that followed it would be
+refused). A rename back to a former name works again with the old verifiers.
+
+The **phone password** is salted with the name the same way. After a rename
+it does not sign in under the new name: the Edit reply warns, the Users list
+marks the account "Set a new password", and setting one (in the same edit or
+later) makes it work. Phones enrolled by QR code are not affected. The
+dashboard password (bcrypt) is not tied to the name.
 
 ## Disabled accounts
 
@@ -190,8 +206,8 @@ the former login by itself, and the old name is freed when no phone needs it.
   contact your administrator" through the existing session-ended notice, so
   current apps show it and stop retrying); every dashboard and /command session;
   the account's unused QR codes. A new QR is refused while disabled.
-- No sign-in path accepts a disabled account: secure sign-in, the older
-  challenge-response, device keys, QR tokens, former logins, guest event
+- No sign-in path accepts a disabled account: the (secure) phone sign-in,
+  device keys, QR tokens, former logins, guest event
   logins, dashboard password login, existing dashboard sessions, and single
   sign-on (a provider login is refused when the MeshRelay account with the same
   agency and name is disabled, or when ANY SSO login of that person, by the

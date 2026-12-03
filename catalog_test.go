@@ -92,7 +92,7 @@ func catalogServer(t *testing.T) (*Server, *secSink, map[string]*net.UDPAddr) {
 		}
 		a := &net.UDPAddr{IP: net.IPv4(10, 0, 2, byte(port-7300)), Port: port}
 		port++
-		loginWith(t, s, sink, a, w.name, w.agency, w.name+"-password-123", 0)
+		loginWith(t, s, sink, a, w.name, w.agency, w.name+"-password-123")
 		join(s, a, w.name, 0)
 		s.handleHeartbeat(&HeartbeatPacket{Username: w.name, Flags: HeartbeatFlagCatalog}, a)
 		addrs[w.name] = a
@@ -229,13 +229,8 @@ func TestCatalogPagingSearchAndIDs(t *testing.T) {
 			t.Fatal("pages not in (area, name, id) order")
 		}
 	}
-	// A small request on a non-secure link gets an answer no larger.
-	r := fetchCatalog(t, s, sink, addrs["bob"], "bob", CatalogRequest{Limit: 50, WireLen: 120})
-	if b := SerializeCatalogResponse(r); len(b) > 120 {
-		t.Fatalf("a 120-byte request got %d bytes", len(b))
-	}
 	// Search: area, case-insensitive.
-	r = fetchCatalog(t, s, sink, addrs["bob"], "bob", CatalogRequest{Search: "COUNTY 05", Limit: 50})
+	r := fetchCatalog(t, s, sink, addrs["bob"], "bob", CatalogRequest{Search: "COUNTY 05", Limit: 50})
 	if r.Total == 0 || r.Total > 30 {
 		t.Fatalf("search total %d", r.Total)
 	}

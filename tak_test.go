@@ -231,7 +231,8 @@ func TestTakConnectorEndToEnd(t *testing.T) {
 
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
 	streamPort := f.stream.Addr().(*net.TCPAddr).Port
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", StreamPort: streamPort, EnrollPort: enrollPort,
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		StreamPort: streamPort, EnrollPort: enrollPort,
 		Username: "dispatch", Callsign: "MeshRelay Dispatch", UID: "MeshRelay-Dispatch-ag-test", Enabled: true}
 
 	if err := takEnroll(&cfg, "wrong"); err == nil || !strings.Contains(err.Error(), "rejected") {
@@ -305,7 +306,8 @@ func TestTakRejectsServerFromAnotherCA(t *testing.T) {
 	f := startFakeTAK(t)
 	other := startFakeTAK(t) // enrolled with f, but connect to `other`
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", EnrollPort: enrollPort, Username: "dispatch", UID: "u"}
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		EnrollPort: enrollPort, Username: "dispatch", UID: "u"}
 	if err := takEnroll(&cfg, "secret"); err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +324,8 @@ func TestTakGroupsListAndApply(t *testing.T) {
 	s.agencies = map[string]*Agency{"ag": {ID: "ag"}}
 	f := startFakeTAK(t)
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
 		EnrollPort: enrollPort, APIPort: f.api.Addr().(*net.TCPAddr).Port, Username: "dispatch",
 		Callsign: "MeshRelay Dispatch", UID: "MeshRelay-Dispatch-ag-test", Enabled: true}
 	if err := takEnroll(&cfg, "secret"); err != nil {
@@ -378,7 +381,8 @@ func TestTakGroupsListAndApply(t *testing.T) {
 func TestTakEnrollmentIsPinnedAndNotInternal(t *testing.T) {
 	f := startFakeTAK(t)
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", EnrollPort: enrollPort, Username: "dispatch"}
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		EnrollPort: enrollPort, Username: "dispatch"}
 
 	info, trusted, err := takProbeCert("127.0.0.1", enrollPort, true)
 	if err != nil || trusted || len(info.Fingerprint) != 64 {

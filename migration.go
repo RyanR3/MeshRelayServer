@@ -8,21 +8,27 @@ package main
 // Export (super admin): the accounts of every agency or of one, in one file,
 // encrypted with a passphrase the admin types:
 //   - the agencies (their settings),
-//   - the phone accounts of users.json, with their password hash and phone
-//     (device) keys,
+//   - the phone accounts of users.json, with the verifiers of their password
+//     and phone (device) keys,
 //   - the dashboard accounts of web_admins.json (a separate password store,
 //     kept separate on import),
 //   - optionally the server's identity key.
 //
-// What still works after the move. Nothing stored is tied to this server:
-//   - The password hash and device keys are plain SHA-256 values. They sign in
-//     with the older challenge sign-in on any server.
-//   - The secure sign-in's verifier is derived on demand from the same hash and
-//     the server's public key (secure.go), so it works on the new server as
-//     well, whatever its identity key.
+// What still works after the move:
+//   - Phone credentials are stored as sign-in verifiers (credentials.go),
+//     salted with the server's identity key and the login name. They work on
+//     the new server only when it has the same identity key: export with the
+//     key and import it ("use the file's identity key"). Otherwise the
+//     imported accounts need a new password or QR code (the preview says how
+//     many), and a server whose key is replaced by the file's makes its own
+//     accounts' credentials useless the same way (the preview counts those
+//     too).
+//   - Files from servers before the verifiers (format version 1) carry the
+//     old password hashes; they are converted on import, with the identity
+//     key the server will have, and work either way.
 //   - Dashboard hashes are bcrypt and work as they are.
-// What can stop a phone is the server key it pinned (from the QR or its first
-// secure sign-in), keyed by the server address it uses:
+// What can also stop a phone is the server key it pinned (from the QR or its
+// first secure sign-in), keyed by the server address it uses:
 //   - A phone that keeps using the same address refuses a server with a
 //     different key ("server key changed").
 //   - Exporting with the identity key and importing it gives the new server
@@ -72,8 +78,10 @@ import (
 )
 
 const (
-	exportFormat  = "meshrelay-user-export"
-	exportVersion = 1
+	exportFormat = "meshrelay-user-export"
+	// 2: phone credentials as verifiers (credentials.go); 1 (read only):
+	// the old unsalted password hashes, converted on import.
+	exportVersion = 2
 	exportCipher  = "AES-256-GCM"
 
 	migrationMaxFile   = 32 << 20 // bytes of upload accepted
@@ -233,7 +241,7 @@ func sealExport(p *exportPayload, passphrase string) ([]byte, error) {
 	}
 	env := exportEnvelope{
 		Format:        exportFormat,
-		Version:       exportVersion,
+		Version:       p.FormatVersion,
 		ServerVersion: p.ServerVersion,
 		CreatedAt:     p.ExportedAt,
 		KDF:           exportKDF{Name: "scrypt", N: exportScryptN, R: exportScryptR, P: exportScryptP, Salt: base64.StdEncoding.EncodeToString(salt)},
@@ -441,6 +449,9 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	if u.PasswordHash != "" && !hex64Pattern.MatchString(u.PasswordHash) {
 		return nil, errors.New("password hash is not valid")
 	}
+	if u.Password != nil && !validVerifier(u.Password) {
+		return nil, errors.New("password verifier is not valid")
+	}
 	if u.Priority < 0 || u.Priority > PriorityMonitor {
 		return nil, errors.New("priority is out of range")
 	}
@@ -466,11 +477,18 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	cp.Devices = nil
 	seen := map[string]bool{}
 	for _, d := range u.Devices {
-		if d == nil || !deviceIDRe.MatchString(d.ID) || !hex64Pattern.MatchString(d.Hash) || seen[d.ID] {
+		if d == nil || !deviceIDRe.MatchString(d.ID) || seen[d.ID] || len(d.Verifiers) > 2*maxFormerLogins+2 ||
+			(d.Hash != "" && !hex64Pattern.MatchString(d.Hash)) || (d.Hash == "" && len(d.Verifiers) == 0) {
 			return nil, errors.New("a phone key is not valid")
+		}
+		for _, v := range d.Verifiers {
+			if !validVerifier(v) {
+				return nil, errors.New("a phone key is not valid")
+			}
 		}
 		seen[d.ID] = true
 		dc := *d
+		dc.Verifiers = append([]*Verifier(nil), d.Verifiers...)
 		if !validTime(dc.CreatedAt) {
 			dc.CreatedAt = ""
 		}
@@ -482,7 +500,7 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 		}
 		cp.Devices = append(cp.Devices, &dc)
 	}
-	if u.PasswordHash == "" && len(cp.Devices) == 0 {
+	if u.PasswordHash == "" && u.Password == nil && len(cp.Devices) == 0 {
 		return nil, errors.New("the account has no password and no phone key")
 	}
 	// Identity (identity.go).
@@ -545,7 +563,8 @@ func checkImportWebAdmin(w *WebAdmin) (*WebAdmin, error) {
 	}
 	switch {
 	case w.PasswordHash == "" && w.SSO:
-	case bcryptPattern.MatchString(w.PasswordHash), hex64Pattern.MatchString(w.PasswordHash):
+	case bcryptPattern.MatchString(w.PasswordHash), hex64Pattern.MatchString(w.PasswordHash),
+		strings.HasPrefix(w.PasswordHash, wrappedHashPrefix) && bcryptPattern.MatchString(w.PasswordHash[len(wrappedHashPrefix):]):
 	default:
 		return nil, errors.New("password hash is not valid")
 	}
@@ -608,6 +627,11 @@ type migrationPlan struct {
 		Current     string `json:"current"`
 		Replace     bool   `json:"replace"`
 		Same        bool   `json:"same"`
+		// Phone accounts whose credentials would sign in nowhere after the
+		// import: imported ones made for another server key, and (when the
+		// key is replaced) this server's own that the import keeps.
+		StaleImported int `json:"stale_imported"`
+		StaleHere     int `json:"stale_here"`
 	} `json:"identity"`
 	identity *ecdh.PrivateKey
 }
@@ -929,7 +953,134 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 	} else if opt.UseIdentityKey {
 		return nil, errors.New("this file does not include a server identity key")
 	}
+	// Credentials that would sign in nowhere (credentials.go).
+	tag := s.identityTag()
+	if plan.identity != nil {
+		tag = serverKeyTag(plan.identity.PublicKey().Bytes())
+	}
+	replaced := map[string]bool{}
+	for _, it := range plan.Items {
+		if it.Kind != "user" || (it.Action != "new" && it.Action != "replace") || it.user == nil {
+			continue
+		}
+		if it.oldKey != "" {
+			replaced[it.oldKey] = true
+		}
+		if credentialsStale(it.user, tag) {
+			plan.Identity.StaleImported++
+		}
+	}
+	if plan.identity != nil {
+		for k, u := range s.users {
+			if !replaced[k] && !credentialsStale(u, s.identityTag()) && credentialsStale(u, tag) {
+				plan.Identity.StaleHere++
+			}
+		}
+	}
 	return plan, nil
+}
+
+// credentialsStale: the account has a password or phone key, and none of
+// them can sign in on a server whose identity key has tag. An old-format
+// value (converted on import) is not stale.
+func credentialsStale(u *UserAccount, tag string) bool {
+	if u.PasswordHash != "" {
+		return false
+	}
+	has := u.Password != nil
+	if u.Password != nil && u.Password.Server == tag {
+		return false
+	}
+	for _, d := range u.Devices {
+		if d.Hash != "" {
+			return false
+		}
+		for _, v := range d.Verifiers {
+			has = true
+			if v.Server == tag {
+				return false
+			}
+		}
+	}
+	return has
+}
+
+// convertImportCredentials turns the old-format password hashes in an
+// import file into verifiers, salted with the identity key the server will
+// have after the import (the file's when it is to be used, else this
+// server's), and wraps old dashboard hashes.
+func (s *Server) convertImportCredentials(p *exportPayload, opt migrationOptions) error {
+	// Old unsalted dashboard hashes: wrapped in bcrypt (server.go).
+	for _, w := range p.WebAdmins {
+		if w != nil && !w.SSO && hex64Pattern.MatchString(w.PasswordHash) {
+			if h, err := wrapLegacyHash(w.PasswordHash); err == nil {
+				w.PasswordHash = h
+			}
+		}
+	}
+	n := 0
+	for _, u := range p.Users {
+		if u != nil {
+			n += legacyCredCount(u)
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	pub := s.identityPublic()
+	if opt.UseIdentityKey && p.IdentityKey != "" {
+		raw, err := hex.DecodeString(p.IdentityKey)
+		if err != nil || len(raw) != 32 {
+			return errors.New("the identity key in the file is not valid")
+		}
+		k, err := ecdh.X25519().NewPrivateKey(raw)
+		zero(raw)
+		if err != nil {
+			return errors.New("the identity key in the file is not valid")
+		}
+		pub = k.PublicKey().Bytes()
+	}
+	if pub == nil {
+		return errNoIdentity
+	}
+	var users []*UserAccount
+	for _, u := range p.Users {
+		if u == nil || (u.PasswordHash != "" && !hex64Pattern.MatchString(u.PasswordHash)) {
+			continue // refused as not valid by the plan
+		}
+		bad := false
+		for _, d := range u.Devices {
+			if d == nil || (d.Hash != "" && !hex64Pattern.MatchString(d.Hash)) {
+				bad = true
+			}
+		}
+		if !bad {
+			users = append(users, u)
+		}
+	}
+	convertCredentials(users, pub)
+	return nil
+}
+
+// sameVerifier: a and b are the same credential for the same name and key.
+func sameVerifier(a, b *Verifier) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// sameVerifiers: the two lists hold the same verifiers.
+func sameVerifiers(a, b []*Verifier) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameVerifier(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkImportKeepsAdminsLocked refuses a plan after which the importer's
@@ -1007,6 +1158,13 @@ func backupForImport(path, stamp string) (string, error) {
 // new file fails every file is put back and nothing changes in memory.
 func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, by string) (*migrationResult, *migrationPlan, error) {
 	now := time.Now()
+	// A file of the old format carries the unsalted password hashes: they
+	// become verifiers now, before the lock (slow), salted with the identity
+	// key this server will have (credentials.go). The file's records are
+	// this request's own copies.
+	if err := s.convertImportCredentials(p, opt); err != nil {
+		return nil, nil, err
+	}
 	s.mu.Lock()
 	plan, err := s.planImportLocked(p, opt, importer, now)
 	if err != nil {
@@ -1164,14 +1322,14 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 		old, nu := r.old, r.new
 		kicks = append(kicks, s.takeSessionsLocked(r.oldKey, func(cred string) bool {
 			if cred == credPassword {
-				return old.PasswordHash != nu.PasswordHash
+				return !sameVerifier(old.Password, nu.Password)
 			}
 			if id, ok := strings.CutPrefix(cred, "dev:"); ok {
 				for _, d := range nu.Devices {
 					if d.ID == id {
 						for _, od := range old.Devices {
 							if od.ID == id {
-								return od.Hash != d.Hash
+								return !sameVerifiers(od.Verifiers, d.Verifiers)
 							}
 						}
 						return true

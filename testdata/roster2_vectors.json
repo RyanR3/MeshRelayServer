@@ -1,0 +1,588 @@
+{
+  "spec": "docs/ROSTER.md (roster v2, version 1)",
+  "notes": [
+    "hex is the PLAINTEXT packet (0x47 or 0x48 and its body); on the wire it travels inside the secure session (0x44).",
+    "decoded is absent for a packet the receiver must ignore; expect says what the receiver does.",
+    "names inside decoded keep their order on the wire; a client's roster is a set.",
+    "Pages of one FULL are produced by the server's own serializer (roster2FullPages), each at most 1100 bytes."
+  ],
+  "vectors": [
+    {
+      "name": "full_empty",
+      "direction": "server-\u003eclient",
+      "hex": "47010000000001000000010000",
+      "decoded": {
+        "ver": 1,
+        "kind": "full",
+        "gen": 1,
+        "page_index": 0,
+        "page_count": 1
+      },
+      "client_state": {
+        "generation": 0,
+        "names": null
+      },
+      "expect": "complete (1 of 1 pages): replace roster with the empty set, generation = 1",
+      "result_generation": 1
+    },
+    {
+      "name": "full_single_page",
+      "direction": "server-\u003eclient",
+      "hex": "470100000000050000000100030005616c7068610005627261766f0015636861726c69652028506172746e657220454d5329",
+      "decoded": {
+        "ver": 1,
+        "kind": "full",
+        "gen": 5,
+        "page_index": 0,
+        "page_count": 1,
+        "names": [
+          "alpha",
+          "bravo",
+          "charlie (Partner EMS)"
+        ]
+      },
+      "client_state": {
+        "generation": 3,
+        "names": [
+          "alpha",
+          "zulu"
+        ]
+      },
+      "expect": "complete: replace roster (any FULL is authoritative, even with a generation the client has not seen), generation = 5",
+      "result_names": [
+        "alpha",
+        "bravo",
+        "charlie (Partner EMS)"
+      ],
+      "result_generation": 5
+    },
+    {
+      "name": "full_3pages_page1",
+      "direction": "server-\u003eclient",
+      "hex": "4701000000000700000003001a0027756e69742d30303120284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303220284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303320284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303420284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303520284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303620284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303720284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303820284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30303920284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313020284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313120284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313220284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313320284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313420284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313520284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313620284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313720284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313820284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30313920284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323020284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323120284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323220284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323320284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323420284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323520284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323620284578616d706c6520436f756e7479204669726520446973747269637429",
+      "decoded": {
+        "ver": 1,
+        "kind": "full",
+        "gen": 7,
+        "page_index": 0,
+        "page_count": 3,
+        "names": [
+          "unit-001 (Example County Fire District)",
+          "unit-002 (Example County Fire District)",
+          "unit-003 (Example County Fire District)",
+          "unit-004 (Example County Fire District)",
+          "unit-005 (Example County Fire District)",
+          "unit-006 (Example County Fire District)",
+          "unit-007 (Example County Fire District)",
+          "unit-008 (Example County Fire District)",
+          "unit-009 (Example County Fire District)",
+          "unit-010 (Example County Fire District)",
+          "unit-011 (Example County Fire District)",
+          "unit-012 (Example County Fire District)",
+          "unit-013 (Example County Fire District)",
+          "unit-014 (Example County Fire District)",
+          "unit-015 (Example County Fire District)",
+          "unit-016 (Example County Fire District)",
+          "unit-017 (Example County Fire District)",
+          "unit-018 (Example County Fire District)",
+          "unit-019 (Example County Fire District)",
+          "unit-020 (Example County Fire District)",
+          "unit-021 (Example County Fire District)",
+          "unit-022 (Example County Fire District)",
+          "unit-023 (Example County Fire District)",
+          "unit-024 (Example County Fire District)",
+          "unit-025 (Example County Fire District)",
+          "unit-026 (Example County Fire District)"
+        ]
+      },
+      "client_state": {
+        "generation": 5,
+        "names": [
+          "alpha"
+        ]
+      },
+      "expect": "page 1 of 3 of generation 7: collect; nothing changes until all 3 pages are in"
+    },
+    {
+      "name": "full_3pages_page2",
+      "direction": "server-\u003eclient",
+      "hex": "4701000000000700010003001a0027756e69742d30323720284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323820284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30323920284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333020284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333120284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333220284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333320284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333420284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333520284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333620284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333720284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333820284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30333920284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343020284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343120284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343220284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343320284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343420284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343520284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343620284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343720284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343820284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30343920284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353020284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353120284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353220284578616d706c6520436f756e7479204669726520446973747269637429",
+      "decoded": {
+        "ver": 1,
+        "kind": "full",
+        "gen": 7,
+        "page_index": 1,
+        "page_count": 3,
+        "names": [
+          "unit-027 (Example County Fire District)",
+          "unit-028 (Example County Fire District)",
+          "unit-029 (Example County Fire District)",
+          "unit-030 (Example County Fire District)",
+          "unit-031 (Example County Fire District)",
+          "unit-032 (Example County Fire District)",
+          "unit-033 (Example County Fire District)",
+          "unit-034 (Example County Fire District)",
+          "unit-035 (Example County Fire District)",
+          "unit-036 (Example County Fire District)",
+          "unit-037 (Example County Fire District)",
+          "unit-038 (Example County Fire District)",
+          "unit-039 (Example County Fire District)",
+          "unit-040 (Example County Fire District)",
+          "unit-041 (Example County Fire District)",
+          "unit-042 (Example County Fire District)",
+          "unit-043 (Example County Fire District)",
+          "unit-044 (Example County Fire District)",
+          "unit-045 (Example County Fire District)",
+          "unit-046 (Example County Fire District)",
+          "unit-047 (Example County Fire District)",
+          "unit-048 (Example County Fire District)",
+          "unit-049 (Example County Fire District)",
+          "unit-050 (Example County Fire District)",
+          "unit-051 (Example County Fire District)",
+          "unit-052 (Example County Fire District)"
+        ]
+      },
+      "client_state": {
+        "generation": 5,
+        "names": [
+          "alpha"
+        ]
+      },
+      "expect": "page 2 of 3 of generation 7: collect; nothing changes until all 3 pages are in"
+    },
+    {
+      "name": "full_3pages_page3",
+      "direction": "server-\u003eclient",
+      "hex": "470100000000070002000300080027756e69742d30353320284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353420284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353520284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353620284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353720284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353820284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30353920284578616d706c6520436f756e74792046697265204469737472696374290027756e69742d30363020284578616d706c6520436f756e7479204669726520446973747269637429",
+      "decoded": {
+        "ver": 1,
+        "kind": "full",
+        "gen": 7,
+        "page_index": 2,
+        "page_count": 3,
+        "names": [
+          "unit-053 (Example County Fire District)",
+          "unit-054 (Example County Fire District)",
+          "unit-055 (Example County Fire District)",
+          "unit-056 (Example County Fire District)",
+          "unit-057 (Example County Fire District)",
+          "unit-058 (Example County Fire District)",
+          "unit-059 (Example County Fire District)",
+          "unit-060 (Example County Fire District)"
+        ]
+      },
+      "client_state": {
+        "generation": 5,
+        "names": [
+          "alpha"
+        ]
+      },
+      "expect": "last page of generation 7 (pages 1 and 2 already collected): replace roster with the union of the 3 pages (60 names), generation = 7",
+      "result_names": [
+        "unit-001 (Example County Fire District)",
+        "unit-002 (Example County Fire District)",
+        "unit-003 (Example County Fire District)",
+        "unit-004 (Example County Fire District)",
+        "unit-005 (Example County Fire District)",
+        "unit-006 (Example County Fire District)",
+        "unit-007 (Example County Fire District)",
+        "unit-008 (Example County Fire District)",
+        "unit-009 (Example County Fire District)",
+        "unit-010 (Example County Fire District)",
+        "unit-011 (Example County Fire District)",
+        "unit-012 (Example County Fire District)",
+        "unit-013 (Example County Fire District)",
+        "unit-014 (Example County Fire District)",
+        "unit-015 (Example County Fire District)",
+        "unit-016 (Example County Fire District)",
+        "unit-017 (Example County Fire District)",
+        "unit-018 (Example County Fire District)",
+        "unit-019 (Example County Fire District)",
+        "unit-020 (Example County Fire District)",
+        "unit-021 (Example County Fire District)",
+        "unit-022 (Example County Fire District)",
+        "unit-023 (Example County Fire District)",
+        "unit-024 (Example County Fire District)",
+        "unit-025 (Example County Fire District)",
+        "unit-026 (Example County Fire District)",
+        "unit-027 (Example County Fire District)",
+        "unit-028 (Example County Fire District)",
+        "unit-029 (Example County Fire District)",
+        "unit-030 (Example County Fire District)",
+        "unit-031 (Example County Fire District)",
+        "unit-032 (Example County Fire District)",
+        "unit-033 (Example County Fire District)",
+        "unit-034 (Example County Fire District)",
+        "unit-035 (Example County Fire District)",
+        "unit-036 (Example County Fire District)",
+        "unit-037 (Example County Fire District)",
+        "unit-038 (Example County Fire District)",
+        "unit-039 (Example County Fire District)",
+        "unit-040 (Example County Fire District)",
+        "unit-041 (Example County Fire District)",
+        "unit-042 (Example County Fire District)",
+        "unit-043 (Example County Fire District)",
+        "unit-044 (Example County Fire District)",
+        "unit-045 (Example County Fire District)",
+        "unit-046 (Example County Fire District)",
+        "unit-047 (Example County Fire District)",
+        "unit-048 (Example County Fire District)",
+        "unit-049 (Example County Fire District)",
+        "unit-050 (Example County Fire District)",
+        "unit-051 (Example County Fire District)",
+        "unit-052 (Example County Fire District)",
+        "unit-053 (Example County Fire District)",
+        "unit-054 (Example County Fire District)",
+        "unit-055 (Example County Fire District)",
+        "unit-056 (Example County Fire District)",
+        "unit-057 (Example County Fire District)",
+        "unit-058 (Example County Fire District)",
+        "unit-059 (Example County Fire District)",
+        "unit-060 (Example County Fire District)"
+      ],
+      "result_generation": 7
+    },
+    {
+      "name": "delta_add_remove",
+      "direction": "server-\u003eclient",
+      "hex": "47010100000008000000070001000564656c746100010005627261766f",
+      "decoded": {
+        "ver": 1,
+        "kind": "delta",
+        "gen": 8,
+        "base_gen": 7,
+        "add": [
+          "delta"
+        ],
+        "remove": [
+          "bravo"
+        ]
+      },
+      "client_state": {
+        "generation": 7,
+        "names": [
+          "alpha",
+          "bravo",
+          "charlie"
+        ]
+      },
+      "expect": "generation 7 == base_gen: add delta, remove bravo, generation = 8",
+      "result_names": [
+        "alpha",
+        "charlie",
+        "delta"
+      ],
+      "result_generation": 8
+    },
+    {
+      "name": "delta_coalesced_gen_jump",
+      "direction": "server-\u003eclient",
+      "hex": "4701010000000c00000008000200046563686f0015666f7874726f742028506172746e657220454d532900010005616c706861",
+      "decoded": {
+        "ver": 1,
+        "kind": "delta",
+        "gen": 12,
+        "base_gen": 8,
+        "add": [
+          "echo",
+          "foxtrot (Partner EMS)"
+        ],
+        "remove": [
+          "alpha"
+        ]
+      },
+      "client_state": {
+        "generation": 8,
+        "names": [
+          "alpha",
+          "charlie",
+          "delta"
+        ]
+      },
+      "expect": "base_gen 8 == generation: apply; generation = 12 (several changes merged)",
+      "result_names": [
+        "charlie",
+        "delta",
+        "echo",
+        "foxtrot (Partner EMS)"
+      ],
+      "result_generation": 12
+    },
+    {
+      "name": "delta_base_mismatch",
+      "direction": "server-\u003eclient",
+      "hex": "4701010000000d0000000c00010004676f6c660000",
+      "decoded": {
+        "ver": 1,
+        "kind": "delta",
+        "gen": 13,
+        "base_gen": 12,
+        "add": [
+          "golf"
+        ]
+      },
+      "client_state": {
+        "generation": 10,
+        "names": [
+          "alpha"
+        ]
+      },
+      "expect": "generation 10 != base_gen 12: ignore the delta (roster unchanged) and send a request (0x48 with have_gen 10)"
+    },
+    {
+      "name": "delta_without_roster",
+      "direction": "server-\u003eclient",
+      "hex": "4701010000000d0000000c00010004676f6c660000",
+      "decoded": {
+        "ver": 1,
+        "kind": "delta",
+        "gen": 13,
+        "base_gen": 12,
+        "add": [
+          "golf"
+        ]
+      },
+      "client_state": {
+        "generation": 0,
+        "names": null
+      },
+      "expect": "no roster yet: ignore the delta and send a request (0x48 with have_gen 0)"
+    },
+    {
+      "name": "delta_empty",
+      "direction": "server-\u003eclient",
+      "hex": "4701010000000e0000000d00000000",
+      "decoded": {
+        "ver": 1,
+        "kind": "delta",
+        "gen": 14,
+        "base_gen": 13
+      },
+      "client_state": {
+        "generation": 13,
+        "names": [
+          "alpha"
+        ]
+      },
+      "expect": "base_gen 13 == generation: nothing added or removed, generation = 14",
+      "result_names": [
+        "alpha"
+      ],
+      "result_generation": 14
+    },
+    {
+      "name": "digest_match",
+      "direction": "server-\u003eclient",
+      "hex": "4701020000000c0003",
+      "decoded": {
+        "ver": 1,
+        "kind": "digest",
+        "gen": 12,
+        "count": 3
+      },
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "generation 12 and 3 names match: do nothing"
+    },
+    {
+      "name": "digest_count_mismatch",
+      "direction": "server-\u003eclient",
+      "hex": "4701020000000c0004",
+      "decoded": {
+        "ver": 1,
+        "kind": "digest",
+        "gen": 12,
+        "count": 4
+      },
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "count 4 != 3 names: send a request (have_gen 12)"
+    },
+    {
+      "name": "digest_gen_mismatch",
+      "direction": "server-\u003eclient",
+      "hex": "4701020000000f0003",
+      "decoded": {
+        "ver": 1,
+        "kind": "digest",
+        "gen": 15,
+        "count": 3
+      },
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "generation 15 != 12: send a request (have_gen 12)"
+    },
+    {
+      "name": "request_have_0",
+      "direction": "client-\u003eserver",
+      "hex": "480100000000",
+      "decoded": {
+        "ver": 1,
+        "kind": "request",
+        "have_gen": 0
+      },
+      "expect": "server answers with the FULL pages of the current generation, at most once per 5 s per client (a request inside the window is answered when it ends)"
+    },
+    {
+      "name": "request_have_12",
+      "direction": "client-\u003eserver",
+      "hex": "48010000000c",
+      "decoded": {
+        "ver": 1,
+        "kind": "request",
+        "have_gen": 12
+      },
+      "expect": "server answers with the FULL pages of the current generation, at most once per 5 s per client (a request inside the window is answered when it ends)"
+    },
+    {
+      "name": "request_unknown_version",
+      "direction": "client-\u003eserver",
+      "hex": "480200000000",
+      "expect": "server ignores a request whose version is not 1"
+    },
+    {
+      "name": "unknown_kind",
+      "direction": "server-\u003eclient",
+      "hex": "4701070000000c0003",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "kind 7 is unknown: ignore (no request)"
+    },
+    {
+      "name": "unknown_version",
+      "direction": "server-\u003eclient",
+      "hex": "4702010000000d0000000c00010004676f6c660000",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "version 2: ignore the whole packet (no request)"
+    },
+    {
+      "name": "too_short",
+      "direction": "server-\u003eclient",
+      "hex": "470100",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "shorter than the 7-byte header: ignore"
+    },
+    {
+      "name": "truncated_full",
+      "direction": "server-\u003eclient",
+      "hex": "470100000000140000000100020005616c70686100056272",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "FULL cut inside a name: ignore the page"
+    },
+    {
+      "name": "full_count_exceeds_bytes",
+      "direction": "server-\u003eclient",
+      "hex": "470100000000140000000100050005616c706861",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "n = 5 but the bytes hold 1 name: ignore the page"
+    },
+    {
+      "name": "full_page_index_out_of_range",
+      "direction": "server-\u003eclient",
+      "hex": "470100000000140001000100010005616c706861",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "pageIndex \u003e= pageCount: ignore the page"
+    },
+    {
+      "name": "full_page_count_zero",
+      "direction": "server-\u003eclient",
+      "hex": "470100000000140000000000010005616c706861",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "pageCount 0: ignore the page"
+    },
+    {
+      "name": "truncated_delta",
+      "direction": "server-\u003eclient",
+      "hex": "4701010000000d0000000c00010004676f6c66",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "DELTA without its nRemove field: ignore (and, as for any delta the client cannot apply, send a request)"
+    },
+    {
+      "name": "truncated_digest",
+      "direction": "server-\u003eclient",
+      "hex": "4701020000000c00",
+      "client_state": {
+        "generation": 12,
+        "names": [
+          "charlie",
+          "delta",
+          "echo"
+        ]
+      },
+      "expect": "DIGEST without its full count: ignore"
+    }
+  ]
+}

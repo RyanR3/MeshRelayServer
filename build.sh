@@ -26,19 +26,25 @@ echo ""
 echo "Downloading dependencies..."
 go mod download
 
+# Release builds are reproducible: no local paths (-trimpath), no VCS stamp
+# (-buildvcs=false: a release must not depend on the checkout's state), and
+# no cgo for the Linux targets, so the same tag and Go version give the same
+# SHA-256 anywhere (docs/RELEASE_SIGNING.md).
+BUILD_FLAGS=(-trimpath -buildvcs=false -ldflags "-X main.Version=${VERSION}")
+
 echo ""
 echo "Building server (macOS)..."
-go build -ldflags "-X main.Version=${VERSION}" -o ptt-server
+go build "${BUILD_FLAGS[@]}" -o ptt-server
 
 echo ""
 echo "Building server (Linux amd64)..."
-GOOS=linux GOARCH=amd64 go build -ldflags "-X main.Version=${VERSION}" -o ptt-server-linux
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build "${BUILD_FLAGS[@]}" -o ptt-server-linux
 
 echo ""
 echo "Building server (Linux arm64)..."
 # Raspberry Pi deployments are aarch64. Releases have always shipped this
 # artifact; it just used to be built by hand.
-GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=${VERSION}" -o ptt-server-linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build "${BUILD_FLAGS[@]}" -o ptt-server-linux-arm64
 
 if [ $? -eq 0 ]; then
     echo ""

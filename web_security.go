@@ -239,6 +239,7 @@ var apiRolePolicy = map[string]int{
 	"PUT /api/my-agency/dir-channels/{id}":           allowAdmins,
 	"DELETE /api/my-agency/dir-channels/{id}":        allowAdmins,
 	"PUT /api/my-agency/dir-channels/{id}/transmit":  allowAdmins,
+	"PUT /api/my-agency/dir-channels/{id}/radio":     allowAdmins, // lmr_shared_link.go: the channel's owner agency, with a bridge it owns
 	"PUT /api/my-agency/dir-channels/{id}/map":       allowAdmins, // dir_markers.go: owner only
 	"POST /api/my-agency/dir-channels/map-bulk":      allowAdmins, // every line owner-checked
 	"POST /api/my-agency/dir-channels/{id}/share":    allowAdmins,
@@ -313,33 +314,7 @@ func (s *Server) rolePolicyMiddleware(next http.Handler) http.Handler {
 
 // ---- Response headers -----------------------------------------------------
 
-// contentSecurityPolicy: scripts only from this origin, the two CDNs
-// index.html loads (QR code, Chart.js) and blob: (the /command console builds
-// its AudioWorklet from a Blob); images from https: for the console's map
-// tiles. 'unsafe-inline' stays in script-src for now because
-// index.html and the rendered tables still use inline on*= handlers (every
-// value placed in one is JSON-encoded and attribute-escaped — see jsArg in
-// app.js). object-src/base-uri/frame-ancestors are locked down regardless.
-const contentSecurityPolicy = "default-src 'self'; " +
-	"script-src 'self' 'unsafe-inline' blob: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; " +
-	"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
-	"font-src 'self' data: https://fonts.gstatic.com; " +
-	"img-src 'self' data: blob: https:; " +
-	"media-src 'self' blob: data:; " +
-	"connect-src 'self' ws: wss:; " +
-	"worker-src 'self' blob:; " +
-	"object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
-
-func securityHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Content-Security-Policy", contentSecurityPolicy)
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "same-origin")
-		next.ServeHTTP(w, r)
-	})
-}
+// The response headers (CSP, HSTS and the rest) are set in web_tls.go.
 
 // ---- Name validation ------------------------------------------------------
 

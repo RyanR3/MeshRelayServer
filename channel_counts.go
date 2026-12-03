@@ -67,6 +67,8 @@ const (
 	countsMinGap        = 3 * time.Second  // a normal phone: at most one packet per gap
 	countsLeaveDebounce = 6 * time.Second  // a lower count waits this long first
 	countsSweepEvery    = 30 * time.Second // a full recompute, a safety net for missed events
+	countsSweepSlots    = 60               // ...done a sixtieth at a time (every 500 ms)
+	countsChunk         = 256              // phones worked out per hold of s.mu
 )
 
 // countVal is one channel's count and flags as a phone sees them.
@@ -115,6 +117,7 @@ type countsSub struct {
 	joinNow   bool // its own JOIN: send what it is owed now, gap or low power or not
 	lastSent  time.Time
 	lpAddr    string // its key in countsState.lp while registered there
+	slot      int    // its share of the safety-net sweep (countsSweepSlots)
 }
 
 type countsState struct {
@@ -128,6 +131,8 @@ type countsState struct {
 	dirty     map[int]bool
 	active    map[string]bool // subs that may have something to send
 	lastSweep time.Time
+	sweepIdx  int // the slot the next sweep step works out
+	nextSlot  int // given to the next new sub
 	// Low-power phones with something to send, by address, for the
 	// piggyback in sendPacket. lpN = len(lp), read lock-free per packet.
 	lp  map[string]string
@@ -239,7 +244,8 @@ func (s *Server) countsHeartbeat(key string, addr *net.UDPAddr, aware, wasAware,
 	sub := st.subs[key]
 	full := sub == nil || !wasAware
 	if sub == nil {
-		sub = &countsSub{setDirty: true}
+		sub = &countsSub{setDirty: true, slot: st.nextSlot}
+		st.nextSlot = (st.nextSlot + 1) % countsSweepSlots
 		if st.subs == nil {
 			st.subs = map[string]*countsSub{}
 		}
@@ -378,12 +384,18 @@ func (s *Server) countsRun(now time.Time, only string) {
 	var dirtyAll, setsAll bool
 	var dirty map[int]bool
 	if only == "" {
-		if now.Sub(st.lastSweep) >= countsSweepEvery {
-			st.lastSweep = now
-			st.dirtyAll, st.setsAll = true, true
-		}
 		dirtyAll, setsAll, dirty = st.dirtyAll, st.setsAll, st.dirty
 		st.dirtyAll, st.setsAll, st.dirty = false, false, nil
+	}
+	// The safety net: every phone's list and counts are worked out again
+	// every countsSweepEvery, a slice of the phones at a time (one slot per
+	// countsSweepEvery/countsSweepSlots), never all at once: the whole
+	// sweep at 10,000 phones held the main lock for 100-600 ms.
+	sweepSlot := -1
+	if only == "" && now.Sub(st.lastSweep) >= countsSweepEvery/countsSweepSlots {
+		st.lastSweep = now
+		sweepSlot = st.sweepIdx
+		st.sweepIdx = (st.sweepIdx + 1) % countsSweepSlots
 	}
 	var jobs []countsJob
 	for key, sub := range st.subs {
@@ -392,7 +404,7 @@ func (s *Server) countsRun(now time.Time, only string) {
 		}
 		j := countsJob{key: key, sub: sub}
 		switch {
-		case sub.setDirty || setsAll || sub.chans == nil:
+		case sub.setDirty || setsAll || sub.chans == nil || sub.slot == sweepSlot:
 			j.set = true
 		case dirtyAll:
 			j.chans = append([]int(nil), sub.chans...)
@@ -410,13 +422,28 @@ func (s *Server) countsRun(now time.Time, only string) {
 	}
 	st.mu.Unlock()
 
-	// 2. Work it out, under s.mu only.
+	// 2. Work it out, under s.mu only, at most countsChunk phones per hold
+	// of the lock (a pass over every phone, after a configuration change,
+	// would otherwise stall heartbeats and audio for its whole length).
 	var results []countsResult
 	if len(jobs) > 0 {
 		results = make([]countsResult, 0, len(jobs))
+	}
+	// One pass for all the chunks: what a channel reaches is worked out
+	// once, not once per chunk. A change that lands between two chunks is
+	// marked dirty and worked out again on the next run.
+	var p *countsPass
+	for len(jobs) > 0 {
+		chunk := jobs
+		if len(chunk) > countsChunk {
+			chunk = chunk[:countsChunk]
+		}
+		jobs = jobs[len(chunk):]
 		s.mu.RLock()
-		p := s.newCountsPassLocked(now)
-		for _, j := range jobs {
+		if p == nil {
+			p = s.newCountsPassLocked(now)
+		}
+		for _, j := range chunk {
 			r := countsResult{countsJob: j}
 			c := s.clients[j.key]
 			if c == nil || !c.CountsAware || c.Addr == nil || isConsoleAddr(c.Addr) {

@@ -4,8 +4,6 @@
 package main
 
 import (
-	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"net"
 	"strings"
@@ -13,43 +11,38 @@ import (
 	"time"
 )
 
-// loginWith signs in with secret, sending flags, and returns success, the
-// reply message and the challenge nonce.
-func loginWith(t *testing.T, s *Server, sink *secSink, addr *net.UDPAddr, username, agency, secret string, flags byte) (bool, string, [32]byte) {
+// loginWith signs in with the encrypted sign-in from addr and returns
+// success and the reply message. The phone it used is kept (phoneAt), so a
+// test can send through its session.
+func loginWith(t *testing.T, s *Server, sink *secSink, addr *net.UDPAddr, username, agency, secret string) (bool, string) {
 	t.Helper()
+	useTestIdentity(s)
+	if sink.srv == nil {
+		sink.srv = s
+	}
+	p := &secPhone{t: t, s: s, sink: sink, addr: addr}
+	st := p.signIn(username, agency, secret)
 	sink.take(addr)
-	s.handleAuthChallengeRequest(&AuthChallengeRequestPacket{Username: username, AgencyID: agency}, addr)
-	var nonce [32]byte
-	for _, p := range sink.take(addr) {
-		if p[0] == PacketTypeAuthChallenge && len(p) == 33 {
-			copy(nonce[:], p[1:])
+	if st == 1 {
+		sink.mu.Lock()
+		if sink.phones == nil {
+			sink.phones = map[string]*secPhone{}
 		}
+		sink.phones[addr.String()] = p
+		sink.mu.Unlock()
 	}
-	mac := hex.EncodeToString(computeHmacSha256([]byte(hashPassword(secret)), nonce[:]))
-	s.handleAuthRequest(&AuthRequestPacket{Username: username, PasswordHash: mac, AgencyID: agency, Flags: flags}, addr)
-	for _, p := range sink.take(addr) {
-		if p[0] == PacketTypeAuthResponse {
-			n := int(binary.BigEndian.Uint16(p[2:4]))
-			return p[1] == 0x01, string(p[4 : 4+n]), nonce
-		}
-	}
-	t.Fatalf("no auth response to %v", addr)
-	return false, "", nonce
+	return st == 1, p.msg
 }
 
-// unwrapDeviceKey is what the app does with "|devkey=".
-func unwrapDeviceKey(t *testing.T, msg, token string, nonce [32]byte) string {
+// unwrapDeviceKey is what the app does with "|devkey=" (it comes inside the
+// encrypted reply, as it is).
+func unwrapDeviceKey(t *testing.T, msg string) string {
 	t.Helper()
-	w, err := hex.DecodeString(devkeySuffixFromMessage(msg))
-	if err != nil || len(w) != 32 {
+	k := devkeySuffixFromMessage(msg)
+	if len(k) != 64 {
 		t.Fatalf("no device key in reply %q", msg)
 	}
-	pad := deviceKeyWrap(token, nonce)
-	out := make([]byte, 32)
-	for i := range w {
-		out[i] = w[i] ^ pad[i]
-	}
-	return hex.EncodeToString(out)
+	return k
 }
 
 func join(s *Server, addr *net.UDPAddr, callsign string, ch int) {
@@ -60,57 +53,60 @@ func join(s *Server, addr *net.UDPAddr, callsign string, ch int) {
 func TestQRIsOneTimeAndIssuesDeviceKey(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "bob", "bob-password-123")
-	token := s.GenerateEnrollmentToken("bob", "a1", "")
+	token := s.GenerateEnrollmentToken("bob", "a1")
 	if len(token) != 32 {
 		t.Fatalf("token should be 128-bit hex, got %d chars", len(token))
 	}
 	phone := udp(6001)
-	ok, msg, nonce := loginWith(t, s, sink, phone, "bob", "a1", token, AuthFlagDeviceKey)
+	ok, msg := loginWith(t, s, sink, phone, "bob", "a1", token)
 	if !ok {
 		t.Fatal("first QR sign-in failed")
 	}
-	key := unwrapDeviceKey(t, msg, token, nonce)
+	key := unwrapDeviceKey(t, msg)
 	bob := s.users[userKey("a1", "bob")]
-	if bob.PasswordHash != hashPassword("bob-password-123") {
+	if !pwIs(s, bob, "bob-password-123") {
 		t.Fatal("the QR replaced the account password")
 	}
 	if len(bob.Devices) != 1 || bob.Devices[0].Legacy {
 		t.Fatal("expected one (non-legacy) device key")
 	}
 	// The phone reconnects with its device key.
-	if ok, _, _ := loginWith(t, s, sink, udp(6002), "bob", "a1", key, AuthFlagDeviceKey); !ok {
+	if ok, _ := loginWith(t, s, sink, udp(6002), "bob", "a1", key); !ok {
 		t.Fatal("device key does not sign in")
 	}
 	// A copy of the QR from somewhere else: refused.
-	if ok, _, _ := loginWith(t, s, sink, &net.UDPAddr{IP: net.IPv4(10, 9, 9, 9), Port: 7000}, "bob", "a1", token, AuthFlagDeviceKey); ok {
+	if ok, _ := loginWith(t, s, sink, &net.UDPAddr{IP: net.IPv4(10, 9, 9, 9), Port: 7000}, "bob", "a1", token); ok {
 		t.Fatal("a copy of a used QR still signs in")
 	}
 	// After the retry grace the token is gone even from the same address.
 	s.enrollmentTokens[token].UsedAt = time.Now().Add(-enrollRetryGrace - time.Second)
 	s.pruneAuthLocked(time.Now())
-	if ok, _, _ := loginWith(t, s, sink, phone, "bob", "a1", token, AuthFlagDeviceKey); ok {
+	if ok, _ := loginWith(t, s, sink, phone, "bob", "a1", token); ok {
 		t.Fatal("used QR still signs in after the grace period")
 	}
 	// The password still works (app and dashboard).
-	if ok, _, _ := loginWith(t, s, sink, udp(6003), "bob", "a1", "bob-password-123", 0); !ok {
+	if ok, _ := loginWith(t, s, sink, udp(6003), "bob", "a1", "bob-password-123"); !ok {
 		t.Fatal("password stopped working after QR enrollment")
 	}
 }
 
-// A lost reply, or the app's two connections at startup: the same phone may
-// use the QR again briefly and gets the SAME key; only one key exists.
+// A lost reply: the same phone (same socket) may use the QR again briefly
+// and gets the SAME key; only one key exists. Another port is someone else.
 func TestQRRetryFromSamePhoneReplacesKey(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "bob", "bob-password-123")
-	token := s.GenerateEnrollmentToken("bob", "a1", "")
+	token := s.GenerateEnrollmentToken("bob", "a1")
 	phone := udp(6101)
-	_, m1, n1 := loginWith(t, s, sink, phone, "bob", "a1", token, AuthFlagDeviceKey)
-	// The app's second connection (other port, same phone) within the grace.
-	ok, m2, n2 := loginWith(t, s, sink, udp(6102), "bob", "a1", token, AuthFlagDeviceKey)
+	_, m1 := loginWith(t, s, sink, phone, "bob", "a1", token)
+	if ok, _ := loginWith(t, s, sink, udp(6102), "bob", "a1", token); ok {
+		t.Fatal("the QR was used again from another port within the grace")
+	}
+	// The phone starts its handshake again from the same socket.
+	ok, m2 := loginWith(t, s, sink, phone, "bob", "a1", token)
 	if !ok {
 		t.Fatal("retry from the same phone within the grace failed")
 	}
-	if k1, k2 := unwrapDeviceKey(t, m1, token, n1), unwrapDeviceKey(t, m2, token, n2); k1 != k2 {
+	if k1, k2 := unwrapDeviceKey(t, m1), unwrapDeviceKey(t, m2); k1 != k2 {
 		t.Fatal("two sign-ins with the same QR got different keys: one connection would hold a dead key")
 	}
 	if n := len(s.users[userKey("a1", "bob")].Devices); n != 1 {
@@ -122,9 +118,9 @@ func TestQRRetryFromSamePhoneReplacesKey(t *testing.T) {
 func TestQRRegenerateDoesNotExtend(t *testing.T) {
 	s, _ := newSecTestServer(t)
 	addUser(s, "a1", "bob", "bob-password-123")
-	tok := s.GenerateEnrollmentToken("bob", "a1", "")
+	tok := s.GenerateEnrollmentToken("bob", "a1")
 	exp := s.enrollmentTokens[tok].ExpiresAt
-	if again := s.GenerateEnrollmentToken("bob", "a1", ""); again != tok || !s.enrollmentTokens[tok].ExpiresAt.Equal(exp) {
+	if again := s.GenerateEnrollmentToken("bob", "a1"); again != tok || !s.enrollmentTokens[tok].ExpiresAt.Equal(exp) {
 		t.Fatal("re-showing the QR changed the token or extended it")
 	}
 }
@@ -134,12 +130,12 @@ func TestQRRegenerateDoesNotExtend(t *testing.T) {
 func TestPasswordResetAndSignOutPhones(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "bob", "bob-password-123")
-	token := s.GenerateEnrollmentToken("bob", "a1", "")
+	token := s.GenerateEnrollmentToken("bob", "a1")
 	qrPhone, pwPhone := udp(6201), udp(6202)
-	_, msg, nonce := loginWith(t, s, sink, qrPhone, "bob", "a1", token, AuthFlagDeviceKey)
-	key := unwrapDeviceKey(t, msg, token, nonce)
+	_, msg := loginWith(t, s, sink, qrPhone, "bob", "a1", token)
+	key := unwrapDeviceKey(t, msg)
 	join(s, qrPhone, "engine1", 0)
-	loginWith(t, s, sink, pwPhone, "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, pwPhone, "bob", "a1", "bob-password-123")
 	join(s, pwPhone, "engine2", 0)
 
 	if err := s.UpdatePassword("a1", "bob", "new-password-456"); err != nil {
@@ -151,7 +147,7 @@ func TestPasswordResetAndSignOutPhones(t *testing.T) {
 	if !s.isAuthenticated(qrPhone) {
 		t.Fatal("password reset signed out the QR phone")
 	}
-	if ok, _, _ := loginWith(t, s, sink, udp(6203), "bob", "a1", key, AuthFlagDeviceKey); !ok {
+	if ok, _ := loginWith(t, s, sink, udp(6203), "bob", "a1", key); !ok {
 		t.Fatal("device key stopped working after a password reset")
 	}
 
@@ -161,7 +157,7 @@ func TestPasswordResetAndSignOutPhones(t *testing.T) {
 	if s.isAuthenticated(qrPhone) || s.isAuthenticated(udp(6203)) {
 		t.Fatal("sign out phones left a session")
 	}
-	if ok, _, _ := loginWith(t, s, sink, udp(6204), "bob", "a1", key, AuthFlagDeviceKey); ok {
+	if ok, _ := loginWith(t, s, sink, udp(6204), "bob", "a1", key); ok {
 		t.Fatal("removed device key still signs in")
 	}
 }
@@ -172,9 +168,9 @@ func TestMovedAndUnjoinedAddressesAreDropped(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "bob", "bob-password-123")
 	oldA, newA := udp(6301), udp(6302)
-	loginWith(t, s, sink, oldA, "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, oldA, "bob", "a1", "bob-password-123")
 	join(s, oldA, "bob", 0)
-	loginWith(t, s, sink, newA, "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, newA, "bob", "a1", "bob-password-123")
 	join(s, newA, "bob", 0)
 	if s.isAuthenticated(oldA) {
 		t.Fatal("old address still signed in after the phone moved")
@@ -184,7 +180,7 @@ func TestMovedAndUnjoinedAddressesAreDropped(t *testing.T) {
 	}
 
 	lone := udp(6303)
-	loginWith(t, s, sink, lone, "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, lone, "bob", "a1", "bob-password-123")
 	s.authSessions[lone.String()] = authSession{at: time.Now().Add(-unjoinedAuthLife - time.Second), cred: credPassword}
 	s.pruneAuthLocked(time.Now())
 	if s.isAuthenticated(lone) {
@@ -227,7 +223,7 @@ func TestDeleteGuestEventRemovesPhonesFromChannels(t *testing.T) {
 	s.enrollmentTokens["evtok"] = &EnrollmentToken{Token: "evtok", Username: "guest-x", AgencyID: "event-x", ExpiresAt: time.Now().Add(time.Hour), IsGuest: true}
 	s.guestEvents["x"] = &GuestEvent{ID: "x", Name: "Event", AgencyID: "event-x", Username: "guest-x", Token: "evtok", OwnsAgency: true}
 	phone := udp(6401)
-	if ok, _, _ := loginWith(t, s, sink, phone, "guest-x", "event-x", "evtok", 0); !ok {
+	if ok, _ := loginWith(t, s, sink, phone, "guest-x", "event-x", "evtok"); !ok {
 		t.Fatal("guest login failed")
 	}
 	join(s, phone, "visitor", 0)
@@ -251,53 +247,6 @@ func TestDeleteGuestEventRemovesPhonesFromChannels(t *testing.T) {
 	}
 }
 
-// The auth request's optional flags byte follows the agency (empty or not).
-func TestAuthRequestFlagsParse(t *testing.T) {
-	mk := func(agency string, flags ...byte) []byte {
-		var b []byte
-		put := func(s string) {
-			b = binary.BigEndian.AppendUint16(b, uint16(len(s)))
-			b = append(b, s...)
-		}
-		put("bob")
-		put("abcd")
-		put(agency)
-		return append(b, flags...)
-	}
-	for _, c := range []struct {
-		agency string
-		flags  []byte
-		want   byte
-	}{{"a1", []byte{1}, 1}, {"", []byte{1}, 1}, {"a1", nil, 0}} {
-		p, err := ParseAuthRequestPacket(mk(c.agency, c.flags...))
-		if err != nil || p.Flags != c.want || p.AgencyID != c.agency {
-			t.Fatalf("agency %q flags %v: got %+v %v", c.agency, c.flags, p, err)
-		}
-	}
-}
-
-// The device-key reply carries a tag only a holder of the QR token can make.
-func TestDeviceKeyReplyIsTagged(t *testing.T) {
-	s, sink := newSecTestServer(t)
-	addUser(s, "a1", "bob", "bob-password-123")
-	token := s.GenerateEnrollmentToken("bob", "a1", "")
-	_, msg, nonce := loginWith(t, s, sink, udp(6501), "bob", "a1", token, AuthFlagDeviceKey)
-	key := unwrapDeviceKey(t, msg, token, nonce)
-	secret, _ := hex.DecodeString(key)
-	tag := ""
-	for _, part := range strings.Split(msg, "|") {
-		if strings.HasPrefix(part, "devtag=") {
-			tag = strings.TrimPrefix(part, "devtag=")
-		}
-	}
-	if tag == "" || tag != deviceKeyTag(token, nonce, secret) {
-		t.Fatalf("missing or wrong device key tag in %q", msg)
-	}
-	if tag == deviceKeyTag("someone-elses-token", nonce, secret) {
-		t.Fatal("tag does not depend on the token")
-	}
-}
-
 func TestCallsignValidation(t *testing.T) {
 	for _, ok := range []string{"Medic4", "Engine 12", "medic1 (Fire Dept)", "O'Brien", "Müller-7"} {
 		if !validCallsign(ok) {
@@ -312,7 +261,7 @@ func TestCallsignValidation(t *testing.T) {
 	// And JOIN enforces it.
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "bob", "bob-password-123")
-	loginWith(t, s, sink, udp(6601), "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, udp(6601), "bob", "a1", "bob-password-123")
 	join(s, udp(6601), "<script>", 0)
 	if len(s.clients) != 0 {
 		t.Fatal("JOIN accepted a callsign with markup")

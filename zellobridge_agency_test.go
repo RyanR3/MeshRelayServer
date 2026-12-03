@@ -6,10 +6,12 @@ package main
 import "testing"
 
 func newZelloAgencyTestServer() *Server {
-	return &Server{
+	s := &Server{
 		agencies:     map[string]*Agency{},
 		zelloBridges: map[string]*ZelloBridge{},
 	}
+	useTestIdentity(s)
+	return s
 }
 
 // A bridge is private to its owner. Another agency sees it only once granted.

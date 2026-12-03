@@ -167,13 +167,12 @@ func TestPhoneAuthLockoutAndUniformErrors(t *testing.T) {
 	station := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 41000}
 	bad := func(i int) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(203, 0, 113, byte(i)), Port: 41000} }
 
-	reply := func(a *net.UDPAddr) string {
-		for _, p := range sink.take(a) {
-			if p[0] == PacketTypeAuthResponse {
-				return string(p)
-			}
+	msgOf := func(a *net.UDPAddr, user, agency, pw string) string {
+		p := &secPhone{t: t, s: s, sink: sink, addr: a}
+		if p.signIn(user, agency, pw) == 1 {
+			t.Fatalf("%s [%s] signed in with %q", user, agency, pw)
 		}
-		return ""
+		return p.msg
 	}
 	if login(t, s, sink, bad(1), "ghost", "a1", "pw") {
 		t.Fatal("unknown user signed in")
@@ -183,40 +182,32 @@ func TestPhoneAuthLockoutAndUniformErrors(t *testing.T) {
 	}
 
 	// Same reply text for an unknown user and a wrong password.
-	// (A real request carries a 64-character proof; amplification.go.)
-	wrongProof := strings.Repeat("0", 64)
-	s.handleAuthRequest(&AuthRequestPacket{Username: "ghost", PasswordHash: wrongProof, AgencyID: "a1"}, bad(2))
-	unknown := reply(bad(2))
-	s.handleAuthRequest(&AuthRequestPacket{Username: "medic", PasswordHash: wrongProof, AgencyID: "a1"}, bad(3))
-	wrong := reply(bad(3))
+	unknown := msgOf(bad(2), "ghost", "a1", "wrong")
+	wrong := msgOf(bad(3), "medic", "a1", "wrong")
 	if unknown == "" || unknown != wrong {
 		t.Fatalf("unknown user %q vs wrong password %q", unknown, wrong)
 	}
-	// A request shorter than the refusal gets no refusal at all.
-	s.handleAuthRequest(&AuthRequestPacket{Username: "ghost", PasswordHash: "00", AgencyID: "a1"}, bad(4))
-	if r := reply(bad(4)); r != "" {
-		t.Fatalf("a 16-byte request got a %d-byte refusal", len(r))
-	}
 
-	// Three wrong passwords lock the guesser's ADDRESS (it gets no more
-	// challenges), not the account: the station still signs in.
+	// Three wrong passwords lock the guesser's ADDRESS (its hellos get no
+	// answer), not the account: the station still signs in.
 	g := bad(10)
 	for i := 0; i < 3; i++ {
-		s.handleAuthRequest(&AuthRequestPacket{Username: "medic", PasswordHash: "00", AgencyID: "a1"}, g)
+		msgOf(&net.UDPAddr{IP: g.IP, Port: g.Port + i}, "medic", "a1", "wrong")
 	}
 	sink.take(g)
-	s.handleAuthChallengeRequest(&AuthChallengeRequestPacket{Username: "medic", AgencyID: "a1"}, g)
-	if len(sink.take(g)) != 0 {
-		t.Fatal("a locked address was still given a challenge")
+	s.handlePacket(shortHello(), g)
+	if len(sink.takeRaw(g)) != 0 {
+		t.Fatal("a locked address was still answered")
 	}
 	if !login(t, s, sink, station, "medic", "a1", "pw") {
 		t.Fatal("a guesser locked the real unit out")
 	}
 
 	// A junk agency name does not give a fresh counter: the failures count
-	// against the account the request resolves to.
+	// against the account the request resolves to (no agency of that name:
+	// every account named "medic").
 	for i := 20; i < 26; i++ {
-		s.handleAuthRequest(&AuthRequestPacket{Username: "medic", PasswordHash: "00", AgencyID: "junk" + strconv.Itoa(i)}, bad(i))
+		msgOf(bad(i), "medic", "junk"+strconv.Itoa(i), "wrong")
 	}
 	// Now guarded: a new address is refused even with the right password,
 	// the station (known for this account) is not.
@@ -234,32 +225,7 @@ func TestPhoneAuthLockoutAndUniformErrors(t *testing.T) {
 	}
 }
 
-// Challenges are stateless: a flood stores nothing, and a nonce only works
-// for the address it was made for, for a short time.
-func TestChallengesAreStatelessAndBound(t *testing.T) {
-	now := time.Now()
-	a, b := "198.51.100.7:5000", "198.51.100.7:5001"
-	n := challengeNonce(a, now)
-	if n == challengeNonce(b, now) {
-		t.Fatal("two addresses got the same nonce")
-	}
-	ok := func(addr string, at time.Time) bool {
-		for _, c := range challengeNonces(addr, at) {
-			if c == n {
-				return true
-			}
-		}
-		return false
-	}
-	if !ok(a, now) || !ok(a, now.Add(challengeSlot)) {
-		t.Fatal("a fresh nonce was not accepted")
-	}
-	if ok(a, now.Add(2*challengeSlot+time.Second)) {
-		t.Fatal("a stale nonce was accepted")
-	}
-	if ok(b, now) {
-		t.Fatal("a nonce was accepted from another address")
-	}
+func TestGuardGroupsIPv6By64(t *testing.T) {
 	if guardAddr("2001:db8:1:2:aaaa::1") != guardAddr("2001:db8:1:2:bbbb::9") || guardAddr("2001:db8:1:3::1") == guardAddr("2001:db8:1:2::1") {
 		t.Fatal("IPv6 addresses are not grouped by /64")
 	}

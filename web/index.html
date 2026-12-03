@@ -4,9 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=30">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+    <link rel="stylesheet" href="style.css?v=31">
+    <script src="vendor/qrcodejs/qrcode.min.js"></script>
+    <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
 <body>
     <div class="app-layout">
@@ -148,7 +148,7 @@
                         <div class="stat-content">
                             <div class="stat-label">Connected Clients</div>
                             <div class="stat-value" id="total-clients">0</div>
-                            <div class="stat-sublabel">Live connections</div>
+                            <div class="stat-sublabel" id="total-clients-sublabel">Live connections</div>
                         </div>
                     </div>
 
@@ -566,6 +566,22 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Ad-hoc groups (server admin): phones make these; they share
+                     the channel block with mutual-aid patches. -->
+                <section class="adhoc-section super-admin-only" id="adhoc-section">
+                    <div class="adhoc-head">
+                        <h3>Ad-hoc groups</h3>
+                        <span class="dir-count" id="adhoc-count"></span>
+                        <button class="dir-link" onclick="fetchAdhocGroups()">Refresh</button>
+                    </div>
+                    <p class="adhoc-hint">
+                        Groups that phones started for a call. They use the same channel numbers as mutual-aid patches
+                        and end on their own when unused; remove one to free its number now. Its members are moved off the channel.
+                    </p>
+                    <div id="adhoc-status" class="status-message" style="display: none;"></div>
+                    <div class="dir-list" id="adhoc-list"><div class="dir-loading">Loading&hellip;</div></div>
+                </section>
             </div>
 
             <!-- Guest Events Page -->
@@ -911,6 +927,53 @@
                     <div id="update-check-result" style="display: none;"></div>
                 </div>
 
+                <!-- Server capacity (max_clients), server admin -->
+                <div class="panel super-admin-only" style="margin-bottom: 20px;">
+                    <h3>Server Capacity</h3>
+                    <div id="capacity-status" class="status-message" style="display: none;"></div>
+                    <div class="settings-row">
+                        <div class="settings-info">
+                            <div class="settings-label">Units online</div>
+                            <div class="settings-description">
+                                Every callsign a phone joins under (normally one, at most three per phone), every radio
+                                gateway login and every open dispatch console counts. New units are refused at the limit;
+                                dispatch consoles always connect.
+                            </div>
+                            <div class="capacity-meter" id="capacity-meter"><div class="capacity-meter-fill" id="capacity-meter-fill"></div></div>
+                            <div class="settings-description" id="capacity-usage">Loading...</div>
+                        </div>
+                    </div>
+                    <div class="settings-row">
+                        <div class="settings-info">
+                            <div class="settings-label">Maximum units (max_clients)</div>
+                            <div class="settings-description">Applied at once and saved to the server's config file. Leave blank or 0 for no limit.</div>
+                        </div>
+                        <div style="display: flex; gap: 8px; align-items: center;">
+                            <input type="number" id="capacity-max" min="0" step="1" placeholder="no limit" oninput="this.dataset.edited = '1'" style="margin-bottom: 0; width: 120px;">
+                            <button class="btn-secondary" id="capacity-save-btn" onclick="saveCapacity()">Save</button>
+                        </div>
+                    </div>
+                    <div class="settings-row">
+                        <div class="settings-info">
+                            <div class="settings-label">Minimum app versions</div>
+                            <div class="settings-description">
+                                Phones running an older MeshRelay app are refused at sign-in and told
+                                "This server needs MeshRelay &lt;version&gt; or later. Update MeshRelay."
+                                Leave blank for no minimum. Bridges, gateways and the ATAK plugin are never checked.
+                            </div>
+                            <label class="settings-description" style="display: flex; gap: 6px; align-items: center;">
+                                <input type="checkbox" id="minver-unversioned" style="width: auto; margin: 0;">
+                                Also refuse Android and iOS apps that do not report their version (older iOS apps)
+                            </label>
+                        </div>
+                        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                            <input type="text" id="minver-android" placeholder="Android, e.g. 4.4.0" style="margin-bottom: 0; width: 140px;">
+                            <input type="text" id="minver-ios" placeholder="iOS, e.g. 1.2.0" style="margin-bottom: 0; width: 120px;">
+                            <button class="btn-secondary" id="minver-save-btn" onclick="saveMinVersions()">Save</button>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Talk floor control (per agency) -->
                 <div class="panel admin-only" style="margin-bottom: 20px;">
                     <h3>Talk Floor Control</h3>
@@ -998,6 +1061,7 @@
                         <div class="settings-info">
                             <div class="settings-label">Connected</div>
                             <div class="settings-description" id="tak-state">Not configured</div>
+                            <div class="tak-trust" id="tak-trust" style="display: none;"></div>
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" id="tak-enabled">
@@ -1069,6 +1133,7 @@
                         <div class="settings-info">
                             <div class="settings-label">Connected</div>
                             <div class="settings-description" id="takm-state">Not configured</div>
+                            <div class="tak-trust" id="takm-trust" style="display: none;"></div>
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" id="takm-enabled">
@@ -1670,6 +1735,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=67"></script>
+    <script src="app.js?v=69"></script>
 </body>
 </html>

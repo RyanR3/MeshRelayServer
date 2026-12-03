@@ -110,28 +110,34 @@ journalctl -u ptt-server -f
 
 ## Step 6: Configure Firewall
 
-Open the required ports:
+Open UDP 5000 to everyone (phones) and the dashboard to your own networks only:
 
 ```bash
 # If using UFW
 sudo ufw allow 5000/udp comment 'PTT Server'
-sudo ufw allow 8080/tcp comment 'PTT Dashboard'
+sudo ufw allow from 192.168.0.0/16 to any port 8080 proto tcp comment 'PTT Dashboard (LAN)'
 
 # If using iptables
 sudo iptables -A INPUT -p udp --dport 5000 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
+sudo iptables -A INPUT -p tcp -s 192.168.0.0/16 --dport 8080 -j ACCEPT
 sudo iptables-save | sudo tee /etc/iptables/rules.v4
 ```
+
+Never port-forward the dashboard to the internet; use a VPN or an address
+allow-list. [docs/HARDENING.md](docs/HARDENING.md) has rules with a per-source
+UDP rate limit and the full operator checklist.
 
 ## Step 7: Access the Dashboard
 
 From your web browser, navigate to:
 
 ```
-http://YOUR_SERVER_IP:8080
+https://YOUR_SERVER_IP:8080
 ```
 
-You should see the PTT Server dashboard!
+(`http://` if you did not turn on HTTPS; a new `install.sh` install uses the
+server's own self-signed certificate: compare the fingerprint it printed with
+the one your browser shows.) You should see the PTT Server dashboard!
 
 ## Step 8: Update Android App (Future)
 
@@ -194,7 +200,7 @@ journalctl -u ptt-server -n 100
 1. **Test the server** - Verify dashboard is accessible
 2. **Monitor logs** - Watch for any errors
 3. **Plan Android app updates** - To support server mode
-4. **Consider security** - Sign-in is always required; before exposing the server to the internet, use strong passwords and put the dashboard behind HTTPS
+4. **Harden it** - work through [docs/HARDENING.md](docs/HARDENING.md) before the server faces the internet: firewall with a UDP rate limit, the dashboard on HTTPS and reachable only over a VPN or from allowed addresses, the systemd sandbox, encrypted off-site backups
 
 ---
 

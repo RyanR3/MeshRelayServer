@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -44,7 +45,8 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			f.apiCalls.Add(1)
 			f.latest(w, r)
 		case strings.HasPrefix(r.URL.Path, "/download/"):
-			data, ok := f.files[strings.TrimPrefix(r.URL.Path, "/download/")]
+			// /download/<tag>/<name>: served by name
+			data, ok := f.files[path.Base(r.URL.Path)]
 			if !ok {
 				http.NotFound(w, r)
 				return
@@ -56,9 +58,16 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	}))
 	t.Cleanup(f.srv.Close)
 	prevAPI, prevCache := githubReleasesAPI, latestReleaseCache
+	prevPrefix, prevScheme, prevHosts := releaseDownloadPrefix, releaseScheme, releaseHosts
 	githubReleasesAPI = f.srv.URL + "/repos/owner/repo/releases"
 	latestReleaseCache = &updateCheckCache{}
-	t.Cleanup(func() { githubReleasesAPI, latestReleaseCache = prevAPI, prevCache })
+	releaseDownloadPrefix = f.srv.URL + "/download/"
+	releaseScheme = "http"
+	releaseHosts = map[string]bool{strings.TrimPrefix(f.srv.URL, "http://"): true}
+	t.Cleanup(func() {
+		githubReleasesAPI, latestReleaseCache = prevAPI, prevCache
+		releaseDownloadPrefix, releaseScheme, releaseHosts = prevPrefix, prevScheme, prevHosts
+	})
 	return f
 }
 
@@ -73,7 +82,7 @@ func (f *fakeGitHub) releaseJSON(names ...string) string {
 		assets = append(assets, asset{
 			Name:    n,
 			URL:     fmt.Sprintf("%s/repos/owner/repo/releases/assets/%d", f.srv.URL, i+1),
-			Browser: f.srv.URL + "/download/" + n,
+			Browser: f.srv.URL + "/download/v9.9.9/" + n,
 		})
 	}
 	b, _ := json.Marshal(map[string]interface{}{"tag_name": "v9.9.9", "assets": assets})
@@ -100,9 +109,9 @@ func TestUpdateCheckUsesPublicURLsWithoutToken(t *testing.T) {
 		json.Unmarshal(rec.Body.Bytes(), &got)
 	}
 	want := map[string]string{
-		"binary_url":   gh.srv.URL + "/download/" + archBinaryAsset(),
-		"web_url":      gh.srv.URL + "/download/web.tar.gz",
-		"checksum_url": gh.srv.URL + "/download/SHA256SUMS",
+		"binary_url":   gh.srv.URL + "/download/v9.9.9/" + archBinaryAsset(),
+		"web_url":      gh.srv.URL + "/download/v9.9.9/web.tar.gz",
+		"checksum_url": gh.srv.URL + "/download/v9.9.9/SHA256SUMS",
 	}
 	for k, v := range want {
 		if got[k] != v {
@@ -139,26 +148,19 @@ func TestUpdateDownloadsSendNoAuthorization(t *testing.T) {
 	if err := downloadFile(gh.srv.URL+"/download/ptt-server-linux", bin, 1<<20); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := s.verifyBinaryChecksum(bin, "ptt-server-linux", gh.srv.URL+"/download/SHA256SUMS")
+	ok, err := s.verifyBinaryChecksum(bin, "ptt-server-linux", gh.srv.URL+"/download/SHA256SUMS", "")
 	if err != nil || !ok {
 		t.Fatalf("checksum = %v, %v", ok, err)
 	}
-	if err := downloadAndExtractTarGz(gh.srv.URL+"/download/web.tar.gz", filepath.Join(dir, "web")); err != nil {
+	tgzPath := filepath.Join(dir, "web.tar.gz")
+	if err := downloadFile(gh.srv.URL+"/download/web.tar.gz", tgzPath, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractWebTarGz(tgzPath, filepath.Join(dir, "web")); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "web", "index.html")); !bytes.Equal(b, body) {
 		t.Fatalf("web file = %q", b)
-	}
-}
-
-// The update apply allowlist takes only the public download URLs.
-func TestUpdateApplyRejectsAPIAssetURL(t *testing.T) {
-	s := newWebTestServer(t)
-	h := s.webHandler()
-	rec := doReq(h, "POST", "/api/update/apply", "super",
-		`{"binary_url":"https://api.github.com/repos/RyanR3/MeshRelayServer/releases/assets/1"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("API asset URL = %d, want 400", rec.Code)
 	}
 }
 

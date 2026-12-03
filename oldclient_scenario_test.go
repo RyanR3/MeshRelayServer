@@ -28,9 +28,6 @@ func oldClientScenario(t *testing.T, extra func(s *Server, step int)) string {
 	var lines []string
 	record := func() {
 		for _, p := range sink.take(phone) {
-			if len(p) > 0 && p[0] == PacketTypeAuthChallenge {
-				continue
-			}
 			lines = append(lines, hex.EncodeToString(p))
 		}
 	}
@@ -38,7 +35,7 @@ func oldClientScenario(t *testing.T, extra func(s *Server, step int)) string {
 		extra = func(*Server, int) {}
 	}
 	extra(s, 0)
-	loginWith(t, s, sink, phone, "bob", "a1", "bob-password-123", 0)
+	loginWith(t, s, sink, phone, "bob", "a1", "bob-password-123")
 	record()
 	join(s, phone, "bob", 0)
 	record()

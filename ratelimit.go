@@ -15,14 +15,9 @@ package main
 // the account under guard (see signInGuard) for 15 minutes.
 // Phones: the same 10 per address / 50 per account, with 5-minute windows and
 // locks. (The limits are set where the guards are made, in server.go.)
-// Pending phone challenges expire after 30 s and are capped, so a flood of
-// challenge requests cannot grow memory without bound.
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"sort"
@@ -171,6 +166,11 @@ func (l *failLimiter) size() int {
 // the packet: a junk agency name used to give a fresh counter per guess. A
 // success does not clear the address counter (one valid guest login used to
 // reset it).
+//
+// A phone failure is counted only for the encrypted sign-in, whose failure
+// needs the hello reply that went to the real address: nobody can make
+// failures for someone else's address by forging packets. Nothing of this is
+// kept across a restart.
 
 type signInGuard struct {
 	ips  *failLimiter
@@ -234,8 +234,9 @@ func (g *signInGuard) blocked(ip string, accounts ...string) (bool, time.Duratio
 	return false, 0, ""
 }
 
-// failed records a wrong password; true when it locked the address or put an
-// account under guard.
+// failed records a wrong password (the dashboard, the encrypted phone
+// sign-in: both prove a round trip); true when it locked the address or put
+// an account under guard.
 func (g *signInGuard) failed(ip string, accounts ...string) bool {
 	if g == nil {
 		return false
@@ -277,54 +278,25 @@ func (g *signInGuard) succeeded(ip, account string) {
 	g.good[account] = list
 }
 
-// --- phone challenges --------------------------------------------------------
+// --- server secret ---------------------------------------------------------
 //
-// Stateless. The nonce for an address is HMAC(server secret, address, time
-// slot); nothing is stored per request. The old table of pending challenges
-// (20,000 entries, no per-address cap) could be kept full by one host cycling
-// source ports, which blocked every new sign-in, and each refused request
-// scanned the whole table under the server lock.
-//
-// A sign-in is checked against the current and the previous slot, so a nonce
-// is good for challengeSlot to 2 x challengeSlot.
-
-const challengeSlot = 10 * time.Second
+// A random key made at start-up and never stored: the secure hello derives
+// its ephemeral key, nonce and retry cookie from it (secure.go), so the
+// hello keeps no state. A restart makes hellos of the last few seconds
+// unusable; the phones start again.
 
 var (
-	challengeSecretOnce sync.Once
-	challengeSecret     [32]byte
+	serverSecretOnce sync.Once
+	serverSecret     [32]byte
 )
 
-func challengeKey() []byte {
-	challengeSecretOnce.Do(func() {
-		if _, err := rand.Read(challengeSecret[:]); err != nil {
-			panic("no randomness for the challenge secret: " + err.Error())
+func serverSecretKey() []byte {
+	serverSecretOnce.Do(func() {
+		if _, err := rand.Read(serverSecret[:]); err != nil {
+			panic("no randomness for the server secret: " + err.Error())
 		}
 	})
-	return challengeSecret[:]
-}
-
-func challengeNonceAt(addr string, slot int64) [32]byte {
-	mac := hmac.New(sha256.New, challengeKey())
-	mac.Write([]byte(addr))
-	mac.Write([]byte{0})
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], uint64(slot))
-	mac.Write(b[:])
-	var out [32]byte
-	copy(out[:], mac.Sum(nil))
-	return out
-}
-
-// challengeNonce is the nonce to send addr now.
-func challengeNonce(addr string, now time.Time) [32]byte {
-	return challengeNonceAt(addr, now.UnixNano()/int64(challengeSlot))
-}
-
-// challengeNonces are the nonces a sign-in from addr may answer now.
-func challengeNonces(addr string, now time.Time) [][32]byte {
-	slot := now.UnixNano() / int64(challengeSlot)
-	return [][32]byte{challengeNonceAt(addr, slot), challengeNonceAt(addr, slot-1)}
+	return serverSecret[:]
 }
 
 var (

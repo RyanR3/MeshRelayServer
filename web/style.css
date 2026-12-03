@@ -3466,3 +3466,37 @@ body.mp-noscroll { overflow: hidden; }
 .identity-panel .identity-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
 .identity-panel .identity-label { color: #8B949E; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
 .identity-panel code, .ext-id { font-size: 12px; color: #58A6FF; word-break: break-all; }
+
+/* Server capacity (Settings) */
+.capacity-meter {
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.2);
+    overflow: hidden;
+    margin: 8px 0 6px;
+    max-width: 360px;
+}
+.capacity-meter-fill {
+    height: 100%;
+    width: 0;
+    background: #1F6FEB;
+    transition: width 0.3s ease;
+}
+.capacity-meter-fill.capacity-high { background: #FBBF24; }
+.capacity-meter-fill.capacity-full { background: #F87171; }
+.capacity-high { color: #FBBF24; }
+.capacity-full { color: #F87171; }
+
+/* TAK server identity (Settings > TAK Server) */
+.tak-trust { margin-top: 6px; }
+.tak-fp { font-size: 12px; margin-top: 4px; word-break: break-all; }
+.tak-fp code { font-size: 11px; }
+
+/* Ad-hoc groups (Mutual Aid page, server admin) */
+.adhoc-section { margin-top: 28px; }
+.adhoc-head { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+.adhoc-head h3 { margin: 0; font-size: 16px; }
+.adhoc-hint { color: #8B949E; font-size: 13px; margin: 0 0 12px; max-width: 760px; }
+.adhoc-row { grid-template-columns: minmax(0, 1fr) auto auto; cursor: default; }
+.adhoc-row:hover { background: none; }
+.adhoc-remove { padding: 6px 14px; font-size: 13px; }

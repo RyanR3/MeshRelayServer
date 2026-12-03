@@ -82,6 +82,7 @@ function navigateTo(pageName) {
             document.getElementById('ma-agency-view').style.display = 'none';
             document.getElementById('ma-superadmin-view').style.display = '';
             fetchMutualAid();
+            fetchAdhocGroups();
         } else {
             document.getElementById('ma-superadmin-view').style.display = 'none';
             document.getElementById('ma-agency-view').style.display = '';
@@ -125,9 +126,110 @@ function navigateTo(pageName) {
         fetchActivityPage();
     } else if (pageName === 'settings') {
         fetchVersionInfo();
-        if (currentRole === 'super_admin') initMigrationPanel();
+        if (currentRole === 'super_admin') { initMigrationPanel(); fetchMinVersions(); }
         if (currentRole === 'super_admin' || currentRole === 'agency_admin') initFloorControlPanel();
     }
+}
+
+// --- Server capacity (max_clients) -----------------------------------------
+// Super admin only: the server sends units_online and max_clients in the
+// stats of a server-wide session. Warning at 80%, error at the limit.
+
+function capacityLevel(online, max) {
+    if (!max || max <= 0) return 'none';
+    if (online >= max) return 'full';
+    if (online * 100 >= max * 80) return 'high';
+    return 'ok';
+}
+
+function updateCapacity(stats) {
+    if (!stats || stats.max_clients === undefined) return;
+    const online = stats.units_online || 0, max = stats.max_clients || 0;
+    const level = capacityLevel(online, max);
+    const text = max > 0 ? `${online} of ${max} units online` : `${online} units online (no limit set)`;
+    const sub = document.getElementById('total-clients-sublabel');
+    if (sub) {
+        sub.textContent = max > 0 ? `${online} of ${max} units` + (level === 'full' ? ': limit reached' : '') : 'Live connections';
+        sub.className = 'stat-sublabel' + (level === 'full' ? ' capacity-full' : level === 'high' ? ' capacity-high' : '');
+    }
+    const usage = document.getElementById('capacity-usage');
+    if (usage) {
+        usage.textContent = text + (level === 'full' ? '. The limit is reached: new units are refused.'
+            : level === 'high' ? '. Over 80% of the limit.' : '');
+        usage.className = 'settings-description' + (level === 'full' ? ' capacity-full' : level === 'high' ? ' capacity-high' : '');
+    }
+    const fill = document.getElementById('capacity-meter-fill');
+    if (fill) {
+        fill.style.width = (max > 0 ? Math.min(100, Math.round(online * 100 / max)) : 0) + '%';
+        fill.className = 'capacity-meter-fill' + (level === 'full' ? ' capacity-full' : level === 'high' ? ' capacity-high' : '');
+    }
+    const input = document.getElementById('capacity-max');
+    if (input && document.activeElement !== input && !input.dataset.edited) input.value = max > 0 ? max : '';
+}
+
+function saveCapacity() {
+    const input = document.getElementById('capacity-max');
+    const raw = String(input.value || '').trim();
+    if (raw !== '' && !/^\d+$/.test(raw)) {
+        showStatus('capacity-status', 'Enter a whole number, or leave it blank for no limit.', 'error');
+        return;
+    }
+    const max = raw === '' ? 0 : parseInt(raw, 10);
+    fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_clients: max })
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.error) { showStatus('capacity-status', data.error, 'error'); return; }
+        delete input.dataset.edited;
+        showStatus('capacity-status', max > 0 ? `Limit set to ${max} units.` : 'No limit set.', 'success');
+        lastStats.max_clients = max;
+        updateCapacity(lastStats);
+    })
+    .catch(err => showStatus('capacity-status', 'Failed to save: ' + err.message, 'error'));
+}
+
+// --- Minimum app versions (Settings > Server Capacity) --------------------------
+// min_client_versions {"android": "4.4.0", "ios": "1.2.0"} and
+// refuse_unversioned_clients, through /api/config (super admin).
+
+function fetchMinVersions() {
+    fetch('/api/config').then(r => r.json()).then(cfg => {
+        const m = (cfg && cfg.min_client_versions) || {};
+        const a = document.getElementById('minver-android'), i = document.getElementById('minver-ios');
+        const u = document.getElementById('minver-unversioned');
+        if (a) a.value = m.android || '';
+        if (i) i.value = m.ios || '';
+        if (u) u.checked = !!(cfg && cfg.refuse_unversioned_clients);
+    }).catch(() => {});
+}
+
+function saveMinVersions() {
+    const android = String(document.getElementById('minver-android').value || '').trim();
+    const ios = String(document.getElementById('minver-ios').value || '').trim();
+    const unversioned = document.getElementById('minver-unversioned').checked;
+    for (const v of [android, ios]) {
+        if (v !== '' && !/^\d+(\.\d+){0,3}$/.test(v)) {
+            showStatus('capacity-status', 'Enter versions as numbers such as 4.4.0, or leave them blank.', 'error');
+            return;
+        }
+    }
+    fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min_client_versions: { android, ios }, refuse_unversioned_clients: unversioned })
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.error) { showStatus('capacity-status', data.error, 'error'); return; }
+        const parts = [];
+        if (android) parts.push('Android ' + android);
+        if (ios) parts.push('iOS ' + ios);
+        showStatus('capacity-status', parts.length ? 'Minimum app versions: ' + parts.join(', ') + '.' : 'No minimum app version.', 'success');
+    })
+    .catch(err => showStatus('capacity-status', 'Failed to save: ' + err.message, 'error'));
 }
 
 // --- Talk floor control (Settings) -----------------------------------------
@@ -185,6 +287,48 @@ function renderTakState(d) {
     el.style.color = d.status === 'connected' ? '#3FB950' : d.status === 'error' ? '#F85149' : '';
 }
 
+// The TAK server's identity: the recorded key, and a changed one waiting
+// for an admin (tak_trust.go on the server). kind: 'agency' or 'master'.
+function renderTakTrust(d, elId, kind) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    const fp = s => String(s || '').replace(/(..)(?!$)/g, '$1:').toUpperCase();
+    if (!d.configured || (!d.server_pin && !d.server_pin_pending)) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    el.style.display = '';
+    if (d.server_pin_pending) {
+        el.innerHTML = `<div class="status-message error" style="display:block;">
+            The TAK server presented a different certificate, not signed by its CA as a server certificate, so the link is
+            refused. Trust it only if you know the TAK server's certificate was replaced.
+            <div class="tak-fp">New key (SHA-256): <code>${escapeHtml(fp(d.server_pin_pending))}</code></div>
+            <div class="tak-fp">Before: <code>${escapeHtml(fp(d.server_pin))}</code></div>
+            <button class="btn-secondary" style="margin-top:8px;" onclick="trustTakCertificate(${jsArg(kind)}, ${jsArg(d.server_pin_pending)})">Trust new certificate</button>
+        </div>`;
+        return;
+    }
+    const how = d.server_trust === 'ca' ? 'signed by the TAK server\'s CA' : d.server_trust ? 'pinned at the first connection' : 'recorded';
+    el.innerHTML = `<div class="settings-description tak-fp">TAK server key (SHA-256, ${escapeHtml(how)}): <code>${escapeHtml(fp(d.server_pin))}</code></div>`;
+}
+
+function trustTakCertificate(kind, pin) {
+    const body = { accept_server_pin: pin };
+    let url = '/api/tak-master', msgEl = 'takm-status-msg';
+    if (kind === 'agency') {
+        url = '/api/my-agency/tak';
+        msgEl = 'tak-status-msg';
+        const agency = takAgencyId();
+        if (agency) body.agency_id = agency;
+    }
+    fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(r => r.json())
+        .then(d => {
+            if (d.error) { showStatus(msgEl, d.error, 'error'); return; }
+            showStatus(msgEl, 'New TAK server certificate trusted', 'success');
+            if (kind === 'agency') { renderTakState(d); renderTakTrust(d, 'tak-trust', 'agency'); }
+            else fetchTakMaster();
+        })
+        .catch(err => showStatus(msgEl, 'Failed: ' + err.message, 'error'));
+}
+
 function fetchTak() {
     const host = document.getElementById('tak-host');
     if (!host) return;
@@ -192,7 +336,7 @@ function fetchTak() {
     fetch('/api/my-agency/tak' + (agency ? '?agency=' + encodeURIComponent(agency) : ''))
         .then(r => r.json())
         .then(d => {
-            if (d.error) { showStatus('tak-status-msg', d.error, 'error'); return; }
+            if (d.error && d.configured === undefined) { /* a connection error is shown in the status below */ showStatus('tak-status-msg', d.error, 'error'); return; }
             host.value = d.host || '';
             document.getElementById('tak-stream-port').value = d.stream_port || 8089;
             document.getElementById('tak-enroll-port').value = d.enroll_port || 8446;
@@ -208,6 +352,7 @@ function fetchTak() {
             document.getElementById('tak-enabled').checked = d.configured ? !!d.enabled : true;
             document.getElementById('tak-password').placeholder = d.enrolled ? 'only to re-enroll' : 'needed to enroll';
             renderTakState(d);
+            renderTakTrust(d, 'tak-trust', 'agency');
             renderTakShare(d);
         })
         .catch(err => showStatus('tak-status-msg', 'Failed to load: ' + err.message, 'error'));
@@ -326,7 +471,7 @@ function fetchTakMaster() {
     fetch('/api/tak-master')
         .then(r => r.json())
         .then(d => {
-            if (d.error) { showStatus('takm-status-msg', d.error, 'error'); return; }
+            if (d.error && d.configured === undefined) { /* a connection error is shown in the status below */ showStatus('takm-status-msg', d.error, 'error'); return; }
             host.value = d.host || '';
             document.getElementById('takm-stream-port').value = d.stream_port || 8089;
             document.getElementById('takm-enroll-port').value = d.enroll_port || 8446;
@@ -342,6 +487,7 @@ function fetchTakMaster() {
             else if (d.enrolled) document.getElementById('takm-groups-list').innerHTML =
                 '<span style="color:#8B949E;font-size:12px;">Groups load once the connection is up.</span>';
             renderTakMasterState(d);
+            renderTakTrust(d, 'takm-trust', 'master');
             renderTakMasterSharing(d);
             renderTakMasterHome(d);
         })
@@ -381,6 +527,7 @@ function saveTakMaster(trustFingerprint) {
             if (d.error) { showStatus('takm-status-msg', d.error, 'error'); return; }
             document.getElementById('takm-password').value = '';
             renderTakMasterState(d);
+            renderTakTrust(d, 'takm-trust', 'master');
             renderTakMasterSharing(d);
             renderTakMasterHome(d);
             showStatus('takm-status-msg', d.status === 'connected' ? 'Connected to the master TAK Server' : 'Saved', d.status === 'error' ? 'error' : 'success');
@@ -915,6 +1062,7 @@ function updateDashboard(data) {
 // Update statistics cards
 function updateStats(stats) {
     document.getElementById('total-clients').textContent = stats.total_clients || 0;
+    updateCapacity(stats);
     document.getElementById('uptime').textContent = formatUptime(stats.uptime_seconds || 0);
     document.getElementById('packets-sent').textContent = formatNumber(stats.packets_sent || 0);
     document.getElementById('packets-received').textContent = formatNumber(stats.packets_received || 0);
@@ -951,14 +1099,12 @@ function updateChannels(channels) {
 }
 
 // Update clients list
-// Which sign-in protocol a connected phone is using. "Secure" = the server is
-// verified by the phone and every packet is encrypted and checked. "Older
-// protocol" = an app from before that; it still works, less protected.
+// "Secure" = the phone verifies this server and every packet is encrypted
+// and checked. Every phone signs in that way (the older sign-in protocol was
+// removed from the server); older servers also showed "Older protocol".
 function protocolBadge(c) {
-    if (c.console) return '';
-    return c.secure
-        ? ' <span class="guest-badge" style="background:rgba(63,185,80,0.15);color:#3FB950;border-color:rgba(63,185,80,0.35)" title="Secure protocol: the phone verifies this server and every packet is encrypted and checked">Secure</span>'
-        : ' <span class="guest-badge" title="This app uses the older sign-in protocol. It works, but is less protected. Update the app.">Older protocol</span>';
+    if (c.console || !c.secure) return '';
+    return ' <span class="guest-badge" style="background:rgba(63,185,80,0.15);color:#3FB950;border-color:rgba(63,185,80,0.35)" title="Secure protocol: the phone verifies this server and every packet is encrypted and checked">Secure</span>';
 }
 
 // The server's identity key: put in every enrollment QR so a phone knows the
@@ -1446,6 +1592,11 @@ function renderUsersTable(items) {
         const disabledBadge = user.disabled
             ? `<div><span class="disabled-badge" title="${escapeHtml(disabledTitle(user))}">Disabled</span></div>`
             : '';
+        // The phone password was made for an old login name or another
+        // server key (credentials.go): it signs in nowhere until set again.
+        const pwBadge = user.password_state === 'reset needed'
+            ? `<div><span class="disabled-badge" title="The phone password was set under an old login name or on another server, so it no longer signs in. Set a new password (Edit). Phones enrolled by QR code keep working.">Set a new password</span></div>`
+            : '';
         const former = user.former_logins || [];
         const formerBadge = former.length
             ? `<div><span class="former-badge" title="${escapeHtml('Phones enrolled before a rename still sign in with: ' + former.map(f => f.name + (f.agency_id !== user.agency_id ? ' [' + f.agency_id + ']' : '')).join(', '))}">Formerly ${escapeHtml(former.map(f => f.name).join(', '))}</span></div>`
@@ -1479,7 +1630,7 @@ function renderUsersTable(items) {
             <tr class="${user.disabled ? 'user-disabled' : ''}">
                 <td><div class="user-avatar" style="background: ${avatarColor};">${escapeHtml(initial)}</div></td>
                 <td class="user-name-cell">${safeName || '<span style="color:#8B949E;">—</span>'}</td>
-                <td class="nowrap"><strong>${safeUsername}</strong>${disabledBadge}${guestBadge}${phonesBadge}${formerBadge}</td>
+                <td class="nowrap"><strong>${safeUsername}</strong>${disabledBadge}${pwBadge}${guestBadge}${phonesBadge}${formerBadge}</td>
                 <td style="text-align: center;">${statusDot}</td>
                 ${agencyCol}
                 <td>${roleCell}</td>
@@ -2642,6 +2793,54 @@ function renderBuilderList(wrap, existingHtml, addBuilder) {
 
 let maBuilderSeq = 0;                 // unique id for each new-patch builder
 const maBuilders = {};                // builderId -> Set(agencyId)
+
+// --- Ad-hoc groups (Mutual Aid page, super admin) ---------------------------
+// GET /api/adhoc-groups lists the live ones; DELETE
+// /api/adhoc-groups/{agency}/{channel} dissolves one.
+
+function fetchAdhocGroups() {
+    const list = document.getElementById('adhoc-list');
+    if (!list || currentRole !== 'super_admin') return;
+    fetch('/api/adhoc-groups')
+        .then(r => r.json())
+        .then(groups => renderAdhocGroups(Array.isArray(groups) ? groups : []))
+        .catch(err => { list.innerHTML = `<div class="dir-empty dir-empty-quiet">Could not load: ${escapeHtml(err.message)}</div>`; });
+}
+
+function renderAdhocGroups(groups) {
+    const list = document.getElementById('adhoc-list');
+    const count = document.getElementById('adhoc-count');
+    if (count) count.textContent = groups.length ? `${groups.length} live` : '';
+    if (!groups.length) {
+        list.innerHTML = '<div class="dir-empty dir-empty-quiet">No ad-hoc groups right now.</div>';
+        return;
+    }
+    groups.sort((a, b) => String(a.agency_id).localeCompare(String(b.agency_id)) || a.channel - b.channel);
+    list.innerHTML = groups.map(g => {
+        const since = g.created_at ? new Date(g.created_at).toLocaleString() : '';
+        const sub = [mapAgencyLabel(g.agency_id), 'channel ' + g.channel,
+            g.created_by ? 'started by ' + g.created_by : '', since ? 'since ' + since : ''].filter(Boolean).join(' · ');
+        return `<div class="dir-row adhoc-row">
+            <div class="dir-row-text">
+                <span class="dir-row-name">${escapeHtml(g.name || ('Group ' + g.channel))}</span>
+                <span class="dir-row-sub">${escapeHtml(sub)}</span>
+            </div>
+            <div class="dir-row-badges"><span class="dir-badge">${escapeHtml(String(g.members || 0))} member${g.members === 1 ? '' : 's'}</span></div>
+            <button class="btn-secondary adhoc-remove" onclick="removeAdhocGroup(${jsArg(g.agency_id)}, ${jsArg(g.channel)}, ${jsArg(g.name || '')})">Remove</button>
+        </div>`;
+    }).join('');
+}
+
+function removeAdhocGroup(agency, channel, name) {
+    if (!confirm(`Remove the ad-hoc group "${name || 'channel ' + channel}"? Its members are moved off channel ${channel}.`)) return;
+    fetch('/api/adhoc-groups/' + encodeURIComponent(agency) + '/' + encodeURIComponent(channel), { method: 'DELETE' })
+        .then(r => r.json().catch(() => ({})).then(d => {
+            if (!r.ok || d.error) throw new Error(d.error || ('Server error ' + r.status));
+            showStatus('adhoc-status', `Ad-hoc group "${name || channel}" removed`, 'success');
+            fetchAdhocGroups();
+        }))
+        .catch(err => { showStatus('adhoc-status', 'Could not remove: ' + err.message, 'error'); fetchAdhocGroups(); });
+}
 
 function fetchMutualAid() {
     // Load agencies (left pool) and existing links in parallel.
@@ -4017,12 +4216,10 @@ function applyUpdate() {
     fetch('/api/update/apply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            binary_url: latestRelease.binary_url,
-            binary_name: latestRelease.binary_name || '',
-            web_url: latestRelease.web_url || '',
-            checksum_url: latestRelease.checksum_url || ''
-        })
+        // The server installs the release its own GitHub lookup found and
+        // checks every file against the release's SHA256SUMS; it takes no
+        // download addresses from the browser.
+        body: JSON.stringify({})
     })
     .then(r => r.json())
     .then(data => {
@@ -6486,6 +6683,9 @@ function migRenderPreview(d, applied) {
         `${n('dashboard_new')} new and ${n('dashboard_replace')} replaced dashboard accounts; ` +
         `${n('agency_skip') + n('user_skip') + n('dashboard_skip')} skipped.`;
     if (id.replace) summary += applied ? ' The server identity key was replaced.' : ' The server identity key will be replaced.';
+    // Phone credentials are tied to the server identity key (credentials.go).
+    if (id.stale_imported) summary += ` ${id.stale_imported} imported phone account(s) have a password or phone keys made for another server key: they ${applied ? 'need' : 'will need'} a new password or QR code (import with the file's identity key to keep them working).`;
+    if (id.stale_here) summary += ` ${id.stale_here} phone account(s) already on this server ${applied ? 'need' : 'will need'} a new password or QR code, because the identity key is replaced.`;
     document.getElementById('mig-preview-summary').textContent = summary;
     document.getElementById('mig-preview-body').innerHTML = items.map(it => {
         const act = migActionText[it.action] || it.action;

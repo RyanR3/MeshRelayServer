@@ -2,11 +2,14 @@
 # module deploys). Settings come from .env next to this file, which the
 # installer writes:
 #
-#   MESHRELAY_VERSION=v4.14.0          image tag / version shown in the dashboard
+#   MESHRELAY_VERSION=v4.15.0          image tag / version shown in the dashboard
 #   MESHRELAY_WEB_PORT=8770             dashboard, on the host's 127.0.0.1 only
 #   MESHRELAY_PTT_PORT=5000             phones (UDP, public)
 #   MESHRELAY_ADMIN_PASSWORD=...        initial super admin password (first
-#                                       start only; ignored once accounts exist)
+#                                       start only; ignored once accounts exist).
+#                                       Left empty, the server makes one and
+#                                       writes it to initial_admin_password.txt
+#                                       in the data volume (never to the log).
 #   MESHRELAY_OIDC_*                    single sign-on (see oidc.go); optional
 #
 # A docker-compose.override.yml next to this file (written by the installer)
@@ -29,6 +32,11 @@ services:
     restart: unless-stopped
     environment:
       MESHRELAY_MANAGED: infratak
+      # Forwarded addresses are believed only from the proxy. In IP mode
+      # (MESHRELAY_TLS_SELF_SIGNED below) nothing is in front and the
+      # dashboard is published on every address: the server then ignores
+      # this setting, so a client cannot pick its own address with
+      # X-Forwarded-For (and slip past the sign-in lockout).
       MESHRELAY_TRUST_PROXY: "1"
       # Caddy on the host reaches the container through the Docker network's
       # gateway; the server looks that address up itself (no fixed subnet,

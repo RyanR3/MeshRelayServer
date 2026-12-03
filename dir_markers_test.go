@@ -633,6 +633,7 @@ type dirMarkRig struct {
 func newDirMarkRig(t *testing.T) *dirMarkRig {
 	t.Helper()
 	s := newWebTestServer(t)
+	s.setIdentity(nil) // marker UIDs without a server fingerprint (scUID)
 	s.config.DirChannelFile = filepath.Join(t.TempDir(), "dir.json")
 	s.agencies["dpw"] = &Agency{ID: "dpw", Name: "DPW"}
 	r := &dirMarkRig{s: s, now: lmrTestNow,
@@ -1115,7 +1116,8 @@ func TestSharedMarkerOverTakConnection(t *testing.T) {
 	s.dirByNumber = map[int]*DirChannel{d.Number: d}
 	f := startFakeTAK(t)
 	enrollPort, _ := strconv.Atoi(strings.Split(f.enroll.Listener.Addr().String(), ":")[1])
-	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
+	cfg := TakConfig{AgencyID: "ag", Host: "127.0.0.1", AllowLocal: true, // a TAK server on this machine, set up by a server admin
+		StreamPort: f.stream.Addr().(*net.TCPAddr).Port,
 		EnrollPort: enrollPort, Username: "dispatch", Callsign: "MeshRelay Dispatch", UID: "MeshRelay-Dispatch-ag-sc", Enabled: true}
 	if err := takEnroll(&cfg, "secret"); err != nil {
 		t.Fatalf("enroll: %v", err)

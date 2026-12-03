@@ -16,7 +16,7 @@ func TestChangePasswordNeedsCurrentPassword(t *testing.T) {
 	s.loginLimit = newSignInGuard(10, 50, 15*time.Minute, 15*time.Minute)
 	addTestSession(s, "fire2", "chief", "agency_admin", "fire") // a second session of the same account
 	key := userKey("fire", "chief")
-	s.users[key] = &UserAccount{Username: "chief", AgencyID: "fire", PasswordHash: hashPassword("initial-password-chief")}
+	s.users[key] = &UserAccount{Username: "chief", AgencyID: "fire", Password: tv("chief", "initial-password-chief")}
 	h := s.webHandler()
 	const path = "/api/admin/change-password"
 	oldHash := s.webAdmins[key].PasswordHash
@@ -45,7 +45,7 @@ func TestChangePasswordNeedsCurrentPassword(t *testing.T) {
 	if !checkPassword("a long new passphrase 1", s.webAdmins[key].PasswordHash) {
 		t.Error("dashboard store does not hold the new password")
 	}
-	if !checkPassword("a long new passphrase 1", s.users[key].PasswordHash) {
+	if !pwIs(s, s.users[key], "a long new passphrase 1") {
 		t.Error("PTT store (users.json) was not kept in step")
 	}
 	if s.webSessions["fire2"] != nil {

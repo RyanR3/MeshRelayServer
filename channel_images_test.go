@@ -500,7 +500,7 @@ func TestPhoneImageTableAndFetch(t *testing.T) {
 		t.Fatal("a2 got a1's talkgroup images")
 	}
 
-	// Fetch the logo in chunks (padded requests on a plain link).
+	// Fetch the logo in chunks.
 	fetchAll := func(addr *net.UDPAddr, who string, h string) ([]byte, byte) {
 		var got []byte
 		for i := 0; i < 50; i++ {
@@ -550,22 +550,6 @@ func TestPhoneImageTableAndFetch(t *testing.T) {
 		t.Fatal("image still fetchable after the channel was withdrawn")
 	}
 
-	// Plain link, small request: never a bigger answer.
-	sink.reset()
-	small := imageReq("alice", imageID(logo), 0, 0)
-	sendRaw(t, s, small, alice.addr)
-	for _, r := range sink.take(alice.addr) {
-		if len(r) > len(small) {
-			t.Fatalf("answer of %d bytes to a %d-byte plain request", len(r), len(small))
-		}
-	}
-	smallT := tableReq("alice", 0, 0)
-	sendRaw(t, s, smallT, alice.addr)
-	for _, r := range sink.take(alice.addr) {
-		if len(r) > len(smallT) {
-			t.Fatalf("table answer of %d bytes to a %d-byte request", len(r), len(smallT))
-		}
-	}
 	// A caller that is not signed in gets nothing.
 	stranger := &net.UDPAddr{IP: net.IPv4(10, 9, 9, 9), Port: 9}
 	sendRaw(t, s, imageReq("alice", imageID(logo), 0, 1150), stranger)
@@ -588,7 +572,7 @@ func TestImagesChangedNotice(t *testing.T) {
 	s, sink, _, ph, _, _ := imgPhoneServer(t)
 	plain := &net.UDPAddr{IP: net.IPv4(10, 0, 1, 50), Port: 7250}
 	addUser(s, "a1", "old", "old-password-123")
-	loginWith(t, s, sink, plain, "old", "a1", "old-password-123", 0)
+	loginWith(t, s, sink, plain, "old", "a1", "old-password-123")
 	join(s, plain, "old", 0)
 	s.handleHeartbeat(&HeartbeatPacket{Username: "old", Flags: HeartbeatFlagCatalog}, plain)
 	s.images.last = time.Time{}

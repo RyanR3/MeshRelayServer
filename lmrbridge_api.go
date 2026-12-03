@@ -205,8 +205,8 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 	owner := b.ownerAgency()
 	s.mu.Unlock()
 
-	// The gateway account is a normal PTT user, so the existing
-	// challenge-response auth path works with no special case.
+	// The gateway account is a normal PTT user, so the normal (encrypted)
+	// sign-in works with no special case.
 	if _, err := s.AddUser(req.Username, "LMR Gateway: "+b.displayName(), req.Password, owner, "user"); err != nil {
 		// Roll the bridge back so a failed account doesn't leave a dead row.
 		s.mu.Lock()
@@ -427,6 +427,7 @@ func (s *Server) handleDeleteLMRBridge(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.dropClientLocked(kickKeys[i])
 		delete(s.authenticatedAddrs, addr.String())
+		s.authMirror.Delete(addr.String())
 		delete(s.authAccounts, addr.String())
 		s.mu.Unlock()
 	}
@@ -448,6 +449,13 @@ func (s *Server) handleDeleteLMRBridge(w http.ResponseWriter, r *http.Request) {
 // writeJSONError keeps the handlers above terse.
 func writeJSONError(w http.ResponseWriter, code int, msg string) {
 	w.WriteHeader(code)
+	b, _ := json.Marshal(map[string]string{"error": msg})
+	w.Write(b)
+}
+
+// writeErrorBody writes {"error": msg} (status already written), JSON-encoded:
+// an error text with a quote in it used to make the reply invalid JSON.
+func writeErrorBody(w http.ResponseWriter, msg string) {
 	b, _ := json.Marshal(map[string]string{"error": msg})
 	w.Write(b)
 }

@@ -162,20 +162,7 @@ func remoteIP(remoteAddr string) net.IP {
 // lists in MESHRELAY_TRUSTED_PROXIES. (Host networking would keep the real
 // loopback address, but infra-TAK does not allow host namespaces.)
 func (s *Server) fromTrustedProxy(r *http.Request) bool {
-	if s.config == nil || !s.config.TrustProxy {
-		return false
-	}
-	ip := remoteIP(r.RemoteAddr)
-	if ip == nil {
-		return false
-	}
-	s.proxyNetsOnce.Do(func() { s.proxyNets = s.config.trustedProxyNets() })
-	for _, n := range s.proxyNets {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return s.trustedProxyIP(remoteIP(r.RemoteAddr))
 }
 
 // clientIP is the address of the person at the browser: the proxy's

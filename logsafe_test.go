@@ -199,21 +199,20 @@ func TestSignInWithLineBreakInNameLogsOneLine(t *testing.T) {
 	log.SetFlags(log.LstdFlags)
 	defer func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) }()
 
-	evil := "bob\r\n2026/11/26 01:00:00 Auth (challenge-response) success: user admin from 10.9.9.9:5000"
+	evil := "bob\r\n2026/11/26 01:00:00 Auth (secure) success: user admin from 10.9.9.9:5000"
 	a := udp(9555)
-	// Through the real parser, as it arrives off the wire.
-	pkt := []byte{PacketTypeAuthRequest}
-	pkt = putStrBytes(pkt, evil)
-	pkt = putStrBytes(pkt, strings.Repeat("0", 64))
-	pkt = putStrBytes(pkt, "")
-	s.handlePacket(pkt, a)
+	// Through the real handshake, as it arrives off the wire.
+	p := &secPhone{t: t, s: s, sink: sink, addr: a}
+	if p.signIn(evil, "", "whatever-password") == 1 {
+		t.Fatal("signed in")
+	}
 	sink.take(a)
 
 	out := buf.String()
 	if n := strings.Count(out, "\n"); n != 1 {
 		t.Fatalf("one sign-in wrote %d log lines:\n%s", n, out)
 	}
-	if !strings.Contains(out, `Auth failed: unknown user "bob\r\n2026/11/26 01:00:00 Auth (challenge-response) success: user admin from 10.9.9.9:5000" from 10.0.0.1:9555`) {
+	if !strings.Contains(out, `Auth failed: unknown user "bob\r\n2026/11/26 01:00:00 Auth (secure) success: user admin from 10.9.9.9:5000" from 10.0.0.1:9555 (secure)`) {
 		t.Fatalf("unexpected log line: %s", out)
 	}
 

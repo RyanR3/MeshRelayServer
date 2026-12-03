@@ -22,9 +22,15 @@ where `ptt` cannot pass through a parent folder (Ubuntu's home folders are `750`
 `acl` package if needed) instead of opening the folder to everyone. `/opt/MeshRelayServer`
 owned by your user works as well.
 
-Dashboard: `http://your-server-ip:8080`
-Login: `admin`, with the one-time password printed in the server log on first start
-(`journalctl -u ptt-server | grep -A1 'INITIAL ADMIN PASSWORD'`). You set a new one at first sign-in.
+Dashboard: `https://your-server-ip:8080` (a new install serves it over HTTPS with the server's
+own certificate; `install.sh` prints its fingerprint to compare with your browser's). Reach it
+from your own network or a VPN, never through a port forward: see
+[docs/HARDENING.md](docs/HARDENING.md) for the firewall, sandbox and backup checklist.
+Login: `admin`, with the one-time password the server writes on first start to
+`initial_admin_password.txt` in its data folder, readable by the service user only
+(`sudo cat /opt/MeshRelayServer/initial_admin_password.txt`, or wherever you installed it;
+`install.sh` prints the exact command). You set a new one at first sign-in, and the file is
+deleted then. The password is never written to the log.
 
 ### Update
 
@@ -98,6 +104,19 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   own link and the master go to the same TAK server, items are sent once and each TAK user is
   shown once. A console message to one TAK user is addressed to that user's UID, so the TAK
   Server delivers it to that user only.
+- **How the TAK server is recognised**: on every connection (streaming and API ports, agency
+  links and the master) the TAK server's certificate must chain to the CA stored at enrollment.
+  A CA-signed server certificate is accepted (renewals included) and its key is recorded. A
+  certificate that is not a server certificate (another TAK user's client certificate, for
+  example), or any certificate when enrollment returned no CA, is accepted only with the
+  recorded key: the first one seen is pinned (trust on first use; for links set up with an
+  earlier version that is the first connect after the upgrade, and the log says so with the
+  fingerprint). A different key is refused: the link stays down, the log and activity feed
+  say so, and Settings > TAK Server shows the new fingerprint with a "Trust new certificate"
+  button. Enrolling again clears the record. The streaming and API connections, like
+  enrollment, refuse addresses on this machine and link-local ones unless a server admin
+  set the link up (links already pointing at this machine keep working), and changing any
+  port needs the TAK password again.
 - **Emergency alerts on TAK**: the server's 911 alert is placed at the unit's own position
   (from the alert, the phone's location reports, or the unit's TAK position), draws no line
   to the dispatch contact, names the unit, and is sent again every 4 minutes while the
@@ -207,7 +226,9 @@ A MeshRelay LMR bridge is controlled by the agency that owns it, the licensee of
   inhibits its transmitter.
 - **Through its own channel**, the radio is keyed only by phones and consoles of agencies it
   is shared with that its transmit rule allows; guests only where allowed; one transmission
-  at most 60 seconds; one talker at a time.
+  at most 60 seconds (counted per login and per phone, so a new callsign does not start
+  the count again); one talker at a time. A person-to-person packet addressed to the
+  gateway's login is refused: the radio is reached only through its channel.
 - **There are two separate ways to give another agency the radio, each with its own
   control.** (A) *Share the bridge*: its channel (100-149) is pushed to every device of
   that agency, and the bridge's sharing list, "Who can transmit" and guest setting decide
@@ -337,6 +358,44 @@ ride along with its next keepalive). Transmitting is not changed: an empty chann
 still be talked on. The dispatch console shows "N listening" on its channel rows. Older
 apps see nothing new. Protocol for app developers: `docs/CHANNEL_COUNTS.md`.
 
+## Who is online (roster)
+
+Every phone is told who is online in its agency (and in agencies linked to it by mutual
+aid, labelled "callsign (Agency)"). Apps with roster v2 get the list in pages of at most
+1,100 bytes when they sign in, then only the changes, at most once a second, and a short
+check once a minute; they ask again if they ever miss something. That works for agencies of
+any size and never fragments on a mobile network. They are also no longer sent a copy of
+every other unit's heartbeat on their channel, which used to be the largest part of the
+server's work. Older apps keep the old roster (the whole list in one packet, on every join
+and leave and every 10 seconds); in an agency too big for one packet they see the first
+part of the list (own agency first, alphabetical), and the log says so once every 10
+minutes. Protocol for app developers: `docs/ROSTER.md`.
+
+## Dispatch console: talk to one unit
+
+On the dispatch console (`/command`), a unit's map popup has **Talk on channel**, **Talk to
+unit**, **Monitor** and **Message**; the units list and the emergency list have **Talk to
+unit** too. **Talk to unit** sends the dispatcher's voice to that one unit only, not its
+channel. The transmit area then reads "Direct: UNIT" (blue, "HOLD TO TALK TO UNIT"), and the
+mouse and the Space key talk to that unit until **Back to (channel)** is clicked. If the unit
+goes offline, the console goes back to the channel it had and says so.
+
+- The unit hears it as person-to-person ("direct") audio from "Dispatch (operator)", the
+  name a dispatch message from that console carries. Current apps play it with no update
+  (an Android phone whose MeshRelay screen is closed shows a notification instead, as it
+  does for direct talk from another phone).
+- Only phones and ATAK plugins of the console's own agency (a super admin: any agency) can be
+  talked to this way, never a radio gateway, Pi bridge, Zello or SIP link, a TAK-only user,
+  a disabled account or a guest whose inviter is disabled. A radio is reached on its channel.
+- No floor control (as between phones), the console's 60-second transmit limit, one unit at
+  a time. Not recorded, not transcribed and not heard by other consoles, like direct audio
+  between phones.
+- A unit can answer: on Android, the "Dispatch (operator) is calling you" banner opens a direct
+  talk screen to the console. The answer plays on that console only, shows "Direct from
+  UNIT" with a **Reply** button. A unit whose selected channel is encrypted cannot hear the
+  console's direct talk and its answer cannot be played on the console (the console has no
+  channel keys); the console says so for the answer. Answers must be Opus (the apps' default).
+
 ## Zello channels: listen only until you allow transmit
 
 A Zello bridge maps Zello Work channels onto MeshRelay channels (150-199). Every agency a
@@ -400,7 +459,7 @@ Edit `config.json`:
 {
   "ptt_port": 5000,        // UDP port for PTT communication
   "web_port": 8080,        // HTTP port for web dashboard
-  "max_clients": 1000,     // Maximum simultaneous clients
+  "max_clients": 1000,     // Maximum units online at once (0 = no limit; see Server capacity)
   "max_channels": 100,     // Maximum number of channels
   "log_level": "INFO"      // Logging level (DEBUG, INFO, WARN, ERROR)
 }
@@ -514,6 +573,7 @@ Add a `sip_gateway` block to `config.json`:
     "enabled": false,
     "sip_port": 5060,
     "mcx_platform_host": "mcx.example.com:5060",
+    "allowed_peers": ["203.0.113.10"],
     "mcx_domain": "example.com",
     "gateway_mcx_id": "gateway@example.com",
     "rtp_port_range": "20000-20100",
@@ -525,8 +585,13 @@ Add a `sip_gateway` block to `config.json`:
 ```
 
 `bridge_agency` + `bridge_channel` select which MeshRelay channel is bridged to
-the external MCX group. To test with a SIP softphone (Linphone/Zoiper), point it
-at the gateway's `sip_port` and send an INVITE — it is accepted and translated to
+the external MCX group. The gateway takes SIP only from `mcx_platform_host` and the
+addresses or CIDR ranges in `allowed_peers` (optional; empty means the MCX
+platform only): anyone else gets no answer, no audio and no floor, because this
+stub has no SIP authentication. At most 16 peers are kept, and a peer that has
+not sent REGISTER or INVITE for 10 minutes gets no more audio. Keep the
+gateway off unless you need it. To test with a SIP softphone (Linphone/Zoiper), point it
+at the gateway's `sip_port` from an address in `allowed_peers` and send an INVITE — it is accepted and translated to
 a floor grant on the bridged channel.
 
 > This is a **stub** (Step 5 of the MCX roadmap): it proves the translation layer
@@ -551,14 +616,117 @@ quote or line break inside a name shows as `\"` or `\n`, so every log entry
 stays on one line and the name cannot pose as the address. An exact fail2ban
 pattern: `Auth failed: (unknown user|wrong password for user) "(?:[^"\\]|\\.)*" from <HOST>`.
 
+### Callsigns
+
+- A phone (one signed-in address) holds at most 3 callsigns at once; a new
+  one past that replaces the one quiet longest. The server as a whole holds
+  at most `max_clients` units (1000 unless set; 0 = no limit): a JOIN of a
+  new callsign past it is refused and the phone is told to contact the
+  server administrator. See "Server capacity" below.
+- A callsign the server has not seen before may not start or end with a
+  space, contain invisible or direction-changing characters, mix Latin with
+  Cyrillic or Greek letters, or end in ` (Agency)` / ` [Agency]` naming an
+  agency on the server (rosters show other agencies' units that way).
+  Callsigns JOINed before keep working.
+- A message or call to `unit1 (Fire Dept)` reaches Fire Dept's `unit1`
+  only, never a unit whose own callsign looks like that.
+
+### Server capacity (`max_clients`)
+
+`max_clients` caps the unit records the server holds at once. What counts:
+
+- each callsign a phone has joined under: normally 1 per phone, at most 3
+  (a phone that joins under extra callsigns or "(label)" variants);
+- each radio gateway (LMR bridge app) login, which signs in like a phone;
+- each open dispatch console (`/command`). Consoles count toward the total
+  but are never refused: dispatch always connects.
+
+Zello bridges, TAK units shown on the map and ad-hoc groups do not count.
+
+The super admin sees "N of MAX units" on the dashboard's Connected Clients
+card and under Settings > Server Capacity, with a warning colour from 80%
+and an error colour at the limit, and can change the limit there (applied at
+once, saved to the config file; blank or 0 = no limit). The log gets one line
+when usage first crosses 80% (again only after it has dropped below 70%) and
+one line for the first refused JOIN in each 10-minute window.
+
+Sizing: set it to about 1.5 times the most units you expect online at once
+(people x callsigns each, plus gateways and consoles), so a busy incident
+does not hit it. Recommended limits (load tests on a 10-core laptop; the
+Raspberry Pi 5 figures are scaled from an earlier Pi test, not re-measured):
+
+| | Apps with roster v2 | Older apps |
+|---|---|---|
+| `max_clients`, Raspberry Pi 5 | 5,000 | 3,000 |
+| `max_clients`, 4-8 core server | 10,000 | 8,000 |
+| Units in one agency (with its mutual-aid partners) | no fixed limit (tested to 5,000 under 1%/s churn) | about 900: past what one packet carries (about 900 units on macOS, 6,500 on Linux) their roster is cut, and every join or leave sends the whole list to every older app of the agency (at most once a second) |
+| Normal-mode units on one channel | about 1,000 | about 500 (every heartbeat is copied to every older app on the channel) |
+
+Memory is about 15-25 KB per unit online plus about 40 MB. Each talker on a
+channel is sent to every listener on it, roughly 20-40 kbit/s per listener
+with packet overhead: the uplink is usually the limit before the server is.
+
+On Linux, let the server have the UDP buffers it asks for (it logs what it
+got at start-up; the default 208 KB overflows during a sign-in storm):
+
+```bash
+echo 'net.core.rmem_max=8388608
+net.core.wmem_max=4194304' | sudo tee /etc/sysctl.d/90-meshrelay.conf
+sudo sysctl --system
+```
+
+Optionally, Settings > Server Capacity (super admin) also sets a minimum
+Android / iOS app version: older apps are refused at sign-in and told to
+update (`min_client_versions`, `refuse_unversioned_clients` in config.json;
+off by default).
+
+### Ad-hoc groups
+
+Ad-hoc groups made from the phones share channels 50-98 with mutual-aid
+links. One login account may have 3 live groups and one agency 10; a group
+that nobody but its creator has joined within 15 minutes is dissolved. Only
+someone who was invited can join a group. The super admin can list them with
+`GET /api/adhoc-groups` and dissolve one with
+`DELETE /api/adhoc-groups/{agency}/{channel}` (not yet on the dashboard).
+
+### Recordings and history on the phones
+
+A phone's requests for channel history and recordings are rate-limited per
+signed-in address: 20 at once, then one every 2 seconds, and one recording
+playing at a time (a newer request waits for it). Each login account may pull
+30 MB at once and then 50 KB a second; a 10-minute recording is about 2 MB. A
+request over the budget is dropped and the app asks again later.
+
+### Wrong passwords and the log
+
+- 10 wrong passwords from one address (an IPv4 address or an IPv6 /64) in
+  5 minutes make that address wait 5 minutes. 50 against one account, from
+  many addresses, put the account "under guard" for 5 minutes: only
+  addresses that signed in to it before are accepted.
+- Only failures of the encrypted phone sign-in count: one needs the
+  server's hello reply, which goes to the real address, so nobody can make
+  failures for someone else's address by forging packets. The old
+  (challenge-response) sign-in is gone; its packets are not counted at all
+  (`docs/UPGRADING-old-sign-in-removal.md`).
+- Packets from addresses that are not signed in do not get a log line each:
+  unparseable packets, plaintext packets (everything outside a secure
+  session), JOINs before sign-in and refusals while locked are counted, and one summary line a minute says how many
+  (`Unauthenticated UDP traffic in the last minute ...`). `Auth failed`
+  lines are still written, up to 10 at once and then 10 per 5 minutes per
+  address, and 120 at once then 2 a second for the whole server; past that
+  they are counted in the summary. The fail2ban pattern above still matches
+  every `Auth failed` line that is written (encrypted sign-ins add
+  ` (secure)` after the address). The web server's own error lines
+  (`http: TLS handshake error ...`) share the same budget.
+
 ## Moving users to another server
 
 Settings -> Move Users to Another Server (super admin only):
 
 1. On the old server, choose all agencies or one, type a passphrase and
    download the export. The file is encrypted (scrypt + AES-256-GCM) and
-   holds the agencies, the phone accounts with their passwords and phone keys,
-   and the dashboard accounts.
+   holds the agencies, the phone accounts with the verifiers of their
+   passwords and phone keys, and the dashboard accounts.
 2. On the new server, upload the file with the passphrase and press
    **Preview**. Nothing changes until you press **Import**. Existing accounts
    are kept unless you choose to replace them. Guests and dashboard accounts
@@ -566,9 +734,17 @@ Settings -> Move Users to Another Server (super admin only):
    `users.json` and `web_admins.json` are saved next to them first
    (`*.before-import-<time>`).
 
-Passwords and phone keys work on the new server as they are.
+Passwords and phone keys are stored as sign-in verifiers tied to the
+server's identity key (docs/CREDENTIALS.md). They work on the new server
+only when it gets the same key: tick *Include this server's identity key*
+when exporting and *Use the server identity key from the file* when
+importing. Without it the imported accounts need a new password or QR code
+(the preview says how many), and replacing a server's key makes its own
+accounts' credentials useless the same way (the preview counts those too).
+Files exported by servers up to v4.14.0 hold the old password hashes; they
+are converted on import and work either way.
 
-Phones remember the server's identity key for the address they connect to:
+Phones also remember the server's identity key for the address they connect to:
 - **Same address (for example a DNS name moved to the new machine):** tick
   *Include this server's identity key* when exporting and *Use the server
   identity key from the file* when importing. The phones then connect without
@@ -602,50 +778,62 @@ Not moved, to set up again by hand:
 `install.sh` needs a Debian-family system with systemd. Those are the systems it is tested
 on; older releases may work but are not tested.
 
-The server is lightweight — a $4-6/mo VPS (DigitalOcean, Vultr, Linode) handles 100+ concurrent PTT users comfortably. Each connected client uses ~10 KB of memory. CPU usage stays under 5% at idle and scales with active audio traffic.
+The server is lightweight — a $4-6/mo VPS (DigitalOcean, Vultr, Linode) handles 100+ concurrent PTT users comfortably. Each connected client uses ~15-25 KB of memory (see Server capacity). CPU usage stays under 5% at idle and scales with active audio traffic.
 
 ## Firewall Configuration
 
-Open required ports:
+Phones need UDP 5000 from anywhere; the dashboard only from your own networks.
+`install.sh` sets UFW up that way. By hand:
 
 ```bash
 # UFW (Ubuntu)
-sudo ufw allow 5000/udp  # PTT communication
-sudo ufw allow 8080/tcp  # Web dashboard
-
-# iptables
-sudo iptables -A INPUT -p udp --dport 5000 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
+sudo ufw allow 5000/udp                                         # PTT communication
+sudo ufw allow from 192.168.0.0/16 to any port 8080 proto tcp   # dashboard: your LAN / admin networks only
 ```
+
+Do not port-forward the dashboard to the internet: reach it over a VPN or from
+allowed addresses. `docs/HARDENING.md` has nftables and UFW rules with a
+per-source UDP rate limit, a systemd sandbox drop-in, and the rest of the
+operator checklist (service user, file permissions, backups, logs, updates).
 
 ## Android App Integration
 
-### Update App to Use Server Mode
-
-The Android app will need modifications to support server mode:
-
-1. **Add Server Settings**: Configure server IP and port
-2. **Replace Multicast**: Use UDP to server instead of multicast groups
-3. **Join Protocol**: Send JOIN packet on connection
-4. **Heartbeat**: Send periodic heartbeats to stay connected
-
 ### Connection Flow
 
-1. **Client connects** → Sends JOIN packet with username and channel
-2. **Server registers** client and adds to channel
-3. **Client sends heartbeat** every 10 seconds
-4. **Audio/text** relayed to all clients in same channel
-5. **Client disconnects** or times out → Removed from channel
+1. **Client signs in** with the encrypted sign-in (password, QR device key or QR token;
+   `docs/SECURE_PROTOCOL.md`). Every later packet travels inside that secure session; the
+   server drops plaintext packets from the network.
+2. **Client joins** → sends a JOIN packet with its callsign and channel
+3. **Server registers** the unit and adds it to the channel
+4. **Client sends heartbeat** every 10 seconds
+5. **Audio/text** relayed to all clients in same channel
+6. **Client disconnects** or times out → Removed from channel
 
 ## API Endpoints
 
 ### REST API
 
+A POST, PUT, PATCH or DELETE to `/api/` that carries a JSON body must send
+`Content-Type: application/json`. A body labelled `text/plain`,
+`application/x-www-form-urlencoded` or (outside the file uploads)
+`multipart/form-data` is refused with 403, and so is a request whose `Origin`
+or `Sec-Fetch-Site` header shows it came from another site. Note that
+`curl -d` labels its body as a form unless you add
+`-H 'Content-Type: application/json'`. Scripts that send no `Origin` are
+otherwise unaffected.
+
 - `GET /api/stats` - Server statistics
 - `GET /api/clients` - List of connected clients
 - `GET /api/channels` - Channel information
-- `GET /api/config` - Current configuration
-- `POST /api/config` - Update configuration
+- `GET /api/config` - Current configuration (super admin)
+- `POST /api/config` - Change the settings that may be changed at run time (super admin):
+  `max_clients`, `max_channels`, `recording_retention_days`, `dir_channels_per_agency`,
+  `dir_map_markers_max`, `adhoc_group_audio_tag`, `min_client_versions`,
+  `refuse_unversioned_clients`, `extended_channels`, `cross_agency_emergency`,
+  `mcptt_domain`, `log_level`. Applied at once and saved to the
+  file given with `-config`. Paths, ports, bind addresses, TLS files, proxy trust, the SIP
+  gateway and debug switches are file-only: a request that changes one is refused (400)
+  and changes nothing; sending one back with its current value is accepted.
 - `POST /api/admin/change-password` - Change your own dashboard password:
   `{"current_password": "...", "new_password": "..."}`. `current_password` may be left
   out only during the forced change at first sign-in. Ends the account's other sessions.
@@ -664,7 +852,8 @@ The Android app will need modifications to support server mode:
 
 ## Packet Protocol
 
-All packets start with a type byte, followed by payload:
+All packets start with a type byte, followed by payload. They travel only inside an
+encrypted session (packet `0x44`, docs/SECURE_PROTOCOL.md); the basic ones:
 
 ### Audio Packet (0x00)
 ```
@@ -695,9 +884,9 @@ All packets start with a type byte, followed by payload:
 ## Performance
 
 - **Latency**: <10ms relay time (local network)
-- **Throughput**: Handles 1000+ concurrent clients
-- **Memory**: ~10-50 MB base + ~10KB per client
-- **CPU**: <5% on modern hardware (idle), scales with traffic
+- **Throughput**: 10,000 units with 5-10% of channels talking on a 4-8 core server (apps with roster v2); see "Server capacity"
+- **Memory**: ~40 MB base + ~15-25 KB per unit online
+- **CPU**: 10,000 idle units with roster v2 use about 15% of one core
 
 ## Troubleshooting
 
@@ -751,7 +940,7 @@ The version comes from the git tag only; a build without `-X main.Version` repor
 ### Running in Development
 
 ```bash
-go run *.go
+go run .
 ```
 
 ### Cross-Compilation

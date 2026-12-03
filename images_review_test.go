@@ -148,8 +148,9 @@ func TestImageDecodeLimits(t *testing.T) {
 	}
 	// A body that is not a multipart form: 400, not 413.
 	is := newImgServer(t)
+	// (A form-encoded body never reaches the handler: web_csrf.go refuses it.)
 	req := httptest.NewRequest("POST", "/api/channel-images", strings.NewReader("kind=logo"))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", "application/octet-stream")
 	req.AddCookie(&http.Cookie{Name: "session", Value: "fireadmin"})
 	rec := httptest.NewRecorder()
 	is.h.ServeHTTP(rec, req)

@@ -9,19 +9,18 @@ package main
 // that has not signed in may therefore land on a third party, so:
 //
 //  1. A reply to an unauthenticated request is never larger than the request,
-//     with two exceptions that today's apps need: the sign-in challenge (0x0E,
-//     33 bytes) and the secure hello reply (0x41, 115 bytes). Every app sends
-//     a shorter request for those (0x0D is 3 + name + agency bytes, the hello
-//     is 50 bytes).
-//  2. Those two larger replies come out of a budget: per source address
-//     (IPv4, or an IPv6 /64) and for the whole server. Inside the budget a
-//     short request is answered as before. Past it, a short challenge request
-//     gets no answer and a short hello gets the 18-byte retry cookie (0x45),
+//     with one exception that today's apps need: the secure hello reply
+//     (0x41, 115 bytes) to a 50-byte hello.
+//  2. That larger reply comes out of a budget: per source address (IPv4, or
+//     an IPv6 /64) and for the whole server. Inside the budget a short hello
+//     is answered as before. Past it, it gets the 18-byte retry cookie (0x45),
 //     which is smaller than the hello; an app that returns the cookie has
 //     proved it receives at that address and is answered in full.
-//  3. A request padded to at least the size of its reply is not amplifying
-//     and is always answered (docs/SECURE_PROTOCOL.md, "Padding"). Apps that
-//     pad close the amplification factor completely.
+//  3. A hello padded to at least the size of its reply is not amplifying and
+//     is always answered (docs/SECURE_PROTOCOL.md, "Padding").
+//  4. The update notice for apps that still try the old sign-in (server.go,
+//     sendUpdateNotice) is sent only when no larger than the request, and
+//     also takes from the budget, so it cannot be used to flood a victim.
 //
 // The budget is sized so that sign-ins are never slowed in normal use: a few
 // hundred phones reconnecting at once after a server restart fit in the burst.
@@ -40,9 +39,9 @@ import (
 
 const (
 	// Per source address: a burst, then a steady rate. One phone sign-in is
-	// at most a few short requests (the app may open two connections, and
-	// retries a lost challenge up to three times); a carrier NAT can put
-	// several phones behind one address.
+	// at most a few short hellos (the app may open two connections, and
+	// retries a lost hello); a carrier NAT can put several phones behind one
+	// address.
 	smallReplyPerSrcBurst = 32
 	smallReplyPerSrcRate  = 2.0 // per second
 
@@ -58,9 +57,17 @@ const (
 	// the limit stricter for them.
 	smallReplyBuckets = 8192
 
-	challengeReplyLen = 1 + 32                // 0x0E | nonce
-	secHelloReplyLen  = 3 + 32 + 32 + 16 + 32 // 0x41 | ver | slot | eS | S | sNonce | tag
+	secHelloReplyLen = 3 + 32 + 32 + 16 + 32 // 0x41 | ver | slot | eS | S | sNonce | tag
 )
+
+// monoBase / monoNanos: the token buckets and once-a-minute reports count
+// time on the monotonic clock. They used wall-clock nanoseconds, so a clock
+// set back (an NTP step, a board without a real-time clock) stopped every
+// bucket refilling, and every summary, until the clock caught up: sign-in
+// replies past the burst stayed refused meanwhile.
+var monoBase = time.Now()
+
+func monoNanos(t time.Time) int64 { return t.Sub(monoBase).Nanoseconds() + 1 }
 
 type tokenBucket struct {
 	tokens float64
@@ -69,6 +76,11 @@ type tokenBucket struct {
 
 // take spends one token if there is one.
 func (b *tokenBucket) take(now int64, rate, burst float64) bool {
+	return b.takeN(now, rate, burst, 1)
+}
+
+// takeN spends n tokens if there are that many.
+func (b *tokenBucket) takeN(now int64, rate, burst, n float64) bool {
 	if b.last == 0 {
 		b.tokens, b.last = burst, now
 	}
@@ -79,10 +91,10 @@ func (b *tokenBucket) take(now int64, rate, burst float64) bool {
 		}
 		b.last = now
 	}
-	if b.tokens < 1 {
+	if b.tokens < n {
 		return false
 	}
-	b.tokens--
+	b.tokens -= n
 	return true
 }
 
@@ -112,7 +124,7 @@ func (g *smallReplyGate) allow(ip net.IP) bool {
 	now := g.clock()
 	idx := g.bucketFor(ip)
 	g.mu.Lock()
-	ns := now.UnixNano()
+	ns := monoNanos(now)
 	ok := g.src[idx].take(ns, smallReplyPerSrcRate, smallReplyPerSrcBurst)
 	if ok {
 		ok = g.global.take(ns, smallReplyGlobalRate, smallReplyGlobalBurst)
@@ -146,10 +158,10 @@ func (g *smallReplyGate) bucketFor(ip net.IP) int {
 func (g *smallReplyGate) noteRefused(now time.Time) {
 	n := g.refused.Add(1)
 	last := g.lastReport.Load()
-	if now.UnixNano()-last < int64(time.Minute) {
+	if monoNanos(now)-last < int64(time.Minute) {
 		return
 	}
-	if g.lastReport.CompareAndSwap(last, now.UnixNano()) {
+	if g.lastReport.CompareAndSwap(last, monoNanos(now)) {
 		g.refused.Add(-n)
 		log.Printf("Sign-in replies limited: %d short unauthenticated request(s) not answered in full in the last minute (possible forged-source flood)", n)
 	}
@@ -163,45 +175,6 @@ func (s *Server) unauthReplyAllowed(reqLen, replyLen int, addr *net.UDPAddr) boo
 		return true
 	}
 	return s.smallReplies.allow(addr.IP)
-}
-
-// sendNoLarger sends reply only when it is no larger than the request it
-// answers. For replies to addresses that have not signed in.
-func (s *Server) sendNoLarger(reqLen int, reply []byte, addr *net.UDPAddr) bool {
-	if len(reply) > reqLen {
-		return false
-	}
-	s.sendPacket(reply, addr)
-	return true
-}
-
-// wireLenChallengeReq is how many bytes a challenge request took on the wire:
-// what was received (WireLen, set by the packet parser) and never less than
-// its fields need (direct calls in tests leave WireLen 0).
-func wireLenChallengeReq(p *AuthChallengeRequestPacket) int {
-	n := 1 + 2 + len(p.Username)
-	if p.AgencyID != "" {
-		n += 2 + len(p.AgencyID)
-	}
-	if p.WireLen > n {
-		return p.WireLen
-	}
-	return n
-}
-
-// wireLenAuthReq: the same for an auth request.
-func wireLenAuthReq(p *AuthRequestPacket) int {
-	n := 1 + 2 + len(p.Username) + 2 + len(p.PasswordHash)
-	if p.AgencyID != "" || p.Flags != 0 {
-		n += 2 + len(p.AgencyID)
-	}
-	if p.Flags != 0 {
-		n++
-	}
-	if p.WireLen > n {
-		return p.WireLen
-	}
-	return n
 }
 
 // helloCookieOK: the hello carries the retry cookie for addr (current or

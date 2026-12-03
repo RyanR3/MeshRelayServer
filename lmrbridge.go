@@ -54,7 +54,7 @@ type LMRBridge struct {
 
 	// Gateway login. The MeshRelay Gateway app authenticates with these. The
 	// account is a real UserAccount (created alongside the bridge) so the
-	// existing challenge-response auth path works unchanged; Username is kept
+	// normal (encrypted) sign-in works unchanged; Username is kept
 	// here as the link between bridge and account.
 	Username string `json:"username"`
 

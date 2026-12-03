@@ -290,7 +290,7 @@ func (s *Server) signInCandidatesLocked(agencyID, username string) []signInCand 
 // and the credential is still one it accepts through that name. former
 // reports whether it now resolves through a former login (an admin may have
 // renamed the account in between). Caller holds s.mu.
-func (s *Server) credStillValidLocked(agencyID, username string, user *UserAccount, hash, token, deviceID string) (ok, former bool) {
+func (s *Server) credStillValidLocked(agencyID, username string, user *UserAccount, v *Verifier, token, deviceID string) (ok, former bool) {
 	for _, c := range s.signInCandidatesLocked(agencyID, username) {
 		if c.user != user {
 			continue
@@ -302,7 +302,7 @@ func (s *Server) credStillValidLocked(agencyID, username string, user *UserAccou
 				return false, former
 			}
 			for _, d := range user.Devices {
-				if d.ID == deviceID && d.Hash == hash {
+				if d.ID == deviceID && d.hasVerifier(v) {
 					return true, former
 				}
 			}
@@ -314,7 +314,7 @@ func (s *Server) credStillValidLocked(agencyID, username string, user *UserAccou
 			et := s.enrollmentTokens[token]
 			return et != nil && et.Username == user.Username && et.AgencyID == user.AgencyID, false
 		default:
-			return !former && user.PasswordHash == hash, former
+			return !former && v != nil && user.Password == v, former
 		}
 	}
 	return false, false
@@ -376,7 +376,15 @@ func (s *Server) afterDeviceSignInLocked(u *UserAccount, sentAgency, deviceID st
 		return ""
 	}
 	if former || (sentAgency != "" && sentAgency != u.AgencyID) {
-		return loginHint(u)
+		// Only a key that can sign in under the current name is told to
+		// use it: the server holds verifiers, not the key, so it cannot
+		// make one for a name the key never had (credentials.go).
+		for _, d := range u.Devices {
+			if d.ID == deviceID && d.verifierFor(u.Username, s.identityTag()) != nil {
+				return loginHint(u)
+			}
+		}
+		return ""
 	}
 	if adoptedCurrentLoginLocked(u, deviceID) {
 		log.Printf("Device key %s of %q [%s] now signs in with the current login name: its former login is no longer needed",

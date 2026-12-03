@@ -230,19 +230,24 @@ func (s *Server) createInvitedGuest(req *GuestInviteRequest, addr *net.UDPAddr) 
 		username = fmt.Sprintf("%s-%d", base, i)
 	}
 
-	// The QR carries this password; the account stores only its hash, the
-	// same way a dashboard enrollment QR binds an account.
+	// The QR carries this password; the account stores only its verifier.
 	password := randomHex(16)
 	expires := now.Add(time.Duration(hours) * time.Hour)
 	display := strings.TrimSpace(req.Name)
 	if display == "" {
 		display = "Guest"
 	}
+	// Its verifier (credentials.go): one derivation, a guest invite is rare
+	// (a few per inviter).
+	pw := s.passwordVerifier(password, username)
+	if pw == nil {
+		return fail("The server couldn't save the guest account")
+	}
 	key := userKey(inviter.AgencyID, username)
 	s.users[key] = &UserAccount{
 		Username:       username,
 		Name:           display + " (guest of " + inviter.Username + ")",
-		PasswordHash:   hashPassword(password),
+		Password:       pw,
 		AgencyID:       inviter.AgencyID,
 		Role:           "user",
 		CreatedAt:      now.Format(time.RFC3339),

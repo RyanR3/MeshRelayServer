@@ -9,11 +9,13 @@ import (
 	"encoding/binary"
 	mrand "math/rand"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
 
-// challengeReqBytes is what every app sends today: 0x0D | str name | [str agency].
+// challengeReqBytes is what apps of the old sign-in send first: 0x0D | str
+// name | [str agency].
 func challengeReqBytes(name, agency string) []byte {
 	b := []byte{PacketTypeAuthChallengeReq}
 	b = binary.BigEndian.AppendUint16(b, uint16(len(name)))
@@ -25,16 +27,17 @@ func challengeReqBytes(name, agency string) []byte {
 	return b
 }
 
-// paddedChallengeReq is what a future app should send: name, agency (may be
-// empty) and zero padding to at least the 33-byte reply.
-func paddedChallengeReq(name, agency string) []byte {
-	b := []byte{PacketTypeAuthChallengeReq}
+// oldAuthReqBytes is the old sign-in's second step: 0x08 | str name | str
+// proof (64 hex characters) | [str agency].
+func oldAuthReqBytes(name, agency, proof string) []byte {
+	b := []byte{PacketTypeAuthRequest}
 	b = binary.BigEndian.AppendUint16(b, uint16(len(name)))
 	b = append(b, name...)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(agency)))
-	b = append(b, agency...)
-	for len(b) < challengeReplyLen {
-		b = append(b, 0)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(proof)))
+	b = append(b, proof...)
+	if agency != "" {
+		b = binary.BigEndian.AppendUint16(b, uint16(len(agency)))
+		b = append(b, agency...)
 	}
 	return b
 }
@@ -61,22 +64,34 @@ func sentBytes(pkts [][]byte) (n, count int) {
 	return n, len(pkts)
 }
 
-// A forged flood of short challenge requests "from" one victim: the victim
-// receives at most the per-source budget, not one reply per request.
-func TestForgedChallengeFloodAtOneVictimIsBounded(t *testing.T) {
+// A forged flood of old sign-in packets "from" one victim: a short
+// challenge request gets nothing at all, and the update notice (no larger
+// than the request) goes out at most within the per-source budget.
+func TestForgedOldSignInFloodAtOneVictimIsBounded(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	clk := &fakeClock{t: time.Now()}
 	s.smallReplies.now = clk.now
 	victim := net.IPv4(192, 0, 2, 77)
-	req := challengeReqBytes("a", "") // 4 bytes, the reviewer's example
+	short := challengeReqBytes("a", "") // 4 bytes, the reviewers' example
+	long := oldAuthReqBytes("pa-invented-user", "", strings.Repeat("0", 64))
 	sentIn, out, replies := 0, 0, 0
 	const seconds, perSecond = 10, 1000
 	for sec := 0; sec < seconds; sec++ {
 		for i := 0; i < perSecond; i++ {
 			a := &net.UDPAddr{IP: victim, Port: 1024 + i}
-			s.handlePacket(req, a)
-			sentIn += len(req)
-			n, c := sentBytes(sink.take(a))
+			s.handlePacket(short, a)
+			if n, _ := sentBytes(sink.take(a)); n != 0 {
+				t.Fatalf("a %d-byte challenge request got %d bytes back", len(short), n)
+			}
+			s.handlePacket(long, a)
+			sentIn += len(short) + len(long)
+			pk := sink.take(a)
+			for _, p := range pk {
+				if len(p) > len(long) {
+					t.Fatalf("a %d-byte reply to a %d-byte request", len(p), len(long))
+				}
+			}
+			n, c := sentBytes(pk)
 			out += n
 			replies += c
 		}
@@ -92,14 +107,14 @@ func TestForgedChallengeFloodAtOneVictimIsBounded(t *testing.T) {
 	}
 }
 
-// Forged requests from random sources: the whole server's reply volume is
-// bounded by the global budget.
-func TestForgedChallengeFloodFromRandomSourcesIsBounded(t *testing.T) {
+// Forged old sign-in packets from random sources: the whole server's reply
+// volume is bounded by the global budget.
+func TestForgedOldSignInFloodFromRandomSourcesIsBounded(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	clk := &fakeClock{t: time.Now()}
 	s.smallReplies.now = clk.now
 	rng := mrand.New(mrand.NewSource(1))
-	req := challengeReqBytes("a", "")
+	req := oldAuthReqBytes("a", "", strings.Repeat("0", 64))
 	const seconds, perSecond = 5, 5000
 	replies := 0
 	for sec := 0; sec < seconds; sec++ {
@@ -151,8 +166,7 @@ func TestForgedHelloFloodIsBoundedAndRetryIsSmaller(t *testing.T) {
 }
 
 // Past the budget, a hello that returns the cookie (the sender receives at
-// that address) and a padded hello are still answered in full; so is a
-// padded challenge request.
+// that address) and a padded hello are still answered in full.
 func TestPaddedRequestsAndCookiesBypassTheBudget(t *testing.T) {
 	s, sink := newSecServer(t)
 	clk := &fakeClock{t: time.Now()}
@@ -161,18 +175,9 @@ func TestPaddedRequestsAndCookiesBypassTheBudget(t *testing.T) {
 	a := &net.UDPAddr{IP: ip, Port: 5555}
 	// Spend this address's budget.
 	for i := 0; i < smallReplyPerSrcBurst*2; i++ {
-		s.handlePacket(challengeReqBytes("medic", "a1"), a)
+		s.handlePacket(shortHello(), a)
 	}
 	sink.take(a)
-	s.handlePacket(challengeReqBytes("medic", "a1"), a)
-	if n := len(sink.take(a)); n != 0 {
-		t.Fatal("short request answered past the budget")
-	}
-	s.handlePacket(paddedChallengeReq("medic", "a1"), a)
-	got := sink.take(a)
-	if len(got) != 1 || got[0][0] != PacketTypeAuthChallenge || len(got[0]) != challengeReplyLen {
-		t.Fatalf("padded challenge request not answered: %v", got)
-	}
 
 	// Hello: short -> retry; same hello with the cookie -> full reply.
 	h := shortHello()
@@ -215,47 +220,31 @@ func countFirst(pkts [][]byte, t byte) int {
 }
 
 // A reconnect storm (every phone at once after a restart) is not slowed: 400
-// phones from different addresses, each asking twice, all get a challenge and
-// sign in; and 60 phones behind one carrier NAT address all sign in when they
-// retry a few seconds apart, as the apps do.
+// phones from different addresses, each sending a second hello (the app's
+// second connection), all sign in; and 60 phones behind one carrier NAT
+// address all sign in (past the budget they return the cookie, as the apps
+// do).
 func TestReconnectStormSignsInUnhindered(t *testing.T) {
 	s, sink := newSecTestServer(t)
 	addUser(s, "a1", "medic", "medic-password-1")
 	for i := 0; i < 400; i++ {
 		a := &net.UDPAddr{IP: net.IPv4(100, 64, byte(i/250), byte(i%250+1)), Port: 30000}
-		s.handlePacket(challengeReqBytes("medic", "a1"), a) // the app's second connection
+		s.handlePacket(shortHello(), a) // the app's second connection
 		sink.take(a)
 		if !login(t, s, sink, a, "medic", "a1", "medic-password-1") {
 			t.Fatalf("phone %d refused during the storm", i)
 		}
 	}
-	// Behind one NAT address: the first ones go straight in, the rest when
-	// they retry (the app retries the challenge every 2 s).
-	clk := &fakeClock{t: time.Now()}
-	s.smallReplies.now = clk.now
 	nat := net.IPv4(100, 70, 0, 1)
-	waiting := map[int]bool{}
 	for i := 0; i < 60; i++ {
-		waiting[i] = true
-	}
-	for round := 0; round < 30 && len(waiting) > 0; round++ {
-		for i := range waiting {
-			a := &net.UDPAddr{IP: nat, Port: 20000 + i}
-			sink.take(a)
-			s.handlePacket(challengeReqBytes("medic", "a1"), a)
-			if countFirst(sink.take(a), PacketTypeAuthChallenge) == 1 {
-				delete(waiting, i)
-			}
+		if !login(t, s, sink, &net.UDPAddr{IP: nat, Port: 20000 + i}, "medic", "a1", "medic-password-1") {
+			t.Fatalf("phone %d behind one NAT refused", i)
 		}
-		clk.advance(2 * time.Second)
-	}
-	if len(waiting) > 0 {
-		t.Fatalf("%d phones behind one NAT never got a challenge", len(waiting))
 	}
 }
 
 // Every packet type from an address that has not signed in: no reply larger
-// than the request, except the two budgeted sign-in replies.
+// than the request, except the budgeted hello reply.
 func TestNoUnauthenticatedReplyLargerThanRequest(t *testing.T) {
 	s, sink := newSecServer(t)
 	addUser(s, "a1", "medic", "medic-password-1")
@@ -274,8 +263,7 @@ func TestNoUnauthenticatedReplyLargerThanRequest(t *testing.T) {
 						if len(p) <= len(pkt) {
 							continue
 						}
-						if (typ == int(PacketTypeAuthChallengeReq) && p[0] == PacketTypeAuthChallenge) ||
-							(typ == int(PacketTypeSecHello) && p[0] == PacketTypeSecHelloReply) {
+						if typ == int(PacketTypeSecHello) && p[0] == PacketTypeSecHelloReply {
 							continue // budgeted
 						}
 						t.Fatalf("type 0x%02x, %d-byte request from %v: %d-byte reply 0x%02x to %s",

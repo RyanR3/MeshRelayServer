@@ -947,15 +947,9 @@ func (s *Server) handleCatalogRequest(req *CatalogRequest, addr *net.UDPAddr) {
 	} else {
 		version = s.catalogVersionFor(agency)
 	}
-	// One datagram, never fragmented. On a link without a secure session a
-	// forged source address is possible, so the answer is never larger than
-	// the request (amplification.go's rule); a phone pads its request to get
-	// bigger pages there (docs/SHARED_CHANNELS.md section 7).
-	max := catalogMaxResponse
-	if !s.addrIsSecure(addr.String()) && req.WireLen < max {
-		max = req.WireLen
-	}
-	s.sendPacket(buildCatalogPage(filterCatalog(entries, req), req, version, max,
+	// One datagram, never fragmented. (It goes only inside the phone's
+	// secure session, so a forged source address cannot receive it.)
+	s.sendPacket(buildCatalogPage(filterCatalog(entries, req), req, version, catalogMaxResponse,
 		func(e *CatalogEntry) {
 			setCanTalk(e, agency, acct, guest)
 			e.withImage = images // image ids only for an image-capable phone
