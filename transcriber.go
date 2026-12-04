@@ -401,8 +401,13 @@ func (t *Transcriber) ask(p *trProc, job trJob) (*trResult, error) {
 	if _, err := fmt.Fprintf(p.stdin, "%s\t%s\n", job.path, words); err != nil {
 		return nil, err
 	}
-	// Generous: a slow CPU may run at a few times real time.
-	timeout := 60*time.Second + 8*time.Duration(job.info.DurationMs)*time.Millisecond
+	// Generous: a slow CPU may run at a few times real time. The helper may
+	// run a talker turn again on its own (up to 12 Whisper calls in all), and
+	// each call costs its minimum window however short the turn, so allow
+	// 15 s more per turn a recording this long could hold (one per 2 s).
+	dur := time.Duration(job.info.DurationMs) * time.Millisecond
+	turns := min(dur/(2*time.Second), 11)
+	timeout := 60*time.Second + 8*dur + time.Duration(turns)*15*time.Second
 	select {
 	case line, ok := <-p.lines:
 		if !ok {

@@ -26,6 +26,10 @@
 //   --selftest            load the model, transcribe 1 s of silence, print ok
 //   --file X.mrr [-p ..]  transcribe one recording and exit (testing)
 //   --version
+//   --turn-gap MS         a pause between speech this long (default 600 ms)
+//                         ends a talker turn; a turn left out of the recording's
+//                         Whisper call is run again alone; 0 = one call, no check
+//   --verbose             print the turns, Whisper calls and re-runs on stderr
 
 #include <errno.h>
 #include <stdint.h>
@@ -37,7 +41,7 @@
 #include <opus.h>
 #include "whisper.h"
 
-#define MRT_VERSION "1.0"
+#define MRT_VERSION "1.2"
 #define RATE 16000
 #define MAX_AUDIO_S 600          // recordings stop at 10 min
 #define MAX_GAP_MS 1000          // a longer pause in a transmission is shortened to this
@@ -149,61 +153,52 @@ static struct whisper_vad_context *vctx;   // optional speech detector (--vad)
 static int g_threads = 2;
 static int g_ctx_fit = 1;      // size Whisper's window to the audio
 static int g_ctx_min = 768;    // smallest window (positions; 50 per second) — smaller loses accuracy
+static int g_turn_gap_ms = 600; // a pause this long between speech ends a talker turn (0 = one call)
+static int g_verbose = 0;      // print the turns and Whisper calls on stderr (--verbose)
+static int g_test_redo = -1;   // testing (--test-redo N): run turn N again anyway (0: every turn)
 static const char *g_lang = "en";
 
-static void transcribe(const char *path, const char *prompt) {
-    long t0 = now_ms();
-    pcm_t p = {0};
-    const char *err = decode_mrr(path, &p);
-    if (err) { free(p.s); reply_error(err); return; }
-    int audio_ms = (int)((long)p.n * 1000 / RATE);
+#define VAD_PAD_MS 200         // speech detector padding on each side of speech
+#define TURN_MAX_S 28          // keep each Whisper call inside its 30 s window
+#define MAX_CALLS 12           // turns are run again on their own only up to this many Whisper calls
+#define JOIN_PAUSE (RATE / 4)  // the pause put between pieces of speech sent together
+#define MIN_WPS 0.5f           // a turn given fewer words a second of talk by the joined call is run again
 
-    // With a speech detector loaded, a transmission without speech (squelch
-    // noise, a key-up) is answered empty — Whisper would invent words for it.
-    // Only the speech goes to Whisper: the parts the detector found, joined
-    // with short pauses. Long stretches of squelch noise make Whisper repeat
-    // itself or invent words, and every second it does not see is faster.
-    int speech_ms = -1;
-    if (vctx && p.n > 0) {
-        struct whisper_vad_params vp = whisper_vad_default_params();
-        vp.min_speech_duration_ms = 200;
-        vp.speech_pad_ms = 200;
-        struct whisper_vad_segments *segs = whisper_vad_segments_from_samples(vctx, vp, p.s, p.n);
-        speech_ms = 0;
-        pcm_t sp = {0};
-        if (segs) {
-            int ns = whisper_vad_segments_n_segments(segs);
-            for (int i = 0; i < ns; i++) {
-                // t0/t1 are in centiseconds
-                long a = (long)(whisper_vad_segments_get_segment_t0(segs, i) * RATE / 100);
-                long b = (long)(whisper_vad_segments_get_segment_t1(segs, i) * RATE / 100);
-                if (a < 0) a = 0;
-                if (b > p.n) b = p.n;
-                if (b <= a) continue;
-                if (sp.n && pcm_silence(&sp, RATE / 4)) break;
-                if (pcm_grow(&sp, (int)(b - a))) break;
-                memcpy(sp.s + sp.n, p.s + a, (size_t)(b - a) * sizeof(float));
-                sp.n += (int)(b - a);
-                speech_ms += (int)((b - a) * 1000 / RATE);
-            }
-            whisper_vad_free_segments(segs);
-        }
-        if (speech_ms == 0) {
-            free(p.s);
-            free(sp.s);
-            fprintf(stdout, "{\"ok\":true,\"text\":\"\",\"speech_ms\":0,\"audio_ms\":%d,\"ms\":%ld}\n", audio_ms, now_ms() - t0);
-            fflush(stdout);
-            return;
-        }
-        free(p.s);
-        p = sp;
+typedef struct { char *s; size_t len, cap; } text_t;
+
+// text_put appends n bytes of s.
+static int text_put(text_t *t, const char *s, size_t n) {
+    if (t->len + n + 2 > t->cap) {
+        size_t cap = t->cap ? t->cap : 256;
+        while (t->len + n + 2 > cap) cap *= 2;
+        char *ns = realloc(t->s, cap);
+        if (!ns) return -1;
+        t->s = ns; t->cap = cap;
     }
+    memcpy(t->s + t->len, s, n);
+    t->len += n;
+    t->s[t->len] = 0;
+    return 0;
+}
 
+// text_add appends s (leading spaces dropped), space-separated.
+static int text_add(text_t *t, const char *s) {
+    while (*s == ' ') s++;
+    if (!*s) return 0;
+    if (t->len && text_put(t, " ", 1)) return -1;
+    return text_put(t, s, strlen(s));
+}
+
+// run_whisper transcribes p (padded in place) and appends the text to out
+// (with out NULL the result is left in ctx for the caller). no_speech is
+// raised to the highest no-speech probability seen, so the server can drop
+// transmissions that were only squelch noise. Returns NULL or an error.
+static const char *run_whisper(pcm_t *p, const char *prompt, float *no_speech, text_t *out) {
     // Whisper wants at least ~1 s; pad short transmissions (and add a little
     // tail so the last word is not clipped).
     int pad = RATE / 4;
-    if (p.n + pad < RATE + RATE / 10) pad = RATE + RATE / 10 - p.n;
-    if (pcm_silence(&p, pad)) { free(p.s); reply_error("out of memory"); return; }
+    if (p->n + pad < RATE + RATE / 10) pad = RATE + RATE / 10 - p->n;
+    if (pcm_silence(p, pad)) return "out of memory";
 
     struct whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     wp.n_threads = g_threads;
@@ -224,56 +219,273 @@ static void transcribe(const char *path, const char *prompt) {
     wp.temperature_inc = 0.4f;
     // Nobody says more than ~5 words a second on the radio; a transcript far
     // longer than that is Whisper repeating itself.
-    wp.max_tokens = p.n / RATE * 8 + 24;
+    wp.max_tokens = p->n / RATE * 8 + 24;
     // Whisper normally encodes a full 30 s window; a radio transmission is a
     // few seconds. Size the window to the audio (1500 positions = 30 s) with
     // headroom — several times faster on short clips. --full-window disables.
     if (g_ctx_fit) {
-        int ctxn = p.n / 320 + 128;
+        int ctxn = p->n / 320 + 128;
         if (ctxn < g_ctx_min) ctxn = g_ctx_min;
         if (ctxn < 1500) wp.audio_ctx = ctxn;
     }
 
-    if (whisper_full(ctx, wp, p.s, p.n) != 0) {
-        free(p.s);
-        reply_error("transcription failed");
-        return;
-    }
-    free(p.s);
+    if (whisper_full(ctx, wp, p->s, p->n) != 0) return "transcription failed";
 
-    // Join the segments; report the highest no-speech probability so the
-    // server can drop transmissions that were only squelch noise.
-    size_t cap = 256, len = 0;
-    char *text = malloc(cap);
-    text[0] = 0;
-    float no_speech = 0;
     int nseg = whisper_full_n_segments(ctx);
     for (int i = 0; i < nseg; i++) {
-        const char *seg = whisper_full_get_segment_text(ctx, i);
         float ns = whisper_full_get_segment_no_speech_prob(ctx, i);
-        if (ns > no_speech) no_speech = ns;
-        size_t sl = strlen(seg);
-        if (len + sl + 2 > cap) {
-            while (len + sl + 2 > cap) cap *= 2;
-            text = realloc(text, cap);
+        if (ns > *no_speech) *no_speech = ns;
+        if (out && text_add(out, whisper_full_get_segment_text(ctx, i))) return "out of memory";
+    }
+    return NULL;
+}
+
+// join_speech appends detector segments i..j of p to out, with short pauses
+// between them. Long stretches of squelch noise make Whisper repeat itself or
+// invent words. Returns -1 when out of memory.
+static int join_speech(const pcm_t *p, const long *sa, const long *sb, int i, int j, pcm_t *out) {
+    for (int k = i; k <= j; k++) {
+        if (out->n && pcm_silence(out, JOIN_PAUSE)) return -1;
+        if (pcm_grow(out, (int)(sb[k] - sa[k]))) return -1;
+        memcpy(out->s + out->n, p->s + sa[k], (size_t)(sb[k] - sa[k]) * sizeof(float));
+        out->n += (int)(sb[k] - sa[k]);
+    }
+    return 0;
+}
+
+typedef struct {
+    int i, j;          // its detector segments
+    long len;          // its speech joined, in samples
+    long off, end;     // where it sits in the audio of its joined call
+    float talk;        // seconds of talk (without the detector's padding)
+    int words;         // words the joined call placed in it
+    int redo;          // run again on its own (REDO_*; 0: no)
+    text_t text;
+} turn_t;
+
+enum { REDO_NONE, REDO_SHORT, REDO_TEST };
+static const char *why[] = { "", "too few words", "test" };
+
+// share_out hands the words of the joined call over turns t[0..nt-1] to the
+// turns they were said in, and marks the turns that came back without
+// (enough) words to be run again on their own. Where a word was said comes
+// from the alignment of Whisper's attention with the audio (the context is
+// made with dtw_token_timestamps), which, unlike timestamp tokens, does not
+// change the text and holds with the small windows used here.
+static const char *share_out(turn_t *t, int nt) {
+    int nseg = whisper_full_n_segments(ctx), k = 0;
+    whisper_token eot = whisper_token_eot(ctx);
+    for (int s = 0; s < nseg; s++) {
+        int ntok = whisper_full_n_tokens(ctx, s);
+        for (int i = 0; i < ntok; i++) {
+            whisper_token_data td = whisper_full_get_token_data(ctx, s, i);
+            if (td.id >= eot) continue;    // not text
+            const char *tt = whisper_full_get_token_text(ctx, s, i);
+            // A word (a token starting with a space) goes to the turn it was
+            // said in, the rest of its tokens with it. t_dtw is centiseconds.
+            if (*tt == ' ' || !t[k].words) {
+                long at = (long)(td.t_dtw * RATE / 100);
+                for (k = 0; k + 1 < nt && at >= (t[k].end + t[k + 1].off) / 2; k++) ;
+                t[k].words++;
+                if (g_verbose) fprintf(stderr, "  %6.2f s turn %d:%s\n", (double)at / RATE, k + 1, tt);
+            }
+            if (text_put(&t[k].text, tt, strlen(tt))) return "out of memory";
         }
-        while (sl && (*seg == ' ')) { seg++; sl--; }
-        if (!sl) continue;
-        if (len) text[len++] = ' ';
-        memcpy(text + len, seg, sl);
-        len += sl;
-        text[len] = 0;
+    }
+    // About 2-3 words a second is radio talk. A turn that got none, or far
+    // fewer, was (partly) left out of the joined call.
+    for (k = 0; k < nt; k++) {
+        if (g_test_redo == 0 || g_test_redo == k + 1) t[k].redo = REDO_TEST;
+        else if (!t[k].words || t[k].words < t[k].talk * MIN_WPS) t[k].redo = REDO_SHORT;
+        if (g_verbose)
+            fprintf(stderr, "  turn %d: %d words in %.2f s of talk%s%s\n", k + 1, t[k].words, (double)t[k].talk,
+                    t[k].redo ? ", run again: " : "", why[t[k].redo]);
+    }
+    return NULL;
+}
+
+// run_speech transcribes the speech the detector finds in p, split into
+// talker turns at pauses of --turn-gap. Sets *speech_ms (0: no speech,
+// nothing transcribed).
+static const char *run_speech(const pcm_t *p, const char *prompt, float *no_speech, text_t *out, int *speech_ms) {
+    struct whisper_vad_params vp = whisper_vad_default_params();
+    vp.min_speech_duration_ms = 200;
+    vp.speech_pad_ms = VAD_PAD_MS;
+    *speech_ms = 0;
+    struct whisper_vad_segments *segs = whisper_vad_segments_from_samples(vctx, vp, p->s, p->n);
+    if (!segs) return NULL;
+    int ns = whisper_vad_segments_n_segments(segs);
+    if (ns < 1) ns = 0;
+    long *sa = malloc((size_t)(ns + 1) * 2 * sizeof(long));   // segment starts, then ends
+    if (!sa) { whisper_vad_free_segments(segs); return "out of memory"; }
+    long *sb = sa + ns + 1;
+    int n = 0;
+    for (int i = 0; i < ns; i++) {
+        // t0/t1 are in centiseconds
+        long a = (long)(whisper_vad_segments_get_segment_t0(segs, i) * RATE / 100);
+        long b = (long)(whisper_vad_segments_get_segment_t1(segs, i) * RATE / 100);
+        if (a < 0) a = 0;
+        if (b > p->n) b = p->n;
+        if (b <= a) continue;
+        sa[n] = a; sb[n] = b; n++;
+        *speech_ms += (int)((b - a) * 1000 / RATE);
+    }
+    whisper_vad_free_segments(segs);
+    if (n == 0) { free(sa); return NULL; }
+
+    const char *res = NULL;
+    if (g_turn_gap_ms <= 0) {      // --turn-gap 0: one call over all the speech
+        pcm_t tp = {0};
+        res = join_speech(p, sa, sb, 0, n - 1, &tp) ? "out of memory" : run_whisper(&tp, prompt, no_speech, out);
+        free(tp.s);
+        free(sa);
+        return res;
     }
 
+    // The detector pads speech on both sides, so the pause between two
+    // segments is their gap plus both paddings (pauses shorter than that
+    // come back as touching segments). Count a gap as a new turn from there.
+    long split_gap = (long)(g_turn_gap_ms - 2 * VAD_PAD_MS) * RATE / 1000;
+    if (split_gap < RATE / 50) split_gap = RATE / 50;
+    turn_t *t = calloc((size_t)n, sizeof(turn_t));
+    if (!t) { free(sa); return "out of memory"; }
+    int nt = 0;
+    for (int i = 0; i < n; nt++) {
+        int j = i;
+        long len = sb[i] - sa[i];
+        while (j + 1 < n) {
+            long next = len + JOIN_PAUSE + (sb[j + 1] - sa[j + 1]);
+            if (sa[j + 1] - sb[j] >= split_gap) break;
+            if (next > (long)TURN_MAX_S * RATE) break;   // a longer segment alone stays whole
+            len = next;
+            j++;
+        }
+        t[nt].i = i; t[nt].j = j; t[nt].len = len;
+        t[nt].talk = (float)(len - (long)(j - i) * JOIN_PAUSE) / RATE - (float)(j - i + 1) * 2 * VAD_PAD_MS / 1000;
+        if (g_verbose)
+            fprintf(stderr, "turn %d: %.2f-%.2f s, %d segments, %.2f s of talk\n", nt + 1,
+                    (double)sa[i] / RATE, (double)sb[j] / RATE, j - i + 1, (double)t[nt].talk);
+        i = j + 1;
+    }
+
+    // One Whisper call over as many whole turns as fit in 28 s (nothing
+    // straddles the 30 s window seam) is as fast as one call per recording,
+    // and with the turns around it a short turn is heard better than alone.
+    // But one call over several talkers (a unit, a pause, dispatch answering)
+    // sometimes leaves one of them out, so each word is placed in the turn it
+    // was said in (share_out) and a turn left without words is run again on
+    // its own — alone, every turn comes back.
+    int calls = 0;
+    for (int c0 = 0; c0 < nt && !res;) {
+        int c1 = c0;
+        long len = t[c0].len;
+        while (c1 + 1 < nt && len + JOIN_PAUSE + t[c1 + 1].len <= (long)TURN_MAX_S * RATE) len += JOIN_PAUSE + t[++c1].len;
+        pcm_t tp = {0};
+        for (int k = c0; k <= c1 && !res; k++) {
+            if (join_speech(p, sa, sb, t[k].i, t[k].j, &tp)) res = "out of memory";
+            t[k].end = tp.n;
+            t[k].off = t[k].end - t[k].len;
+        }
+        if (!res) {
+            if (g_verbose)
+                fprintf(stderr, "call %d: turns %d-%d, %.2f s to Whisper\n", calls + 1, c0 + 1, c1 + 1, (double)tp.n / RATE);
+            res = run_whisper(&tp, prompt, no_speech, c1 > c0 ? NULL : &t[c0].text);
+            calls++;
+            if (!res && c1 > c0) res = share_out(t + c0, c1 - c0 + 1);
+        }
+        free(tp.s);
+        c0 = c1 + 1;
+    }
+
+    // Run the turns that lost words again, alone, as far as the calls allow.
+    for (int k = 0; k < nt && !res; k++) {
+        if (!t[k].redo) continue;
+        if (calls >= MAX_CALLS) {
+            if (g_verbose) fprintf(stderr, "turn %d: not run again (%s), %d calls made\n", k + 1, why[t[k].redo], calls);
+            continue;
+        }
+        if (g_verbose) fprintf(stderr, "call %d: turn %d alone (%s)\n", calls + 1, k + 1, why[t[k].redo]);
+        pcm_t tp = {0};
+        text_t alone = {0};
+        res = join_speech(p, sa, sb, t[k].i, t[k].j, &tp) ? "out of memory" : run_whisper(&tp, prompt, no_speech, &alone);
+        calls++;
+        free(tp.s);
+        if (res) { free(alone.s); break; }
+        free(t[k].text.s);
+        t[k].text = alone;
+    }
+
+    // The turns' text, in order.
+    for (int k = 0; k < nt; k++) {
+        if (!res && t[k].text.s && text_add(out, t[k].text.s)) res = "out of memory";
+        free(t[k].text.s);
+    }
+    free(t);
+    free(sa);
+    return res;
+}
+
+static void transcribe(const char *path, const char *prompt) {
+    long t0 = now_ms();
+    pcm_t p = {0};
+    const char *err = decode_mrr(path, &p);
+    if (err) { free(p.s); reply_error(err); return; }
+    int audio_ms = (int)((long)p.n * 1000 / RATE);
+
+    // With a speech detector loaded, a transmission without speech (squelch
+    // noise, a key-up) is answered empty — Whisper would invent words for it.
+    // Only the speech goes to Whisper (run_speech), and every second it does
+    // not see is faster.
+    int speech_ms = -1;
+    float no_speech = 0;
+    text_t text = {0};
+    if (vctx && p.n > 0) {
+        err = run_speech(&p, prompt, &no_speech, &text, &speech_ms);
+        if (!err && speech_ms == 0) {
+            free(p.s);
+            free(text.s);
+            fprintf(stdout, "{\"ok\":true,\"text\":\"\",\"speech_ms\":0,\"audio_ms\":%d,\"ms\":%ld}\n", audio_ms, now_ms() - t0);
+            fflush(stdout);
+            return;
+        }
+    } else {
+        err = run_whisper(&p, prompt, &no_speech, &text);
+    }
+    free(p.s);
+    if (err) { free(text.s); reply_error(err); return; }
+
     fputs("{\"ok\":true,\"text\":", stdout);
-    json_str(stdout, text);
+    json_str(stdout, text.s ? text.s : "");
     fprintf(stdout, ",\"no_speech\":%.3f,\"speech_ms\":%d,\"audio_ms\":%d,\"ms\":%ld}\n", no_speech, speech_ms, audio_ms, now_ms() - t0);
     fflush(stdout);
-    free(text);
+    free(text.s);
+}
+
+// set_aheads picks the attention heads that line words up with the audio for
+// this model, by its size from the model file's header (whisper.cpp only
+// knows them by name). Other models use the top half of the text layers.
+static void set_aheads(const char *model, struct whisper_context_params *cp) {
+    int32_t h[12] = {0};   // magic, n_vocab, audio ctx/state/head/layer, text ctx/state/head/layer, n_mels, ftype
+    FILE *f = fopen(model, "rb");
+    if (f) {
+        if (fread(h, sizeof(int32_t), 12, f) != 12) memset(h, 0, sizeof(h));
+        fclose(f);
+    }
+    int en = h[1] == 51864, layers = h[9], state = h[7], mels = h[10];
+    enum whisper_alignment_heads_preset ps = WHISPER_AHEADS_N_TOP_MOST;
+    if (mels == 80 && layers == 4 && state == 384) ps = en ? WHISPER_AHEADS_TINY_EN : WHISPER_AHEADS_TINY;
+    else if (mels == 80 && layers == 6 && state == 512) ps = en ? WHISPER_AHEADS_BASE_EN : WHISPER_AHEADS_BASE;
+    else if (mels == 80 && layers == 12 && state == 768) ps = en ? WHISPER_AHEADS_SMALL_EN : WHISPER_AHEADS_SMALL;
+    else if (mels == 80 && layers == 24 && state == 1024) ps = en ? WHISPER_AHEADS_MEDIUM_EN : WHISPER_AHEADS_MEDIUM;
+    else if (mels == 128 && layers == 32) ps = WHISPER_AHEADS_LARGE_V3;
+    else if (mels == 128 && layers == 4) ps = WHISPER_AHEADS_LARGE_V3_TURBO;
+    cp->dtw_aheads_preset = ps;
+    cp->dtw_n_top = layers > 1 ? layers / 2 : 1;
 }
 
 static void usage(void) {
-    fputs("usage: mrtranscribe --model FILE [--vad SILERO.bin] [--threads N] [--lang en] [--selftest | --file X.mrr [--prompt TEXT]]\n"
+    fputs("usage: mrtranscribe --model FILE [--vad SILERO.bin] [--threads N] [--lang en] [--turn-gap MS] [--verbose]\n"
+          "                    [--selftest | --file X.mrr [--prompt TEXT]]\n"
           "       requests on stdin: <file.mrr>\\t<prompt>\\n, one JSON reply line each\n", stderr);
 }
 
@@ -291,6 +503,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--vad") && v) { vad = v; i++; }
         else if (!strcmp(a, "--full-window")) g_ctx_fit = 0;
         else if (!strcmp(a, "--min-window") && v) { g_ctx_min = atoi(v); i++; }
+        else if (!strcmp(a, "--turn-gap") && v) { g_turn_gap_ms = atoi(v); i++; }
+        else if (!strcmp(a, "--verbose")) g_verbose = 1;
+        else if (!strcmp(a, "--test-redo") && v) { g_test_redo = atoi(v); i++; }
         else if (!strcmp(a, "--file") && v) { file = v; i++; }
         else if (!strcmp(a, "--prompt") && v) { prompt = v; i++; }
         else { usage(); return 2; }
@@ -302,6 +517,15 @@ int main(int argc, char **argv) {
     whisper_log_set(quiet_log, NULL);
     struct whisper_context_params cp = whisper_context_default_params();
     cp.use_gpu = false;
+    // Where each word was said (share_out). This needs flash attention off,
+    // which is also what makes a call independent of the one before: with it
+    // on, whisper.cpp attends over the window rounded up to 256 positions,
+    // and the positions past this call's window still hold the previous,
+    // longer call's audio — a recording after a longer one came out garbled
+    // or with a talker missing.
+    cp.flash_attn = false;
+    cp.dtw_token_timestamps = true;
+    set_aheads(model, &cp);
     ctx = whisper_init_from_file_with_params(model, cp);
     if (!ctx) { fprintf(stderr, "cannot load model %s\n", model); reply_error("cannot load model"); return 1; }
 
