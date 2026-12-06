@@ -188,16 +188,15 @@ func TestPhoneAuthLockoutAndUniformErrors(t *testing.T) {
 		t.Fatalf("unknown user %q vs wrong password %q", unknown, wrong)
 	}
 
-	// Three wrong passwords lock the guesser's ADDRESS (its hellos get no
-	// answer), not the account: the station still signs in.
+	// Three wrong passwords lock the guesser's ADDRESS (no password is
+	// checked from it any more: even the right one gets "Too many
+	// attempts"), not the account: the station still signs in.
 	g := bad(10)
 	for i := 0; i < 3; i++ {
 		msgOf(&net.UDPAddr{IP: g.IP, Port: g.Port + i}, "medic", "a1", "wrong")
 	}
-	sink.take(g)
-	s.handlePacket(shortHello(), g)
-	if len(sink.takeRaw(g)) != 0 {
-		t.Fatal("a locked address was still answered")
+	if m := msgOf(g, "medic", "a1", "pw"); !strings.Contains(m, "Too many attempts") {
+		t.Fatalf("the right password from a locked address got %q", m)
 	}
 	if !login(t, s, sink, station, "medic", "a1", "pw") {
 		t.Fatal("a guesser locked the real unit out")

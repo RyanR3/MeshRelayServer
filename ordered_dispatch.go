@@ -21,7 +21,6 @@ package main
 // hellos from made-up addresses creates no queues and no goroutines.
 
 import (
-	"encoding/binary"
 	"hash/maphash"
 	"net"
 	"runtime"
@@ -87,11 +86,11 @@ func (s *Server) dispatchPacket(pkt []byte, addr *net.UDPAddr) {
 	}
 	q := d.q[key]
 	if q == nil {
-		// Only a signed-in address (or a secure session's packet from its
-		// phone's new address) gets a queue and a worker of its own. Anyone
-		// else - sign-in requests, and every packet of a flood from made-up
-		// addresses - goes to a small shared pool: spraying source ports used
-		// to make a 512-slot queue and a goroutine per port.
+		// Only a signed-in address (a secure session's) gets a queue and a
+		// worker of its own. Anyone else - sign-in requests, a phone's first
+		// packet from a new address, and every packet of a flood from
+		// made-up addresses - goes to a small shared pool: spraying source
+		// ports used to make a 512-slot queue and a goroutine per port.
 		d.mu.Unlock()
 		if !s.mayHaveQueue(pkt, key) {
 			if !s.strangers.submit(pkt, addr, handle) {
@@ -207,8 +206,13 @@ func (o *overflowShards) submit(pkt []byte, addr *net.UDPAddr, handle func([]byt
 	}
 }
 
-// mayHaveQueue: is key signed in, or is pkt a packet of a live secure
-// session (a phone that changed address)?
+// mayHaveQueue: is key signed in, or the address of a secure session?
+// A 0x44 that merely names a live session from another address does NOT
+// get a queue: the session number is sent in clear, so anyone who saw one
+// packet could spray it from thousands of ports and hold a queue and a
+// worker for each before any packet was authenticated. Such a packet goes
+// to the shared stranger pool; once it has decrypted and moved the session
+// (secure.go), the new address is the session's and gets its queue.
 func (s *Server) mayHaveQueue(pkt []byte, key string) bool {
 	// Signed-in addresses, without the main lock (the read loop must not
 	// wait for whoever holds it): authMirror (account_security.go).
@@ -226,10 +230,7 @@ func (s *Server) mayHaveQueue(pkt []byte, key string) bool {
 	}
 	s.sec.mu.RLock()
 	defer s.sec.mu.RUnlock()
-	if s.sec.byAddr[key] != nil {
-		return true
-	}
-	return pkt[0] == PacketTypeSecData && len(pkt) >= 5 && s.sec.byID[binary.BigEndian.Uint32(pkt[1:5])] != nil
+	return s.sec.byAddr[key] != nil
 }
 
 // Packets from addresses that are not signed in: a few shared workers and a

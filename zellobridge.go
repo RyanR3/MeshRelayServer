@@ -1702,6 +1702,32 @@ func (s *Server) handleDeleteZelloBridge(w http.ResponseWriter, r *http.Request)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
+// zelloNetworkName: the network name the dashboard was given, without a
+// scheme, a trailing "/" or ".zellowork.com".
+func zelloNetworkName(network string) string {
+	network = strings.TrimSpace(network)
+	network = strings.TrimPrefix(network, "https://")
+	network = strings.TrimPrefix(network, "http://")
+	network = strings.TrimSuffix(network, "/")
+	return strings.ToLower(strings.TrimSuffix(network, ".zellowork.com"))
+}
+
+// zelloNetworkOK: the name is one DNS label, so the channel lookup can only
+// go to <name>.zellowork.com (an address, a port or a path in it made the
+// server connect wherever it said).
+func zelloNetworkOK(network string) bool {
+	n := zelloNetworkName(network)
+	if n == "" || len(n) > 63 || n[0] == '-' || n[len(n)-1] == '-' {
+		return false
+	}
+	for _, c := range n {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func zelloErr(w http.ResponseWriter, code int, msg string) {
 	w.WriteHeader(code)
 	writeErrorBody(w, msg)
@@ -1716,12 +1742,10 @@ func zelloErr(w http.ResponseWriter, code int, msg string) {
 //
 // Returns the channel names the account can use.
 func zelloFetchChannels(network, apiKey, username, password string) ([]string, error) {
-	network = strings.TrimSpace(network)
-	network = strings.TrimPrefix(network, "https://")
-	network = strings.TrimPrefix(network, "http://")
-	network = strings.TrimSuffix(network, "/")
-	network = strings.TrimSuffix(network, ".zellowork.com")
-	base := "https://" + network + ".zellowork.com"
+	if !zelloNetworkOK(network) {
+		return nil, fmt.Errorf("not a Zello Work network name")
+	}
+	base := "https://" + zelloNetworkName(network) + ".zellowork.com"
 
 	client := &http.Client{Timeout: 12 * time.Second}
 	getJSON := func(u string) (map[string]interface{}, error) {
@@ -1832,10 +1856,12 @@ func (s *Server) handleZelloChannels(w http.ResponseWriter, r *http.Request) {
 		zelloErr(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	// If editing an existing bridge, fill blank creds from the stored bridge.
+	// If editing an existing bridge, fill blank creds from the stored bridge,
+	// only for the network they were saved for: a changed network must not
+	// receive the saved password.
 	if req.BridgeID != "" {
 		s.mu.RLock()
-		if b, ok := s.zelloBridges[req.BridgeID]; ok {
+		if b, ok := s.zelloBridges[req.BridgeID]; ok && (req.Network == "" || zelloNetworkName(req.Network) == zelloNetworkName(b.Network)) {
 			if req.Network == "" {
 				req.Network = b.Network
 			}
@@ -1853,6 +1879,10 @@ func (s *Server) handleZelloChannels(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Network == "" || req.Username == "" || req.Password == "" || req.APIKey == "" {
 		zelloErr(w, http.StatusBadRequest, "network, api_key, username, and password are required to list channels")
+		return
+	}
+	if !zelloNetworkOK(req.Network) {
+		zelloErr(w, http.StatusBadRequest, "network must be a Zello Work network name (letters, digits and '-', as in <name>.zellowork.com)")
 		return
 	}
 	channels, err := zelloFetchChannels(req.Network, req.APIKey, req.Username, req.Password)

@@ -124,6 +124,8 @@ function navigateTo(pageName) {
         fetchDirChannels();
     } else if (pageName === 'activity') {
         fetchActivityPage();
+    } else if (pageName === 'directory-sync') {
+        if (window.dirSyncLoad) window.dirSyncLoad(); // directory_sync.js
     } else if (pageName === 'settings') {
         fetchVersionInfo();
         if (currentRole === 'super_admin') { initMigrationPanel(); fetchMinVersions(); }
@@ -237,6 +239,7 @@ function saveMinVersions() {
 // their own agency; super admins pick one from the dropdown.
 
 function initFloorControlPanel() {
+    if (typeof initSelfEnrollPanel === 'function') initSelfEnrollPanel(); // enroll-settings.js
     const sel = document.getElementById('floor-control-agency');
     const guestSel = document.getElementById('guest-invites-agency');
     const recSel = document.getElementById('recording-agency');
@@ -1531,11 +1534,16 @@ function renderUsersTable(items) {
     emptyState.style.display = 'none';
 
     if (!users || users.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #8B949E; padding: 30px;">No matching users</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="10" style="text-align: center; color: #8B949E; padding: 30px;">No matching users</td></tr>';
         return;
     }
 
-    const colCount = document.querySelectorAll('#users-data-table thead th').length -
+    // The directory callsign column: only when the directory manages
+    // accounts here.
+    const anyDir = allUsers.some(u => u.directory === true);
+    const dirCsTh = document.getElementById('users-dircs-th');
+    if (dirCsTh) dirCsTh.style.display = anyDir ? '' : 'none';
+    const colCount = Array.from(document.querySelectorAll('#users-data-table thead th')).filter(th => th.style.display !== 'none').length -
         (currentRole === 'super_admin' ? 0 : 1);
     tbody.innerHTML = users.map(item => {
         if (item.type === 'group') {
@@ -1597,6 +1605,16 @@ function renderUsersTable(items) {
         const pwBadge = user.password_state === 'reset needed'
             ? `<div><span class="disabled-badge" title="The phone password was set under an old login name or on another server, so it no longer signs in. Set a new password (Edit). Phones enrolled by QR code keep working.">Set a new password</span></div>`
             : '';
+        // Managed by the directory sync (directory_sync.go): login name,
+        // agency, delete and password are the directory's.
+        const dirOwned = user.directory === true;
+        const dirBadge = dirOwned
+            ? `<div><span class="former-badge" title="Managed by the directory (TAK Portal through Authentik): login name, display name, agency and removal follow the directory">Directory</span></div>`
+            : '';
+        // The radio callsign the directory holds (read-only, its own column).
+        const dirCallsignCell = dirOwned && user.directory_callsign
+            ? escapeHtml(user.directory_callsign)
+            : '<span style="color:#8B949E;">—</span>';
         const former = user.former_logins || [];
         const formerBadge = former.length
             ? `<div><span class="former-badge" title="${escapeHtml('Phones enrolled before a rename still sign in with: ' + former.map(f => f.name + (f.agency_id !== user.agency_id ? ' [' + f.agency_id + ']' : '')).join(', '))}">Formerly ${escapeHtml(former.map(f => f.name).join(', '))}</span></div>`
@@ -1614,7 +1632,7 @@ function renderUsersTable(items) {
             : `<button class="btn-action delete" onclick="showDisableUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Disable</button>`;
         const roleCell = isDispatch
             ? `<span class="link-status" style="background:rgba(31,111,235,0.15);color:#58A6FF;border-color:rgba(31,111,235,0.3);">Dispatch</span>`
-            : `<select class="role-select" onchange="updateUserRole(${jsArg(user.username)}, this.value, ${jsArg(user.agency_id || 'default')})" data-current="${escapeHtml(role)}">
+            : `<select class="role-select" ${dirOwned && currentRole !== 'super_admin' ? 'disabled title="Managed by the directory: only a super admin can change its role"' : ''} onchange="updateUserRole(${jsArg(user.username)}, this.value, ${jsArg(user.agency_id || 'default')})" data-current="${escapeHtml(role)}">
                     <option value="user" ${role === 'user' ? 'selected' : ''}>User</option>
                     <option value="admin" ${role === 'admin' ? 'selected' : ''}>Admin</option>
                     ${superAdminOpt}
@@ -1625,19 +1643,26 @@ function renderUsersTable(items) {
                <button class="btn-action edit" onclick="showEditUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Edit</button>
                ${devs.length || online ? `<button class="btn-action edit" title="Remove this account's QR phone keys and disconnect every phone signed in to it" onclick="signOutPhones(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Sign out phones</button>` : ''}
                ${toggleBtn}
-               <button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`;
+               ${dirOwned ? `<button class="btn-action delete" disabled title="The directory owns this account: it is removed when TAK Portal removes the user">Delete</button>`
+                   : `<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`}`;
+        // Dashboard sign-in locked after wrong passwords from many places
+        // (super admins only): let the owner in from a new device now.
+        const guardBtn = user.signin_guarded
+            ? `<button class="btn-action edit" title="Wrong passwords from many addresses locked this account's dashboard sign-in for new devices. Clear it once you know the owner is signing in from a new device." onclick="clearSignInLock(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Clear sign-in lock</button>`
+            : '';
         return `
             <tr class="${user.disabled ? 'user-disabled' : ''}">
                 <td><div class="user-avatar" style="background: ${avatarColor};">${escapeHtml(initial)}</div></td>
                 <td class="user-name-cell">${safeName || '<span style="color:#8B949E;">—</span>'}</td>
-                <td class="nowrap"><strong>${safeUsername}</strong>${disabledBadge}${pwBadge}${guestBadge}${phonesBadge}${formerBadge}</td>
+                <td class="nowrap"><strong>${safeUsername}</strong>${dirBadge}${disabledBadge}${pwBadge}${guestBadge}${phonesBadge}${formerBadge}</td>
+                ${anyDir ? `<td class="nowrap">${dirCallsignCell}</td>` : ''}
                 <td style="text-align: center;">${statusDot}</td>
                 ${agencyCol}
                 <td>${roleCell}</td>
                 <td class="nowrap">${lastLogin}</td>
                 <td class="nowrap">${created}</td>
                 <td>
-                    <div class="actions-cell">${actionButtons}</div>
+                    <div class="actions-cell">${actionButtons}${guardBtn}</div>
                 </td>
             </tr>
         `;
@@ -2037,6 +2062,7 @@ function getEventDotClass(type) {
         case 'channel_switch': return 'switch';
         case 'user_created':
         case 'user_deleted': return 'user';
+        case 'admin_peer_action': return 'disconnect';
         case 'admin_login': return 'admin';
         case 'auth_toggle': return 'auth';
         default: return 'admin';
@@ -2049,8 +2075,9 @@ function formatEventText(event) {
         case 'client_connect': return `<strong>${user}</strong> connected — ${escapeHtml(event.details)}`;
         case 'client_disconnect': return `<strong>${user}</strong> disconnected — ${escapeHtml(event.details)}`;
         case 'channel_switch': return `<strong>${user}</strong> ${escapeHtml(event.details)}`;
-        case 'user_created': return `User <strong>${user}</strong> created`;
-        case 'user_deleted': return `User <strong>${user}</strong> deleted`;
+        case 'user_created': return `User <strong>${user}</strong> created${event.details ? ' — ' + escapeHtml(event.details) : ''}`;
+        case 'user_deleted': return `User <strong>${user}</strong> deleted${event.details ? ' — ' + escapeHtml(event.details) : ''}`;
+        case 'admin_peer_action': return `<strong>Admin action:</strong> ${escapeHtml(event.details)}`;
         case 'admin_login': return `<strong>${user}</strong> logged into dashboard`;
         case 'auth_toggle': return escapeHtml(event.details);
         default: return `${user}: ${escapeHtml(event.details)}`;
@@ -2269,9 +2296,27 @@ function showEditUser(username, agency) {
         populateAgencyDropdown('editAgency');
         document.getElementById('editAgency').value = agency || 'default';
     }
+    // The directory owns login name, display name, agency and password of a
+    // synced account.
+    const dirOwned = !!(editingUserData && editingUserData.directory);
+    const dirTip = dirOwned ? 'The directory (TAK Portal) owns this: change it there and the sync follows' : '';
+    if (dirOwned) {
+        document.getElementById('editUsername').disabled = true;
+        document.getElementById('editUsername').title = dirTip;
+    }
+    document.getElementById('editName').readOnly = dirOwned;
+    document.getElementById('editName').title = dirTip;
+    // The radio callsign the directory holds for the person (read-only).
+    const dirCs = document.getElementById('editDirCallsign');
+    dirCs.style.display = dirOwned ? '' : 'none';
+    dirCs.value = dirOwned ? (editingUserData.directory_callsign || '') : '';
+    document.getElementById('editAgency').disabled = dirOwned;
+    document.getElementById('editAgency').title = dirTip;
+    document.getElementById('editNewPassword').disabled = dirOwned;
+    document.getElementById('editNewPassword').title = dirOwned ? 'No password: phones sign in with the key from a one-time QR code' : '';
 
     showModal('editUserModal');
-    document.getElementById('editName').focus();
+    if (!dirOwned) document.getElementById('editName').focus();
 }
 
 function saveUserEdits() {
@@ -2285,7 +2330,11 @@ function saveUserEdits() {
     }
 
     const body = {};
-    body.name = name;
+    // A synced account's display name is the directory's (the server
+    // refuses a change).
+    if (!(editingUserData && editingUserData.directory)) {
+        body.name = name;
+    }
     if (newUsername !== editingUsername) {
         body.new_username = newUsername;
     }
@@ -2535,6 +2584,21 @@ function signOutPhones(username, agency) {
         fetchUsers();
     })
     .catch(err => showStatus('user-status', `Failed to sign out phones: ${err.message}`, 'error'));
+}
+
+// clearSignInLock (super admin): the dashboard sign-in of this account was
+// locked for new devices after wrong passwords from many addresses.
+function clearSignInLock(username, agency) {
+    if (!confirm(`Clear the dashboard sign-in lock of "${username}"?\n\nDo this when the owner needs to sign in from a new device now. Addresses that sent the wrong passwords stay locked.`)) return;
+    const agencyParam = agency ? `?agency=${encodeURIComponent(agency)}` : '';
+    fetch(`/api/users/${encodeURIComponent(username)}/clear-signin-lock${agencyParam}`, { method: 'POST' })
+    .then(r => r.json().then(data => ({ ok: r.ok, data })))
+    .then(({ ok, data }) => {
+        if (!ok) throw new Error(data.error || 'Failed');
+        showStatus('user-status', `Sign-in lock cleared for "${username}"`, 'success');
+        fetchUsers();
+    })
+    .catch(err => showStatus('user-status', `Failed to clear the sign-in lock: ${err.message}`, 'error'));
 }
 
 // --- Delete User ---
@@ -4183,6 +4247,15 @@ function showUpdateModal() {
         notesEl.style.display = 'block';
     } else {
         notesEl.style.display = 'none';
+    }
+
+    // Say plainly how the release is checked (updater.go).
+    const verEl = document.getElementById('update-verification');
+    if (verEl) {
+        verEl.textContent = latestRelease.verification === 'signature'
+            ? 'The release must carry a valid signature from the MeshRelay release key; an unsigned or wrongly signed release is refused.'
+            : 'This server has no release signing key built in: the release is checked by checksum only. That catches a damaged download, not a release whose files were replaced on the release page.';
+        verEl.style.color = latestRelease.verification === 'signature' ? '' : '#FBBF24';
     }
 
     // Reset modal state

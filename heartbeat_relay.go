@@ -24,6 +24,12 @@ package main
 // roster and is sent no copies (a relayed heartbeat carries only a callsign,
 // nothing it lacks). Low-power clients never were. Every other client keeps
 // today's behaviour.
+//
+// A unit's heartbeats are copied at most once every heartbeatRelayGap (a
+// phone sends one every 10 s): two sessions of one login sending
+// heartbeats for one callsign as fast as they could made the server copy
+// tens of thousands a second to everyone on the channel. Its own echo is
+// sent for every heartbeat as before.
 
 import (
 	"log"
@@ -31,6 +37,9 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// heartbeatRelayGap: at most one relayed heartbeat per unit in this time.
+const heartbeatRelayGap = time.Second
 
 // heartbeatRelayTargetsLocked: who gets a copy of username's heartbeat on
 // channel chNum of agencyID. Caller holds s.mu.

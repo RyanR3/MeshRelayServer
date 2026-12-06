@@ -30,7 +30,7 @@ Login: `admin`, with the one-time password the server writes on first start to
 `initial_admin_password.txt` in its data folder, readable by the service user only
 (`sudo cat /opt/MeshRelayServer/initial_admin_password.txt`, or wherever you installed it;
 `install.sh` prints the exact command). You set a new one at first sign-in, and the file is
-deleted then. The password is never written to the log.
+deleted once you have. The password is never written to the log.
 
 ### Update
 
@@ -106,14 +106,27 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   Server delivers it to that user only.
 - **How the TAK server is recognised**: on every connection (streaming and API ports, agency
   links and the master) the TAK server's certificate must chain to the CA stored at enrollment.
-  A CA-signed server certificate is accepted (renewals included) and its key is recorded. A
-  certificate that is not a server certificate (another TAK user's client certificate, for
-  example), or any certificate when enrollment returned no CA, is accepted only with the
-  recorded key: the first one seen is pinned (trust on first use; for links set up with an
-  earlier version that is the first connect after the upgrade, and the log says so with the
-  fingerprint). A different key is refused: the link stays down, the log and activity feed
-  say so, and Settings > TAK Server shows the new fingerprint with a "Trust new certificate"
-  button. Enrolling again clears the record. The streaming and API connections, like
+  A certificate whose key usage excludes server authentication (an ATAK user's client
+  certificate) is refused outright, also at a link's first connection and with no CA stored
+  (a link that already had exactly that key pinned keeps it, with a warning in the log). A
+  CA-signed server certificate is accepted (renewals included) and its key is recorded; one
+  with no key usage at all, or whose names do not include the configured address, is
+  accepted too but logged once as a warning (certificates without names are not compared:
+  TAK servers are often reached by an address their certificate does not name). With
+  `"tak_strict_server_cert": true` in `config.json`, only a server certificate that names
+  the configured address is accepted on the CA; anything else must be the recorded key, and
+  a link with no recorded key does not trust anything else on first use either (it waits for
+  an admin's "Trust new certificate", below). Without strict mode, any certificate when
+  enrollment returned no CA is accepted only with the recorded key: the first one seen is
+  pinned (trust on first use; for links set up with an earlier version that is the first
+  connect after the upgrade, and the log says so with the fingerprint). A different key is
+  refused: the link stays down, the log and activity feed say so, and Settings > TAK Server
+  shows the new fingerprint with a "Trust new certificate" button. Every time the recorded
+  key is created or moves (a first connection, a renewed or new certificate accepted on the
+  CA) and when a client-certificate key recorded before these checks is still in use, super
+  admins see a dashboard notice with the certificate's subject and key fingerprint (also in
+  the log and activity feed): "This is expected" dismisses it, "This was not me" clears the
+  recorded key and turns the link off. Enrolling again clears the record. The streaming and API connections, like
   enrollment, refuse addresses on this machine and link-local ones unless a server admin
   set the link up (links already pointing at this machine keep working), and changing any
   port needs the TAK password again.
@@ -140,6 +153,18 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
 - **One console entry per person**: a user signed in to MeshRelay whose ATAK also reports
   to TAK is listed once. Texts to them go to the MeshRelay app, or as ATAK chat for users of
   the MeshRelay ATAK plugin.
+- **Self-service phone setup (docs/SELF_ENROLL.md)**: with single sign-on configured and
+  `self_enroll` on, a person with a phone account opens `https://<host>/enroll`, signs in
+  with their organisation account and gets their own one-time QR code (the dashboard's
+  kind, unchanged for the apps). Nothing else: no dashboard access, no role. People are
+  matched only by the provider's subject: accounts must be linked by the directory sync or
+  by a super admin setting the external ID (source `sso`); never by name or e-mail.
+  Never for disabled, guest, gateway or server admin accounts; each agency can switch it
+  off, or allow only a first phone. At most 3 codes per person per hour and 10 per day; each
+  code is in the agency's activity log with the address it was asked from. When a code sets
+  up another phone for an account, its phones online get a text and admins a dashboard
+  notice. Suits a TAK Portal "Setup My Device" card of type web (without the ATAK
+  enrollment QR or `{token}`).
 
 - **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the
   phones enrolled by QR code signing in with their old name, with their device key only; the old
@@ -149,6 +174,32 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   and no new QR is needed afterwards. Guests an account invited from the app are cut off while it
   is disabled (and let back in when it is enabled). Accounts and agencies can carry an **external ID** (super
   admin) linking them to an outside directory, for a later sync.
+- **Directory sync from Authentik (TAK Portal)** (off by default): a read-only copy of the
+  users TAK Portal keeps in Authentik, read every minute with a view-only API token. New
+  users get phone accounts (no password, no dashboard role), renames keep enrolled phones
+  working, an agency change waits for a super admin's approval before the account is
+  moved, users disabled, removed or out of scope in Authentik are disabled here (removed
+  ones are deleted after 7 days); accounts with a dashboard role are never disabled or
+  deleted by it (a notice asks an admin). Users are keyed on Authentik's
+  permanent `uuid`, agencies on TAK Portal's `agency_id`; nothing is created for an agency
+  until a super admin approves or links it. A failed or partial read changes nothing, and a
+  pass that would take the disables, moves and renames of the last 24 hours (or the
+  deletes of the delete period) past the guard pauses for a super admin.
+  Accounts not created by the sync are never touched, including accounts a super admin
+  linked by hand (source `sso`) unless a super admin hands one over on the Directory sync
+  page. Super admin page **Directory sync**;
+  details in `docs/DIRECTORY_SYNC.md`.
+- **Admins managing admins**: an agency admin may disable, delete or rename another admin of its
+  agency (not set its password, role or QR code). The activity log says who created, renamed,
+  disabled, enabled or deleted an account, and who set a password or changed a role; when one
+  admin disables, deletes or renames another, a marked "Admin action" entry is added. After an
+  agency admin deletes or renames an admin account, that login name (in any letter case) cannot
+  be created or taken by a rename by anyone but a super admin in that agency for 30 days
+  (`held_login_names.json` next to `web_admins.json`). The same goes for an LMR bridge's gateway
+  login and for promoting an account to admin under that name, and for names that only look like
+  it (other scripts' look-alike letters, full-width forms, combining marks, odd or doubled spaces,
+  trailing dots or a trailing " (label)"); an in-app guest invite gets the next free name. A
+  refusal says why and is logged.
 
 ## Radio (LMR) bridges: who can transmit
 
@@ -227,7 +278,14 @@ A MeshRelay LMR bridge is controlled by the agency that owns it, the licensee of
 - **Through its own channel**, the radio is keyed only by phones and consoles of agencies it
   is shared with that its transmit rule allows; guests only where allowed; one transmission
   at most 60 seconds (counted per login and per phone, so a new callsign does not start
-  the count again); one talker at a time. A person-to-person packet addressed to the
+  the count again, and per login on each radio, so switching to a shared channel linked
+  to the same radio does not either); per phone (not per login, so a shared crew
+  login's phones never spend each other's), `radio_airtime_per_phone_s` seconds of
+  keying on one radio (default 180, refilled one second every two: several minutes of
+  full-length overs with short pauses fit, then about 20 s of rest); whoever talks, a radio
+  keyed without a break (no gap over a second) for `radio_max_continuous_s` (default
+  120) is held off for 2 seconds so it unkeys; one talker at a time. A cut talker gets
+  the usual "Transmit limit" notice and a text saying why. A person-to-person packet addressed to the
   gateway's login is refused: the radio is reached only through its channel.
 - **There are two separate ways to give another agency the radio, each with its own
   control.** (A) *Share the bridge*: its channel (100-149) is pushed to every device of
@@ -396,6 +454,42 @@ goes offline, the console goes back to the channel it had and says so.
   console's direct talk and its answer cannot be played on the console (the console has no
   channel keys); the console says so for the answer. Answers must be Opus (the apps' default).
 
+## Per-agency limits
+
+An agency admin's agency may have at most:
+
+- `max_users` accounts (set per agency by the server admin; 0 = no limit). Phone accounts
+  and dispatch (console-only) logins both count.
+- 100 guest events at once (`guest_events_per_agency` in `config.json`); expired events do
+  not count. The same number may be created per hour (deleted and expired ones count for
+  that hour). An event lasts at least 15 minutes and at most 366 days, or never expires
+  (for everyone, the server admin too).
+- 10 LMR bridges (`lmr_bridges_per_agency`); all agencies share the LMR block 100-149.
+- 100 shared channels (`dir_channels_per_agency`, see Shared channels).
+
+The server admin is not held to the last three. A refused create says which limit was
+reached (HTTP 409). The limits only stop new items: existing ones keep working.
+
+## Dispatch console: status, messages and limits
+
+A console sets a unit's status and leaves messages only for units that exist: an account of
+the agency, or a unit connected now. A message to a unit that is offline waits up to 24 hours
+(20 per unit) and goes out when the unit joins; a 21st is refused (the waiting ones are
+never pushed out). At most 2,000 units of one agency and 2,000 messages from one console
+account wait at a time (10,000 units and 20,000 messages server-wide, of which 2,500 units
+and 5,000 messages are kept for agencies with fewer than 50 units or 250 messages waiting,
+so one large agency cannot crowd the others out); a message that cannot wait, or is for a
+unit that does not exist, is shown on the console as "not delivered" with the reason. A console's commands (status, messages,
+channel changes, ...) are held to 10 a second after a burst of 60 per account; audio is not
+counted, push-to-talk (press and release) always goes through, and a command over the rate
+is shown on the console as not done (a text message with its first words, so it can be sent
+again).
+
+One dashboard login (a shared console login included) can be signed in on at most 50
+browsers at once; signing in on one more signs out the one used least recently, and its
+sign-in page says why. A browser holds at most 16 dashboard and console tabs open, and one
+login at most 100 over all its browsers.
+
 ## Zello channels: listen only until you allow transmit
 
 A Zello bridge maps Zello Work channels onto MeshRelay channels (150-199). Every agency a
@@ -545,6 +639,70 @@ move the rest:
 
 Each can also come from a `MESHRELAY_*` environment variable (see `infratak.go`).
 
+`server_identity.key` is the server's identity: every stored phone credential and every
+QR-enrolled phone depends on it. The server always starts (the dashboard, TAK links and
+recording keep working), and:
+
+- key missing (or damaged) while `users.json` holds accounts: no new key is made and phone
+  sign-in stays off (phones get no answer) until the key is restored and the server
+  restarted, or a super admin accepts a new identity. Except a folder that never had a key
+  (from a server older than v4.7.0: no `server_identity.fingerprint`, and `users.json` holds
+  only old-format passwords, no phone key and no converted credential): the key is created
+  at start, with a log warning, and phones sign in as before;
+- key present but none of the stored phone credentials was made for it (a `users.json`
+  restored or imported without its key): the key is used as it is; phones whose credentials
+  were made for another key cannot sign in until their passwords are set again;
+- either way the log says so at start and every hour, with absolute paths, and super admins
+  see a standing dashboard notice. The check runs again after a user import.
+
+Its fingerprint (and any identity an operator accepted) is kept in
+`server_identity.fingerprint`; a damaged or stale fingerprint file only gives a warning and is
+rewritten. To give the server a new identity on purpose (every phone password must then be set
+again and every phone enrolled again), use "Accept a new identity" in the dashboard notice
+(type `NEW IDENTITY` to confirm; the log names who did it), or create an empty file
+`accept-new-identity-key` next to the key and start the server once; it deletes the file first and uses it only if
+that worked (one start only; if it cannot, the file is ignored and the log and dashboard say so).
+
+A damaged `users.json`, `web_admins.json` or `agencies.json` is kept as
+`<file>.damaged-<time>` and never written over: the server starts with what it could read,
+says so in the log (every hour) and in a dashboard notice, and saves nothing over that file
+until you restore it and restart, or a super admin allows it in the notice (type `REPLACE`).
+With a damaged `web_admins.json` nobody can sign in to the dashboard: restore it, or move it
+away and restart to start over with a new `admin` account.
+
+`old_credential_files_delete_days` (default 14; 0 = never): the upgrade to sign-in
+verifiers (v4.15) kept the old values in `users.json.before-verifiers-*` and
+`web_admins.json.before-verifiers-*`, and each of them still signs in. While such a file
+exists, every start logs a warning and super admins see a dashboard notice with a button
+that deletes it. The server deletes it by itself this many days after the upgrade, once a
+phone has signed in since (or, for the dashboard file, every dashboard login has signed in
+once). That notice ("Old sign-in values left by the upgrade") also lists user-import
+backups (`*.before-import-*`) that still hold old values (the button deletes them too; they
+are never deleted automatically), and disappears once its files are gone. Any other file in
+the data folder that holds old values (`users.json.bak`, a renamed copy, a `backup-*/`
+folder) gets a second notice, "Copies of old sign-in values in your own files", which lists
+the paths one per line and has no delete button: the server did not make those files and
+never deletes them. Delete them, or move the backups off the server, then press "Check
+again" (the folder is otherwise checked at start and every hour; a check you ask for runs
+at most once every 10 seconds).
+
+`directory_sync` (off unless `enabled`): the Authentik directory sync (`docs/DIRECTORY_SYNC.md`).
+
+| Key | Default | Environment | Meaning |
+|---|---|---|---|
+| `enabled` | `false` | `MESHRELAY_DIRECTORY_SYNC` (1/0) | read the directory and apply it |
+| `authentik_url` | | `MESHRELAY_DIRECTORY_URL` | Authentik's base address (`https://`) |
+| `token_file` | | `MESHRELAY_DIRECTORY_TOKEN_FILE` | file with the view-only API token, mode `600` (a file others can read is not used); or `MESHRELAY_DIRECTORY_TOKEN`, or enter it on the dashboard page; never stored in `config.json` |
+| `ca_file` | | `MESHRELAY_DIRECTORY_CA_FILE` | PEM certificate(s) of a private CA for that address |
+| `interval_s` | `60` | | seconds between passes (30 to 86400) |
+| `mass_change_percent`, `mass_change_min` | `10`, `5` | | when the disables, moves and renames of the last 24 hours (deletes: of the delete period) would pass the larger of these, the pass pauses |
+| `delete_after_days` | `7` | | days a removed user stays disabled before the account is deleted (0 = never) |
+| `user_path` | | | read only users in this Authentik path |
+
+An installer can set `MESHRELAY_DIRECTORY_URL` and `MESHRELAY_DIRECTORY_TOKEN_FILE` without `MESHRELAY_DIRECTORY_SYNC`: the sync stays off until a super admin ticks Enabled on the Directory sync page (`docs/DIRECTORY_SYNC.md`, "Set up by an installer"). These variables are never written into `config.json`.
+
+`tak_strict_server_cert` (default `false`): see "How the TAK server is recognised".
+
 `adhoc_group_audio_tag` (default `false`): send ad-hoc group audio channel-tagged to members who are on another channel; leave it off until the phone apps play tagged audio for groups they have not selected.
 
 `extended_channels` (default `false`): let the server hand out channel numbers from the
@@ -623,13 +781,139 @@ pattern: `Auth failed: (unknown user|wrong password for user) "(?:[^"\\]|\\.)*" 
   at most `max_clients` units (1000 unless set; 0 = no limit): a JOIN of a
   new callsign past it is refused and the phone is told to contact the
   server administrator. See "Server capacity" below.
+- One login account holds at most `max_sessions_per_account` sessions that
+  have joined (default 50) and `max_units_per_account` callsigns online
+  (default 75), however many phones, plugins or addresses it signs in from;
+  a guest event's shared QR login holds up to `max_sessions_per_guest_event`
+  of each (default 500). Guests behind one venue Wi-Fi address can fill
+  most of an event; once it is 90% full, an address (IPv4, or IPv6 /64)
+  holding half of it gets no more, so the last tenth stays open for guests
+  on other networks (`max_guest_event_sessions_per_address` sets a hard cap
+  per address instead; default 0, none). At a ceiling nobody live is signed out: a new session
+  takes the place only of one that has missed three heartbeats (35 s; 65 s
+  for a low-power phone) or of the same device coming back with the same
+  device key (at once), and a new callsign only of one that has missed two.
+  A phone without a device key back after a network change is refused a
+  new place until then, but its next heartbeat (at most 10 s) moves its unit
+  to the new sign-in. Otherwise the newcomer is refused,
+  its phone is told why, its next heartbeat tries again, and the log says so
+  once a minute per account. Sign-ins that never join are ended after 20 s
+  when the account has more sessions than its ceiling. Raise the ceilings
+  for a login a large crew shares. A ceiling never holds an emergency back:
+  a phone refused a place still raises its emergency, under a unit record
+  made for it (docs/EMERGENCY.md, section 6). A login has at most 3 such
+  records at a time (a guest invited from the app 1); a further phone is
+  attached to one of them and its emergency goes out under that name. They
+  sit outside `max_clients` and the ceilings above, so one login can take
+  the server past those limits by at most 3 units.
+- A session that moved to a new address without a new sign-in (a NAT
+  rebinding) is not yet proven to receive there, so what is sent to such
+  addresses is limited (docs/SECURE_PROTOCOL.md, "Session moves"). Each
+  moved session has its own allowance (16 KB a second of audio and other
+  small packets, enough for two busy channels, plus a credit for rosters
+  and recordings), so phones of a shared login never take from each other
+  and any number of them behind one NAT keep their audio. Only what goes
+  beyond a session's own allowance is counted per login account and
+  destination address, `away_bytes_per_destination` bytes a second (0 =
+  default 262144, about 2 Mbit/s; twice that at once), and per login over
+  all such addresses, `away_bytes_per_account` (0 = default 4194304).
+  Values below 16384 (a busy channel) are raised to it, and the log says
+  so at start-up.
+  An account holder who forges source addresses can therefore send one
+  third-party address about 32 KB a second per session it parks there plus
+  256 KB a second per login (about 15 Mbit/s for a login at the default 50
+  sessions; measured about 1.2 MB a second for 49 sessions); the
+  sessions-per-account ceilings bound it. A session's own allowance starts
+  empty at sign-in, so signing sessions out and in again does not raise
+  this (measured about 1.0 to 1.1 MB a second). Settings file only.
 - A callsign the server has not seen before may not start or end with a
   space, contain invisible or direction-changing characters, mix Latin with
   Cyrillic or Greek letters, or end in ` (Agency)` / ` [Agency]` naming an
   agency on the server (rosters show other agencies' units that way).
-  Callsigns JOINed before keep working.
+  Nor may it look like a protected name in the agency or its mutual-aid
+  partners: an account's login name, or a callsign online under another
+  account (names of units that are offline are not protected). Names are
+  compared after folding letter case, full-width, mathematical, circled,
+  super- and subscript forms, small capitals, Roman numerals, ligatures and
+  dash and space variants, composing an accent written as a separate mark,
+  dropping invisible, unassigned and other combining characters, and
+  mapping letters of other scripts that look the same as Latin ones in that
+  letter case (Cyrillic, Greek, Cherokee, Armenian, Lisu). Plain ASCII
+  letters and digits are never taken for each other ("L1" and "11",
+  "Tanker 1" and "Tanker l" are different names), and a word in another
+  script is usable unless an identical-looking Latin name is protected.
+  Against an account's login name only, a trailing ` (label)` and trailing
+  dots are also ignored. Callsigns JOINed before keep working unless they
+  look like another account's login name.
+- A phone may not call itself by a name the server itself uses as a
+  sender: `Server` (server notices), `Dispatch` and `Dispatch (<operator>)`
+  (dispatch texts and direct talk), nor `System`, `MeshRelay` or
+  `MeshRelay Server`, in any letter case, with a trailing ` (label)`,
+  wrapped in punctuation or brackets (`Server:`, `[Server]`), in a
+  look-alike spelling, or followed by a notice word (`Server Notice`,
+  `SERVER ALERT`, `System Message`, `Dispatch Center`; the words are notice,
+  alert, message, msg, center, centre, console). This holds for callsigns
+  used before too. Ordinary names stay allowed: `Dispatch 1`, `Server 12`,
+  `System 7`, `Admin`, `Admin Chief`, `Dispatcher`. An account whose own
+  login name is one of these (an account called `dispatch` made before this
+  rule, or by a super admin) keeps using it. An agency admin cannot create
+  a login with such a name or rename one to it (on the Users page, in a
+  CSV upload, or as a radio gateway login) and is told why; only a super
+  admin can. `Command` is
+  not reserved: units are often called that. **Upgrading:** a unit whose
+  callsign is reserved is refused at JOIN with a text saying why, and must
+  pick another callsign.
+- The channel each callsign last joined is remembered (`last_channels.json`)
+  for every account's own login name, and for at most 100 other callsigns
+  per account and 20,000 on the server, each dropped after 30 days unused;
+  past 20,000 the agency holding the most loses its oldest, so one agency
+  cannot push the others' names out. A larger file from an older version is
+  cut down at start-up, keeping the account names and cutting the agency
+  with the most names first. Each phone (sign-in) may join 10 new callsigns at once,
+  then one a second, whatever other phones of the same login do.
+- An old-style voice group (GROUP_CREATE 0x05, made from Contacts in the
+  Android app) is sent to its members and its maker only, not the whole
+  agency. Its id, name and member list have size limits, only the account
+  that made a group may update it, an account keeps at most 20 (its oldest
+  goes), the server 2,000, each for 24 hours after its last update, and an
+  account may send 10 at once then one every 6 seconds.
 - A message or call to `unit1 (Fire Dept)` reaches Fire Dept's `unit1`
   only, never a unit whose own callsign looks like that.
+
+### Dashboard single sign-on
+
+Off unless the issuer, client id, client secret and redirect address are all
+set (environment only, never config.json; details in `oidc.go`). Who may sign
+in, and as what, comes from the provider's groups: `meshrelay-super-admins`,
+`meshrelay-<agency>-admins`, `meshrelay-<agency>-dispatch`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MESHRELAY_OIDC_ISSUER` | | e.g. `https://auth.example.org/application/o/meshrelay/` (`https://` only) |
+| `MESHRELAY_OIDC_CLIENT_ID` | | the client id at the provider |
+| `MESHRELAY_OIDC_CLIENT_SECRET` | | the client secret |
+| `MESHRELAY_OIDC_CLIENT_SECRET_FILE` | | file holding the client secret instead, so it need not sit in the service unit. A regular file (not a symbolic link) readable by the service only (mode `0600`). If it cannot be read or others can read it, single sign-on stays off and the log says why. If `MESHRELAY_OIDC_CLIENT_SECRET` is set too, that one is used and the log says so |
+| `MESHRELAY_OIDC_REDIRECT_URL` | | e.g. `https://meshrelay.example.org/api/oidc/callback` |
+| `MESHRELAY_OIDC_GROUP_PREFIX` | `meshrelay` | the group name prefix |
+| `MESHRELAY_OIDC_SUPER_ADMIN_GROUPS` | | comma-separated group names whose members are super admins too, e.g. `authentik Admins`. Whole names only, case and surrounding spaces ignored: `authentik Admins Readonly` does not match `authentik Admins` |
+| `MESHRELAY_OIDC_LABEL` | `Sign in with SSO` | the sign-in button's text |
+
+List the provider's own admin group in `MESHRELAY_OIDC_SUPER_ADMIN_GROUPS`
+only when its members could already put themselves in any group, so it gives
+them nothing they could not take anyway. That holds for Authentik's
+`authentik Admins` (they can add themselves to `meshrelay-super-admins`). Do
+not list a group whose members cannot change group membership at the
+provider.
+
+### Self-service phone setup
+
+Off by default; see docs/SELF_ENROLL.md for the steps and the security notes.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `self_enroll` (`config.json`, Settings) | `false` | The `/enroll` page is available (needs single sign-on). Super admin. |
+| `no_self_enroll` (per agency, Settings) | `false` | The agency's members cannot use the page. Agency admin or super admin. |
+| `self_enroll_first_phone_only` (per agency, Settings) | `false` | The page sets up an account's first phone only; someone with a phone is told to ask an administrator. Agency admin or super admin. |
 
 ### Server capacity (`max_clients`)
 
@@ -642,6 +926,22 @@ pattern: `Auth failed: (unknown user|wrong password for user) "(?:[^"\\]|\\.)*" 
   but are never refused: dispatch always connects.
 
 Zello bridges, TAK units shown on the map and ad-hoc groups do not count.
+
+Share per agency: on a server with more than one agency, once 90% of
+`max_clients` are online, an agency that already holds
+`agency_share_percent` of `max_clients` (default 50; 100 = no share) gets
+no new units until the server has room again; its phones are told why and
+the log says so once a minute per agency. Give a large agency its own
+number of units with `agency_max_clients` (an object of agency id to units,
+super admin, `POST /api/config` or config.json), e.g.
+`"agency_max_clients": {"fire": 3000}`. A single-agency server keeps every
+slot: an agency with no login account and no unit online (such as an empty
+built-in default agency) does not count, so one real agency gets every
+place. A guest invited from the app is one person: it holds at most
+`max_sessions_per_guest` sessions and as many units (default 3, never more
+than the account ceilings), counted per guest. Guests never count against
+their inviter, so a guest can neither lock its inviter out of the
+inviter's own places nor take one of them.
 
 The super admin sees "N of MAX units" on the dashboard's Connected Clients
 card and under Settings > Server Capacity, with a warning colour from 80%
@@ -683,9 +983,26 @@ off by default).
 ### Ad-hoc groups
 
 Ad-hoc groups made from the phones share channels 50-98 with mutual-aid
-links. One login account may have 3 live groups and one agency 10; a group
+links. A group is never given a number that the creator's agency or an
+agency linked to it by mutual aid (the only ones a group can include, and so
+the only ones it can cut off) uses at the time: one of their units is tuned
+to it, a radio bridge they share is on it, or they have named it. Units,
+names and bridges of unrelated agencies do not count (agencies are
+isolated, they may use the same number), and neither does listening or
+monitoring alone. If no number is free, the creator is told why in a text
+and the server logs it. When some of the units the creator invited are not
+signed in to this server (or belong to an agency with no mutual-aid link,
+which is told the same way), the group is still made and the creator gets a
+text naming up to 5 of them. One login account may have 3 live groups and one agency 10; a group
 that nobody but its creator has joined within 15 minutes is dissolved. Only
-someone who was invited can join a group. The super admin can list them with
+someone who was invited can join a group, matched by exact agency and
+callsign (a partner unit using the creator's callsign, or another letter case
+of an invited name, is not a member). A group is private: on its channel a
+unit that is not a member hears nothing when tuned to or always-listening to
+it, its audio and channel text are not relayed, and the phones' history and
+recording download of the channel are for members only and list only that
+group's recordings (a dissolved group's recordings stay on the dashboard).
+Dispatch consoles of the agency hear and record its groups as before. The super admin can list them with
 `GET /api/adhoc-groups` and dissolve one with
 `DELETE /api/adhoc-groups/{agency}/{channel}` (not yet on the dashboard).
 
@@ -693,16 +1010,37 @@ someone who was invited can join a group. The super admin can list them with
 
 A phone's requests for channel history and recordings are rate-limited per
 signed-in address: 20 at once, then one every 2 seconds, and one recording
-playing at a time (a newer request waits for it). Each login account may pull
-30 MB at once and then 50 KB a second; a 10-minute recording is about 2 MB. A
-request over the budget is dropped and the app asks again later.
+playing at a time (a newer request waits for it). Each phone (signed-in
+session) may pull 8 MiB (8.4 MB) at once and then 20 KiB (20.5 KB) a
+second, whatever other phones of the same login do; a 10-minute recording
+is about 2 MB. A login account as a whole has a higher ceiling that only
+protects the server: 64 MiB (67 MB) at once, then 160 KiB (164 KB) a second.
+These count recording audio; what goes over the network is a few percent
+more (packet headers and encryption): fifty phones of one login pulling
+without pause for a minute receive about 79 MB, nearly all of it in the
+first seconds. A request over a budget is not served and the phone is told
+in a text (at most once a minute) to try again shortly.
+
+Rosters a phone asks for (roster v2 request 0x48, sent when its roster is out
+of step) have a budget per phone: 512 KB at once, then 8 KB a second, under a
+login-account ceiling of 8 MB at once, then 128 KB a second. A full roster of
+a 5,000-unit agency is about 100 KB. Over a budget the roster is sent when it
+has refilled, not dropped. The roster a phone gets when it signs in is not
+counted.
 
 ### Wrong passwords and the log
 
 - 10 wrong passwords from one address (an IPv4 address or an IPv6 /64) in
-  5 minutes make that address wait 5 minutes. 50 against one account, from
-  many addresses, put the account "under guard" for 5 minutes: only
-  addresses that signed in to it before are accepted.
+  5 minutes make that address wait 5 minutes: no password is checked from
+  it meanwhile (the right one gets "Too many attempts" too). Phones behind
+  that address that sign in with a device key or a QR (enrolled by QR code)
+  are still let in, since those cannot be guessed; a wrong device key or QR
+  from a locked address keeps that address locked and is not counted
+  against the account. 50 against one account, from several addresses that
+  are not locked (five at least), put the account "under guard" for 5
+  minutes: a password is then accepted only from addresses that signed in
+  to it before, while a phone with its device key (or a QR) gets in from
+  anywhere, a new network included.
 - Only failures of the encrypted phone sign-in count: one needs the
   server's hello reply, which goes to the real address, so nobody can make
   failures for someone else's address by forging packets. The old
@@ -718,6 +1056,51 @@ request over the budget is dropped and the app asks again later.
   every `Auth failed` line that is written (encrypted sign-ins add
   ` (secure)` after the address). The web server's own error lines
   (`http: TLS handshake error ...`) share the same budget.
+- Successful phone sign-ins (`Auth (secure) success`, device-key and
+  guest lines) are written at most once every 10 seconds per account and
+  address; the next line says how many were left out. QR enrolments are
+  always written.
+- Lines a signed-in phone can cause with every packet (refused JOINs,
+  including callsigns with characters that are not allowed, heartbeats for
+  a callsign of another session, unit status changes, texts and audio to
+  names not online, and the like) are written at most once every 10
+  seconds per kind and phone (or unit); the next line says how many were
+  left out and lists some of the callsigns.
+- Dashboard sign-in: the same rule with 15-minute windows and locks, and
+  IPv6 is also counted per /48 (50 wrong passwords). A browser is "known"
+  for an account, and only for that account, when it signed in to it
+  before: by its address (the account's last 8 sign-in addresses; one
+  account signing in from many places pushes out only its own), or by its
+  `known_device` cookie. Known for the account it signs in to, a browser
+  gets past that account's guard and a /48 lock and has a password-check
+  slot of that account's own (each account its own small share, so a
+  flood of sign-ins, even with another account's cookie, cannot keep it
+  out). With the cookie it also gets past the lock of its address, so
+  someone guessing at a shared office address does not lock the others
+  out. A known cookie or address whose password is wrong counts as
+  unknown for 15 minutes, so neither ever adds guesses.
+  The cookie lasts 90 days and is renewed at every sign-in; it stops
+  working when the account's password is changed or reset, when the
+  account is disabled, deleted, re-created, renamed or changes role, and
+  when that browser signs out. After an update from version 4.15 or
+  earlier every browser is unknown once, until its next sign-in.
+  The addresses, the cookie key and the signed-out cookies are kept in
+  `web_login_known.json` next to `web_admins.json` (0600, created on the
+  first sign-in); deleting it only means every browser counts as new once.
+  A brand-new device of the owner (new address, no cookie) is refused while
+  the account is under guard: wait the 15 minutes, sign in from a browser
+  or address used before, or have a super admin press "Clear sign-in lock"
+  on the account in Users (shown only while it is locked).
+- Locks and guards (dashboard and phone) are kept in memory only:
+  restarting the server (`sudo systemctl restart ptt-server`) clears all
+  of them at once. Known addresses and `known_device` cookies are kept.
+- The built-in `admin` account is not listed in Users, so its lock has no
+  "Clear sign-in lock" button. To get it back in: wait the 15 minutes,
+  sign in from a browser that signed in to `admin` before, have another
+  super admin send the request by hand from a signed-in dashboard tab
+  (browser console: `fetch('/api/users/admin/clear-signin-lock', {method: 'POST'})`),
+  or restart the server. To avoid needing this, give at least two people
+  their own super admin login.
 
 ## Moving users to another server
 
@@ -828,9 +1211,13 @@ otherwise unaffected.
 - `GET /api/config` - Current configuration (super admin)
 - `POST /api/config` - Change the settings that may be changed at run time (super admin):
   `max_clients`, `max_channels`, `recording_retention_days`, `dir_channels_per_agency`,
-  `dir_map_markers_max`, `adhoc_group_audio_tag`, `min_client_versions`,
+  `dir_map_markers_max`, `guest_events_per_agency`, `lmr_bridges_per_agency`, `adhoc_group_audio_tag`, `min_client_versions`,
   `refuse_unversioned_clients`, `extended_channels`, `cross_agency_emergency`,
-  `mcptt_domain`, `log_level`. Applied at once and saved to the
+  `mcptt_domain`, `log_level`, `max_sessions_per_account`, `max_units_per_account`,
+  `max_sessions_per_guest_event`, `max_guest_event_sessions_per_address`, `max_sessions_per_guest`,
+  `max_orphan_emergencies_per_account`,
+  `agency_share_percent`, `agency_max_clients`, `radio_airtime_per_phone_s`,
+  `radio_max_continuous_s`. Applied at once and saved to the
   file given with `-config`. Paths, ports, bind addresses, TLS files, proxy trust, the SIP
   gateway and debug switches are file-only: a request that changes one is refused (400)
   and changes nothing; sending one back with its current value is accepted.
@@ -845,6 +1232,12 @@ otherwise unaffected.
 - `PUT /api/users/{username}/external-id?agency=ID` and `PUT /api/agencies/{id}/external-id`
   (`{"external_source": "...", "external_id": "..."}`) - link to an outside directory (super admin).
   Details and examples: `docs/IDENTITY.md`.
+- `GET /api/directory-sync`, `PUT /api/directory-sync/settings`, `POST /api/directory-sync/test`,
+  `POST /api/directory-sync/run`, `GET /api/directory-sync/skipped`,
+  `POST /api/directory-sync/agencies/{id}/approve|link|ignore|restore`,
+  `PUT /api/directory-sync/agencies/{id}/follow-name`, `POST /api/directory-sync/paused/apply|keep`,
+  `POST /api/directory-sync/moves/{ext}/approve|refuse` -
+  the Authentik directory sync (super admin). Details: `docs/DIRECTORY_SYNC.md`.
 
 ### WebSocket
 

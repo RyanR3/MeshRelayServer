@@ -415,8 +415,9 @@ func TestSessionRevocationAndExpiry(t *testing.T) {
 	addTestSession(s, "sgt", "sgt", "agency_admin", "fire")
 	h := s.webHandler()
 
-	// Demotion to user removes dashboard access immediately.
-	if rec := doReq(h, "PUT", "/api/users/sgt/role", "fireadmin", `{"role":"user"}`); rec.Code != http.StatusOK {
+	// Demotion to user removes dashboard access immediately. (Another
+	// admin's role is a server admin's to change, R-C3.)
+	if rec := doReq(h, "PUT", "/api/users/sgt/role?agency=fire", "super", `{"role":"user"}`); rec.Code != http.StatusOK {
 		t.Fatalf("role: %d %s", rec.Code, rec.Body.String())
 	}
 	if s.sessionFor("sgt") != nil {

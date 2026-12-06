@@ -14,6 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -109,7 +112,7 @@ func TestOIDCRoleFromGroups(t *testing.T) {
 		{[]string{"other-fire-admins"}, "", ""},
 	}
 	for _, c := range cases {
-		r, a := oidcRole("meshrelay", c.groups, exists)
+		r, a := oidcRole("meshrelay", c.groups, nil, exists)
 		if r != c.role || a != c.agency {
 			t.Errorf("%v → %q/%q, want %q/%q", c.groups, r, a, c.role, c.agency)
 		}
@@ -321,5 +324,209 @@ func TestOIDCDisabledByDefault(t *testing.T) {
 	}
 	if rec := doReq(h, "GET", "/api/oidc/login", "", ""); rec.Code != 404 {
 		t.Fatalf("login without SSO = %d", rec.Code)
+	}
+}
+
+func TestOIDCExtraSuperAdminGroups(t *testing.T) {
+	exists := func(a string) bool { return a == "fire" || a == "ems" }
+	extra := splitGroupList(" authentik Admins , ,Ops Leads,")
+	if len(extra) != 2 || extra[0] != "authentik Admins" || extra[1] != "Ops Leads" {
+		t.Fatalf("splitGroupList = %q", extra)
+	}
+	if got := splitGroupList(""); len(got) != 0 {
+		t.Fatalf("empty list = %q", got)
+	}
+	if got := splitGroupList(" , ,"); len(got) != 0 {
+		t.Fatalf("list of empty entries = %q", got)
+	}
+	cases := []struct {
+		groups       []string
+		role, agency string
+	}{
+		{[]string{"authentik Admins"}, "super_admin", ""},
+		{[]string{"AUTHENTIK ADMINS"}, "super_admin", ""},
+		{[]string{"  authentik admins  "}, "super_admin", ""},
+		{[]string{"ops leads"}, "super_admin", ""},
+		// Only whole names match.
+		{[]string{"authentik Admins Readonly"}, "", ""},
+		{[]string{"authentik"}, "", ""},
+		{[]string{"old authentik Admins"}, "", ""},
+		{[]string{"authentik-Admins"}, "", ""},
+		{[]string{"authentik Admins,ops leads"}, "", ""},
+		{[]string{""}, "", ""},
+		// The normal groups keep working, and the strongest role wins.
+		{[]string{"meshrelay-fire-dispatch"}, "dispatch", "fire"},
+		{[]string{"meshrelay-ems-admins", "authentik Admins"}, "super_admin", ""},
+		{[]string{"authentik Admins Readonly", "meshrelay-fire-admins"}, "agency_admin", "fire"},
+		{[]string{"meshrelay-super-admins"}, "super_admin", ""},
+	}
+	for _, c := range cases {
+		r, a := oidcRole("meshrelay", append([]string(nil), c.groups...), extra, exists)
+		if r != c.role || a != c.agency {
+			t.Errorf("%q → %q/%q, want %q/%q", c.groups, r, a, c.role, c.agency)
+		}
+	}
+	// No extra groups: behaviour unchanged.
+	for _, extra := range [][]string{nil, {}} {
+		if r, _ := oidcRole("meshrelay", []string{"authentik Admins"}, extra, exists); r != "" {
+			t.Errorf("no extra groups: authentik Admins → %q", r)
+		}
+	}
+	// An empty entry never matches a group with an empty or blank name.
+	if r, _ := oidcRole("meshrelay", []string{"", "  "}, []string{"", " "}, exists); r != "" {
+		t.Errorf("blank group matched a blank entry: %q", r)
+	}
+}
+
+func writeSecretFile(t *testing.T, content string, mode os.FileMode) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "oidc_client_secret")
+	if err := os.WriteFile(p, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil { // umask
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestOIDCSecretFile(t *testing.T) {
+	good := writeSecretFile(t, "  s3cret-from-file\n", 0o600)
+	if sec, err := readOIDCSecretFile(good); err != nil || sec != "s3cret-from-file" {
+		t.Fatalf("good file: %q %v", sec, err)
+	}
+	if sec, err := readOIDCSecretFile(writeSecretFile(t, "ro", 0o400)); err != nil || sec != "ro" {
+		t.Fatalf("0400 file: %q %v", sec, err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	bad := map[string]struct{ path, want string }{
+		"group readable": {writeSecretFile(t, "s3cret-open", 0o640), "can be read by other users"},
+		"world readable": {writeSecretFile(t, "s3cret-open", 0o644), "can be read by other users"},
+		"symlink":        {link, "symbolic link"},
+		"missing":        {filepath.Join(t.TempDir(), "nope"), "cannot be read"},
+		"directory":      {t.TempDir(), "not a regular file"},
+		"empty":          {writeSecretFile(t, " \n", 0o600), "is empty"},
+		"too large":      {writeSecretFile(t, strings.Repeat("x", oidcSecretMaxBytes+1), 0o600), "larger than"},
+	}
+	if runtime.GOOS == "windows" {
+		delete(bad, "group readable")
+		delete(bad, "world readable")
+	}
+	for name, c := range bad {
+		sec, err := readOIDCSecretFile(c.path)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %q %v, want an error with %q", name, sec, err, c.want)
+			continue
+		}
+		if strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: error carries the secret: %v", name, err)
+		}
+	}
+}
+
+func setOIDCEnv(t *testing.T, secret, file string) {
+	t.Helper()
+	t.Setenv("MESHRELAY_OIDC_ISSUER", "https://auth.example.org/application/o/meshrelay/")
+	t.Setenv("MESHRELAY_OIDC_CLIENT_ID", "meshrelay")
+	t.Setenv("MESHRELAY_OIDC_CLIENT_SECRET", secret)
+	t.Setenv("MESHRELAY_OIDC_CLIENT_SECRET_FILE", file)
+	t.Setenv("MESHRELAY_OIDC_REDIRECT_URL", "https://meshrelay.example.org/api/oidc/callback")
+	t.Setenv("MESHRELAY_OIDC_GROUP_PREFIX", "")
+	t.Setenv("MESHRELAY_OIDC_LABEL", "")
+	t.Setenv("MESHRELAY_OIDC_SUPER_ADMIN_GROUPS", "")
+}
+
+func TestOIDCConfigFromEnvSecretFile(t *testing.T) {
+	logs := captureLog(t)
+	file := writeSecretFile(t, "from-file\n", 0o600)
+
+	// File only.
+	setOIDCEnv(t, "", file)
+	if c := oidcConfigFromEnv(); c == nil || c.ClientSecret != "from-file" {
+		t.Fatalf("file only: %+v", c)
+	}
+
+	// Both set: the environment value wins, and a line says so.
+	setOIDCEnv(t, "from-env", file)
+	if c := oidcConfigFromEnv(); c == nil || c.ClientSecret != "from-env" {
+		t.Fatalf("both set: %+v", c)
+	}
+	if !strings.Contains(logs.String(), "using MESHRELAY_OIDC_CLIENT_SECRET, the file is not read") {
+		t.Fatalf("no log line for both set: %s", logs)
+	}
+	if os.Getenv("MESHRELAY_OIDC_CLIENT_SECRET") != "" {
+		t.Fatal("client secret left in the environment")
+	}
+
+	// A file others can read, or a symlink: SSO off, with the reason.
+	if runtime.GOOS != "windows" {
+		setOIDCEnv(t, "", writeSecretFile(t, "open-secret", 0o644))
+		if c := oidcConfigFromEnv(); c != nil {
+			t.Fatal("SSO on with a readable secret file")
+		}
+		if !strings.Contains(logs.String(), "can be read by other users") || !strings.Contains(logs.String(), "SSO off") {
+			t.Fatalf("no reason logged: %s", logs)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	os.Symlink(file, link)
+	setOIDCEnv(t, "", link)
+	if c := oidcConfigFromEnv(); c != nil {
+		t.Fatal("SSO on with a symlinked secret file")
+	}
+	setOIDCEnv(t, "", filepath.Join(t.TempDir(), "missing"))
+	if c := oidcConfigFromEnv(); c != nil {
+		t.Fatal("SSO on with a missing secret file")
+	}
+	for _, secret := range []string{"from-file", "open-secret"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("log carries the secret: %s", logs)
+		}
+	}
+
+	// The extra super-admin groups are read from the environment.
+	setOIDCEnv(t, "from-env", "")
+	t.Setenv("MESHRELAY_OIDC_SUPER_ADMIN_GROUPS", "authentik Admins, ")
+	if c := oidcConfigFromEnv(); c == nil || len(c.SuperAdminGroups) != 1 || c.SuperAdminGroups[0] != "authentik Admins" {
+		t.Fatalf("super admin groups: %+v", c)
+	}
+}
+
+// The installer's end state: a server with no dashboard accounts at all, and
+// a person whose only group is the provider's admin group, listed in
+// MESHRELAY_OIDC_SUPER_ADMIN_GROUPS, signs in as super admin.
+func TestOIDCExtraGroupSignsInOnEmptyServer(t *testing.T) {
+	f := newFakeIdP(t)
+	s := newWebTestServer(t)
+	s.webAdmins = map[string]*WebAdmin{}
+	s.webSessions = map[string]*WebSession{}
+	s.oidc = f.provider()
+	s.oidc.cfg.SuperAdminGroups = []string{"authentik Admins"}
+
+	rec := ssoLogin(t, s, f, "authentik Admins")
+	tok := sessionCookie(rec)
+	if rec.Code != 200 || tok == "" {
+		t.Fatalf("callback = %d %s %s", rec.Code, rec.Header().Get("Location"), rec.Body)
+	}
+	sess := s.sessionFor(tok)
+	if sess == nil || sess.Role != "super_admin" || sess.AgencyID != "" {
+		t.Fatalf("session = %+v", sess)
+	}
+	if a := s.webAdmins[userKey("", "jdoe")]; a == nil || !a.SSO || a.Role != "super_admin" || len(s.webAdmins) != 1 {
+		t.Fatalf("accounts = %+v", s.webAdmins)
+	}
+	// The session works for a super-admin-only page.
+	if r := doReq(s.webHandler(), "GET", "/api/config", tok, ""); r.Code != 200 {
+		t.Fatalf("/api/config as the SSO super admin = %d", r.Code)
+	}
+
+	// A group that merely starts with the listed name is refused.
+	f.claims = nil
+	rec = ssoLogin(t, s, f, "authentik Admins Readonly")
+	if sessionCookie(rec) != "" {
+		t.Fatal("a look-alike group signed in")
 	}
 }

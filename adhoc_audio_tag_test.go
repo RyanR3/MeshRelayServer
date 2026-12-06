@@ -46,8 +46,9 @@ func TestAdhocGroupAudioTaggedForMembersOffTheGroupChannel(t *testing.T) {
 				pm := addAgencyClient(s, sent, "pa", "pmonaway", 4, 42006) // partner member, away, monitoring the group
 				pm.MonitoredChannels = []int{groupCh}
 				s.groupMgr.CreateAdhoc(channelKey("ag", groupCh), groupCh, "Team", GroupTypePreconfigured, "talker", 0)
-				for _, m := range []string{"onch", "away", "pon", "paway", "pmonaway"} {
-					s.groupMgr.addMember(channelKey("ag", groupCh), m)
+				for _, m := range []string{"ag:onch", "ag:away", "pa:pon", "pa:paway", "pa:pmonaway"} {
+					ag, name := splitUserKey(m)
+					s.groupMgr.addMember(channelKey("ag", groupCh), ag, name)
 				}
 
 				pkt := inbound(tc.wireType, "talker", 1)

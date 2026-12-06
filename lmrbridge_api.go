@@ -101,6 +101,30 @@ func (s *Server) handleGetLMRBridges(w http.ResponseWriter, r *http.Request) {
 
 // handleCreateLMRBridge provisions a bridge: allocates a channel from the LMR
 // block, creates the gateway user account, and announces the channel.
+// validateLMRBridgeNames checks the names of a new or edited bridge with the
+// rules used for every other account and display name (web_security.go):
+// the gateway account's login name, the bridge name and the channel name are
+// shown to other users and written to logs and files. Empty name fields are
+// allowed (a default is used).
+func validateLMRBridgeNames(username *string, name, channelName *string) error {
+	if username != nil {
+		if err := validateNewAccountName(*username); err != nil {
+			return err
+		}
+	}
+	if name != nil {
+		if err := validateDisplayName("bridge name", *name); err != nil {
+			return err
+		}
+	}
+	if channelName != nil {
+		if err := validateDisplayName("channel name", *channelName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
@@ -121,6 +145,10 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validateNewPassword(req.Password); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateLMRBridgeNames(&req.Username, &req.Name, &req.ChannelName); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -169,7 +197,7 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 	// A gateway account can outlive its bridge if an earlier delete failed
 	// part-way. Say which it is, rather than letting AddUser fail later with a
 	// message about users that does not mention bridges.
-	if _, taken := s.users[userKey(req.Agencies[0], req.Username)]; taken {
+	if s.accountNameTakenLocked(req.Agencies[0], req.Username, "") { // any letter case
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict,
 			"an account named \""+req.Username+"\" already exists in this agency — "+
@@ -246,6 +274,10 @@ func (s *Server) handleUpdateLMRBridge(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if err := validateLMRBridgeNames(nil, req.Name, req.ChannelName); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 

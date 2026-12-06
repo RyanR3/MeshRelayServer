@@ -44,11 +44,23 @@ type adhocChannel struct {
 	expireAt  time.Time       // zero = no expiry
 	members   map[string]bool // callsigns who accepted (for dissolve-on-empty)
 	// creatorAcct: the login account that made it (its quota). invited:
-	// who was invited (userKey of agency and callsign); only they may
-	// accept. joined: someone other than the creator accepted.
+	// who was invited (userKey of agency and callsign, exact) -> the login
+	// account that held the callsign then ("" when not known); only they
+	// may accept, and only from that account: another account that takes
+	// the callsign while its unit is offline is not invited. joined:
+	// someone other than the creator accepted.
 	creatorAcct string
-	invited     map[string]bool
+	invited     map[string]string
 	joined      bool
+	// memberKeys: the creator and every member who accepted, as userKey of
+	// their own agency and callsign, exact, with the login account that
+	// accepted ("" when not known). Membership is decided on these
+	// (adhoc_access.go): a bare callsign matched in any linked agency, or
+	// in another letter case, let a partner unit pose as the creator.
+	memberKeys map[string]string
+	// id: this group, distinct from any earlier group on the same number
+	// (recordings made in it carry it).
+	id string
 }
 
 // Ad-hoc groups share the block of channels 50-98 with mutual-aid links
@@ -169,10 +181,13 @@ func (s *Server) groupFloorRules(key, user string, userPriority uint8) (bool, ui
 func (gm *GroupManager) CreateAdhoc(key string, channel int, name, groupType, createdBy string, autoExpire time.Duration) {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
+	now := time.Now()
 	a := &adhocChannel{
 		key: key, channel: channel, name: name, groupType: groupType,
-		createdBy: createdBy, createdAt: time.Now(),
-		members: map[string]bool{createdBy: true},
+		createdBy: createdBy, createdAt: now,
+		members:    map[string]bool{createdBy: true},
+		memberKeys: map[string]string{userKey(agencyFromKey(key), createdBy): ""},
+		id:         key + "@" + itoa(int(now.UnixNano())),
 	}
 	if autoExpire > 0 {
 		a.expireAt = time.Now().Add(autoExpire)
@@ -183,7 +198,7 @@ func (gm *GroupManager) CreateAdhoc(key string, channel int, name, groupType, cr
 
 // createAdhocChecked is CreateAdhoc within the quotas, recording the
 // creator's account and the invitees. False (and why) when over a quota.
-func (gm *GroupManager) createAdhocChecked(key string, channel int, name, groupType, createdBy, account string, invited map[string]bool) (bool, string) {
+func (gm *GroupManager) createAdhocChecked(key string, channel int, name, groupType, createdBy, account string, invited map[string]string) (bool, string) {
 	gm.mu.Lock()
 	if ok, why := gm.adhocQuotaLocked(agencyFromKey(key), account); !ok {
 		gm.mu.Unlock()
@@ -195,34 +210,51 @@ func (gm *GroupManager) createAdhocChecked(key string, channel int, name, groupT
 	if a := gm.adhoc[key]; a != nil {
 		a.creatorAcct = account
 		a.invited = invited
+		a.memberKeys[userKey(agencyFromKey(key), createdBy)] = account
 	}
 	gm.mu.Unlock()
 	return true, ""
 }
 
-// wasInvited: was user (callsign of agencyID) invited to the group, or did
-// it create it?
-func (gm *GroupManager) wasInvited(key, agencyID, user string) bool {
+// wasInvited: was user (callsign of agencyID, signed in as account) invited
+// to the group, or did it create it? Exact agency and callsign.
+func (gm *GroupManager) wasInvited(key, agencyID, user, account string) bool {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
 	a := gm.adhoc[key]
-	return a != nil && (a.createdBy == user || a.invited[strings.ToLower(userKey(agencyID, user))])
+	return a != nil && (a.isCreator(agencyID, user, account) || a.invitedAs(agencyID, user, account))
 }
 
-// acceptInvite adds user (callsign of agencyID) to the group when it was
-// invited, or created it.
-func (gm *GroupManager) acceptInvite(key, agencyID, user string) bool {
+// invitedAs: was (agencyID, user) invited, and is account the one that held
+// the callsign then (when both are known)? Caller holds gm.mu.
+func (a *adhocChannel) invitedAs(agencyID, user, account string) bool {
+	want, ok := a.invited[userKey(agencyID, user)]
+	return ok && (want == "" || account == "" || want == account)
+}
+
+// isCreator: the creator's own agency, callsign and (when both are known)
+// login account. Caller holds gm.mu.
+func (a *adhocChannel) isCreator(agencyID, user, account string) bool {
+	return agencyFromKey(a.key) == agencyID && a.createdBy == user &&
+		(a.creatorAcct == "" || account == "" || a.creatorAcct == account)
+}
+
+// acceptInvite adds user (callsign of agencyID, signed in as account) to the
+// group when it was invited, or created it.
+func (gm *GroupManager) acceptInvite(key, agencyID, user, account string) bool {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
 	a := gm.adhoc[key]
 	if a == nil {
 		return false
 	}
-	if a.createdBy != user && !a.invited[strings.ToLower(userKey(agencyID, user))] {
+	creator := a.isCreator(agencyID, user, account)
+	if !creator && !a.invitedAs(agencyID, user, account) {
 		return false
 	}
 	a.members[user] = true
-	if user != a.createdBy {
+	a.memberKeys[userKey(agencyID, user)] = account
+	if !creator {
 		a.joined = true
 	}
 	gm.changed()
@@ -253,16 +285,16 @@ func (s *Server) findAdhocForSpeaker(user, agencyID string, channel int) string 
 	if s.groupMgr == nil {
 		return ""
 	}
-	isMember := func(key string) bool {
-		for _, m := range s.groupMgr.adhocMembersOf(key) {
-			if m == user {
-				return true
-			}
-		}
-		return false
+	// Members are matched by their own agency and callsign, exactly (and
+	// login account), never a same-named unit of a linked agency.
+	account := ""
+	s.mu.RLock()
+	if c := s.clients[userKey(agencyID, user)]; c != nil {
+		account = c.Account
 	}
+	s.mu.RUnlock()
 	own := channelKey(agencyID, channel)
-	if a := s.groupMgr.adhocInfo(own); a != nil && (a.createdBy == user || isMember(own)) {
+	if s.groupMgr.isMember(own, agencyID, user, account) {
 		return own
 	}
 	for agency := range s.mutualAidAgencies(agencyID) {
@@ -270,7 +302,7 @@ func (s *Server) findAdhocForSpeaker(user, agencyID string, channel int) string 
 			continue
 		}
 		k := channelKey(agency, channel)
-		if a := s.groupMgr.adhocInfo(k); a != nil && (a.createdBy == user || isMember(k)) {
+		if s.groupMgr.isMember(k, agencyID, user, account) {
 			return k
 		}
 	}
@@ -294,8 +326,9 @@ func (gm *GroupManager) adhocMembersOf(key string) []string {
 	return out
 }
 
-// addMember records an accepted member. Returns false if the group is gone.
-func (gm *GroupManager) addMember(key, user string) bool {
+// addMember records an accepted member (callsign user of agencyID).
+// Returns false if the group is gone.
+func (gm *GroupManager) addMember(key, agencyID, user string) bool {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
 	a := gm.adhoc[key]
@@ -303,6 +336,7 @@ func (gm *GroupManager) addMember(key, user string) bool {
 		return false
 	}
 	a.members[user] = true
+	a.memberKeys[userKey(agencyID, user)] = ""
 	gm.changed()
 	return true
 }
@@ -317,6 +351,7 @@ func (gm *GroupManager) removeMember(key, user string) (int, string, bool) {
 		return 0, "", false
 	}
 	delete(a.members, user)
+	delete(a.memberKeys, userKey(agencyFromKey(key), user))
 	gm.changed()
 	empty := len(a.members) == 0
 	if empty {
@@ -506,8 +541,10 @@ func (s *Server) handleGroupCreateAdhoc(pkt *GroupCreateAdhoc, addr *net.UDPAddr
 
 	// Who is invited, resolved now (own agency and mutual-aid partners).
 	invitable := s.mutualAidAgencies(agencyID)
-	invited := map[string]bool{}
+	invited := map[string]string{}
 	var inviteAddrs []*net.UDPAddr
+	var notFound []string          // requested names not invited, in request order
+	requested := map[string]bool{} // distinct requested names (not the creator)
 	s.mu.RLock()
 	account := s.authAccounts[addr.String()]
 	for _, m := range pkt.Members {
@@ -516,9 +553,19 @@ func (s *Server) handleGroupCreateAdhoc(pkt *GroupCreateAdhoc, addr *net.UDPAddr
 		}
 		// Resolve only among the invitable agencies (own + mutual-aid
 		// linked), never a same-named user of an unrelated agency.
-		if mc := s.findClientInAgencies(m, invitable, agencyID); mc != nil {
-			invited[strings.ToLower(userKey(mc.AgencyID, mc.Username))] = true
+		mc := s.findClientInAgencies(m, invitable, agencyID)
+		if mc != nil {
+			invited[userKey(mc.AgencyID, mc.Username)] = mc.Account
 			inviteAddrs = append(inviteAddrs, mc.Addr)
+		}
+		if strings.TrimSpace(m) == "" || requested[m] {
+			continue
+		}
+		requested[m] = true
+		if mc == nil {
+			// Unknown, offline, or a unit of an agency with no link: the
+			// same answer for all three (no other agency's names leak).
+			notFound = append(notFound, m)
 		}
 	}
 	s.mu.RUnlock()
@@ -528,7 +575,14 @@ func (s *Server) handleGroupCreateAdhoc(pkt *GroupCreateAdhoc, addr *net.UDPAddr
 	channel := s.pickAdhocChannel(agencyID)
 	s.mu.Unlock()
 	if channel < 0 {
-		return // no free slot
+		// Never silent: the creator is told why, and the log says so.
+		if s.bridgeTextNote.noteEvery("adhocfull#"+agencyID, time.Now(), time.Minute) {
+			log.Printf("Ad-hoc group %q from %q [%s] not created: every private group channel number is in use by the agency or a linked agency (a unit on it, a bridge, or a channel name)", pkt.GroupName, pkt.Creator, agencyID)
+		}
+		s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: pkt.Creator,
+			Content:   "Group not created: every private group channel number is in use by your agency or a linked agency (a unit is on it, a radio bridge is on it, or the channel has a name). Free one first.",
+			Timestamp: time.Now().UnixMilli()}), creator.Addr)
+		return
 	}
 	key := channelKey(agencyID, channel)
 
@@ -556,6 +610,58 @@ func (s *Server) handleGroupCreateAdhoc(pkt *GroupCreateAdhoc, addr *net.UDPAddr
 		s.sendPacket(invite, maddr)
 	}
 	log.Printf("Ad-hoc group %q (ch %d, %s) created by %q [%s], invited %d of %d requested", pkt.GroupName, channel, gtype, pkt.Creator, agencyID, len(inviteAddrs), len(pkt.Members))
+
+	// Never silent: tell the creator who was not added (once a minute per
+	// device and group name, like the refusals above).
+	if note := adhocInviteNote(pkt.GroupName, notFound, len(requested)); note != "" &&
+		s.bridgeTextNote.noteEvery("adhocinv#"+addr.String()+"#"+cleanLabelPart(pkt.GroupName, adhocInviteNoteNameMax), time.Now(), time.Minute) {
+		s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: pkt.Creator,
+			Content: note, Timestamp: time.Now().UnixMilli()}), creator.Addr)
+	}
+}
+
+// Limits of the "not added" notice to a group's creator.
+const (
+	adhocInviteNoteNames   = 5     // names listed, then "and K more"
+	adhocInviteNoteNameMax = 48    // characters per name (like an emergency label's callsign)
+	adhocInviteNoteMaxLen  = 10000 // bytes: the content limit every text packet is parsed with
+)
+
+// adhocInviteNote: the text telling a group's creator which of the units it
+// invited were not added, or "" when every one was. notFound are the
+// requested names that were not signed in to this server (or not reachable
+// from the creator's agency, which is told the same way), requested the
+// number of distinct names requested.
+func adhocInviteNote(group string, notFound []string, requested int) string {
+	if len(notFound) == 0 || requested <= 0 {
+		return ""
+	}
+	name := cleanLabelPart(group, adhocInviteNoteNameMax)
+	if len(notFound) >= requested {
+		return "Group \"" + name + "\" was created, but none of the units you invited are signed in to this server, so nobody was added."
+	}
+	head := "Group \"" + name + "\": " + itoa(len(notFound)) + " of " + itoa(requested) + " units you invited were not added."
+	var list []string
+	for _, m := range notFound {
+		if len(list) == adhocInviteNoteNames {
+			break
+		}
+		if c := cleanLabelPart(m, adhocInviteNoteNameMax); c != "" {
+			list = append(list, c)
+		}
+	}
+	if len(list) == 0 {
+		return head
+	}
+	full := head + " Not signed in to this server: " + strings.Join(list, ", ")
+	if more := len(notFound) - len(list); more > 0 {
+		full += " and " + itoa(more) + " more"
+	}
+	full += "."
+	if len(full) >= adhocInviteNoteMaxLen {
+		return head
+	}
+	return full
 }
 
 // handleGroupInviteResponse processes accept/decline of an ad-hoc invite.
@@ -594,13 +700,13 @@ func (s *Server) handleGroupInviteResponse(resp *GroupInviteResponse, addr *net.
 	if a == nil {
 		return // group gone/expired
 	}
-	if resp.Accept && !s.groupMgr.wasInvited(key, client.AgencyID, resp.User) {
-		log.Printf("Ad-hoc group %q (ch %d): accept from %q [%s] refused — not invited", a.name, resp.Channel, resp.User, client.AgencyID)
+	if resp.Accept && !s.groupMgr.wasInvited(key, client.AgencyID, resp.User, client.Account) {
+		s.logEveryNamed("adhocacc#"+addr.String(), resp.User, "Ad-hoc group %q (ch %d): accept from %q [%s] refused — not invited (or invited under another account)", a.name, resp.Channel, resp.User, client.AgencyID)
 		return
 	}
 	if resp.Accept {
 		// Only someone who was invited (B: an accept is not an invitation).
-		if s.groupMgr.acceptInvite(key, client.AgencyID, resp.User) {
+		if s.groupMgr.acceptInvite(key, client.AgencyID, resp.User, client.Account) {
 			// Push the channel to the accepting member so it appears in their list.
 			s.sendPacket(SerializeChannelSwitch(&ChannelSwitchPacket{Channel: resp.Channel, ChannelName: a.name, Active: true}), client.Addr)
 		}
@@ -641,8 +747,11 @@ func (s *Server) handleGroupDisband(pkt *GroupDisband, addr *net.UDPAddr) {
 	if a == nil {
 		return // not an ad-hoc group (mutual aid / Zello rows can't be disbanded)
 	}
-	if a.createdBy != pkt.User {
-		log.Printf("Group disband refused: %q is not creator of %q (ch %d)", pkt.User, a.name, pkt.Channel)
+	s.groupMgr.mu.Lock()
+	creator := a.isCreator(client.AgencyID, pkt.User, client.Account)
+	s.groupMgr.mu.Unlock()
+	if !creator {
+		s.logEveryNamed("adhocdis#"+addr.String(), pkt.User, "Group disband refused: %q is not creator of %q (ch %d)", pkt.User, a.name, pkt.Channel)
 		return
 	}
 	s.groupMgr.removeAdhoc(key)
@@ -717,15 +826,67 @@ func (s *Server) usedHighChannels() map[int]bool {
 }
 
 // pickAdhocChannel finds a free channel in the shared block, not used by another ad-hoc
-// group, Zello bridge mapping, or mutual-aid link. Caller holds s.mu.
+// group, Zello bridge mapping, or mutual-aid link, nor by the creator's
+// agency or its partners at the moment (adhocBusyChannelsLocked). Caller
+// holds s.mu.
 func (s *Server) pickAdhocChannel(agencyID string) int {
 	used := s.usedHighChannels()
+	for ch := range s.adhocBusyChannelsLocked(agencyID) {
+		used[ch] = true
+	}
 	// 50-98 first, then 10000-14999 with extended_channels on (channel_ranges.go).
 	if ch, ok := s.pickChannel(sharedBlock, false, func(ch int) bool { return !used[ch] }); ok {
 		s.ensureSharedExtChannelLocked(agencyID, ch) // the group lives under the creator's key
 		return ch
 	}
 	return -1
+}
+
+// adhocBusyChannelsLocked: channel numbers a private group of agencyID
+// must not be given because the creating agency or an agency linked to it
+// (the only ones a group can include, and so the only ones it can cut
+// off) uses them now: one of their units is tuned to it, a channel record
+// of theirs has members, a radio bridge they share is on it, or they have
+// named it. A group put on such a number cut the units there off (they
+// were told the channel is a private group they are not in). Agencies are
+// isolated, so units, names and bridges of unrelated agencies never count,
+// and neither does listening or monitoring alone, by anyone. Caller holds
+// s.mu.
+func (s *Server) adhocBusyChannelsLocked(agencyID string) map[int]bool {
+	related := s.mutualAidAgenciesLocked(agencyID)
+	busy := map[int]bool{}
+	for _, c := range s.clients {
+		if related[c.AgencyID] {
+			busy[c.Channel] = true
+		}
+	}
+	for key, ch := range s.channels {
+		if !related[agencyFromKey(key)] {
+			continue
+		}
+		ch.mu.Lock()
+		if len(ch.Clients) > 0 {
+			busy[ch.ID] = true
+		}
+		ch.mu.Unlock()
+	}
+	for _, b := range s.lmrBridges {
+		for _, a := range b.Agencies {
+			if related[a] {
+				busy[b.Channel] = true
+			}
+		}
+	}
+	for id := range related {
+		if a := s.agencies[id]; a != nil {
+			for n, name := range a.ChannelNames {
+				if name != "" {
+					busy[n] = true
+				}
+			}
+		}
+	}
+	return busy
 }
 
 func indexByteLast(s string, b byte) int {

@@ -19,8 +19,6 @@ package main
 // A server built without NewServer (most tests) has no index and keeps the
 // old scan, which gives the same recipients.
 
-import "log"
-
 // setMonitoredLocked replaces a client's always-listen list. key is its key
 // in s.clients. Caller holds s.mu for writing.
 func (s *Server) setMonitoredLocked(key string, c *Client, chans []int) {
@@ -80,6 +78,7 @@ func (s *Server) dropClientLocked(key string) {
 	}
 	if c := s.clients[key]; c != nil {
 		s.seen.Delete(c)
+		s.forgetSSRC(key, c.Username)
 		s.unindexClientLocked(key, c) // agency_index.go
 	}
 	delete(s.clients, key)
@@ -120,5 +119,5 @@ func (s *Server) handleMonitorChannelsLocked(key string, c *Client, chans []int)
 			s.ensureDirRecordLocked(c.AgencyID, ch)
 		}
 	}
-	log.Printf("Client %q [%s] monitoring channels %v", c.Username, c.AgencyID, chans)
+	s.logEvery("mon#"+key, "Client %q [%s] monitoring channels %v", c.Username, c.AgencyID, chans)
 }

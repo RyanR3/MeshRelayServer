@@ -15,9 +15,11 @@ package main
 //     dashboard. (A reverse proxy in front adds its own.)
 //   - The self-signed certificate (selfsigned.go) covers the configured
 //     tls_hosts / MESHRELAY_TLS_HOSTS, this machine's own addresses and its
-//     host name. When those change (a new DHCP lease, a new interface) it is
-//     re-issued and picked up without a restart. An operator's own
-//     certificate (tls_cert_file) is never replaced.
+//     host name. When those change (a new DHCP lease, a new interface) the
+//     certificate is re-issued, with the same key, and picked up without a
+//     restart: the certificate's fingerprint changes, its public key's does
+//     not (both are logged). An operator's own certificate (tls_cert_file)
+//     is never replaced; its key file is checked for loose permissions.
 
 import (
 	"crypto/sha256"
@@ -147,6 +149,40 @@ func certFingerprint(path string) string {
 	return strings.Join(parts, ":")
 }
 
+// pubKeyFingerprint is the SHA-256 of a PEM certificate file's public key
+// (SubjectPublicKeyInfo), as Chrome's certificate viewer shows it ("Public
+// Key"), AA:BB:...
+func pubKeyFingerprint(path string) string {
+	cert, err := tls.LoadX509KeyPair(path, strings.TrimSuffix(path, ".crt")+".key")
+	if err != nil || len(cert.Certificate) == 0 {
+		return ""
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	hx := strings.ToUpper(hex.EncodeToString(sum[:]))
+	var parts []string
+	for i := 0; i < len(hx); i += 2 {
+		parts = append(parts, hx[i:i+2])
+	}
+	return strings.Join(parts, ":")
+}
+
+// warnKeyFileMode: a TLS private key the operator supplied should be
+// readable by the server's user only.
+func warnKeyFileMode(path string) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if m := fi.Mode().Perm(); m&0o077 != 0 {
+		log.Printf("WARNING: the dashboard's TLS private key %s can be read by other users (mode %04o). Make it readable by the server's user only: chmod 600 %s",
+			path, m, path)
+	}
+}
+
 // watchSelfSignedHosts re-issues the self-signed certificate when this
 // machine's addresses change; the reloader picks up the new files.
 func (s *Server) watchSelfSignedHosts(every time.Duration) {
@@ -160,8 +196,8 @@ func (s *Server) watchSelfSignedHosts(every time.Duration) {
 			if changed, err := refreshSelfSigned(s.config); err != nil {
 				log.Printf("TLS: could not re-issue the self-signed certificate: %v", err)
 			} else if changed {
-				log.Printf("TLS: this machine's addresses changed; new self-signed certificate, fingerprint SHA-256 %s",
-					certFingerprint(s.config.TLSCertFile))
+				log.Printf("TLS: this machine's addresses changed; new self-signed certificate, fingerprint SHA-256 %s (same key: public key SHA-256 %s)",
+					certFingerprint(s.config.TLSCertFile), pubKeyFingerprint(s.config.TLSCertFile))
 			}
 		}
 	}

@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -59,6 +60,10 @@ type RecordingInfo struct {
 	// console of another agency sees it only while it sees that channel,
 	// and never a later channel given the same number (dispatch_shared.go).
 	Dir string `json:"dir,omitempty"`
+	// Group: the ad-hoc group's id when the recording was made in one; the
+	// phones' history offers it to that group's members only
+	// (adhoc_access.go).
+	Group string `json:"group,omitempty"`
 	// For the console's list only, never stored: on a shared channel, its
 	// current name and the talker's agency name.
 	Shared      bool   `json:"shared,omitempty"`
@@ -94,8 +99,48 @@ func NewRecorder(s *Server, dir string, retentionDays int) *Recorder {
 		retentionDays = recDefaultRetention
 	}
 	r := &Recorder{s: s, dir: dir, retention: retentionDays, active: map[string]*activeRec{}}
+	warnLooseRecordingDir(dir)
 	go r.loop()
 	return r
+}
+
+// warnLooseRecordingDir: recordings and transcripts are plain audio and
+// text, written owner-only (0600, folders 0700). A folder made by an older
+// version (0750/0640) is left as it is, with a note giving the exact command
+// that closes it; the files and sub-folders are looked at too (up to a few
+// thousand entries), since closing only the top folder leaves them open to
+// anyone who gets a path inside it.
+func warnLooseRecordingDir(dir string) {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return
+	}
+	loose, seen := "", 0
+	if fi.Mode().Perm()&0o077 != 0 {
+		loose = fmt.Sprintf("the folder itself (mode %04o)", fi.Mode().Perm())
+	} else {
+		filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || loose != "" {
+				return fs.SkipAll
+			}
+			if seen++; seen > 5000 {
+				return fs.SkipAll
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			if info, err := d.Info(); err == nil && info.Mode().Perm()&0o077 != 0 {
+				loose = fmt.Sprintf("%s (mode %04o)", p, info.Mode().Perm())
+			}
+			return nil
+		})
+	}
+	if loose == "" {
+		return
+	}
+	abs := absPath(dir)
+	log.Printf("Note: the recordings folder %s can be read by other users of this machine: %s. It holds every recorded transmission and transcript in the clear. "+
+		"New files are owner-only; to close what an older version made, run as the server's user (or root): chmod -R go-rwx '%s'", abs, loose, abs)
 }
 
 var safeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
@@ -108,11 +153,17 @@ func (r *Recorder) Record(agency string, channel int, user string, opus []byte) 
 // RecordDir is Record for a frame on a shared channel (dir: its id, "" for
 // any other channel).
 func (r *Recorder) RecordDir(agency string, channel int, user, dir string, opus []byte) {
+	r.RecordTagged(agency, channel, user, dir, "", opus)
+}
+
+// RecordTagged is RecordDir for a frame that may be in an ad-hoc group
+// (group: its id, "" for none).
+func (r *Recorder) RecordTagged(agency string, channel int, user, dir, group string, opus []byte) {
 	if r == nil || len(opus) == 0 || len(opus) > 4000 {
 		return
 	}
 	now := time.Now()
-	key := agency + "\x00" + strconv.Itoa(channel) + "\x00" + user + "\x00" + dir
+	key := agency + "\x00" + strconv.Itoa(channel) + "\x00" + user + "\x00" + dir + "\x00" + group
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a := r.active[key]
@@ -126,6 +177,7 @@ func (r *Recorder) RecordDir(agency string, channel int, user, dir string, opus 
 			return
 		}
 		a.info.Dir = dir
+		a.info.Group = group
 		r.active[key] = a
 	}
 	var hdr [6]byte
@@ -144,11 +196,11 @@ func (r *Recorder) open(agency string, channel int, user string, now time.Time) 
 	id := fmt.Sprintf("%s-%d-%s", strings.ReplaceAll(day, "-", ""), now.UnixMilli(), hex.EncodeToString(rnd))
 	rel := filepath.Join(day, safeName.ReplaceAllString(nonEmpty(agency, "_"), "_"), id+".mrr")
 	path := filepath.Join(r.dir, rel)
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		log.Printf("Recorder: %v", err)
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		log.Printf("Recorder: %v", err)
 		return nil
@@ -200,7 +252,7 @@ func (r *Recorder) appendIndex(info RecordingInfo) {
 	line, _ := json.Marshal(info)
 	r.indexMu.Lock()
 	defer r.indexMu.Unlock()
-	f, err := os.OpenFile(filepath.Join(r.dir, day, "index.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	f, err := os.OpenFile(filepath.Join(r.dir, day, "index.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		log.Printf("Recorder index: %v", err)
 		return
@@ -348,7 +400,7 @@ func writeLines(path string, lines []string) {
 	if body != "" {
 		body += "\n"
 	}
-	if err := os.WriteFile(tmp, []byte(body), 0o640); err != nil {
+	if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
 		log.Printf("Recorder: %v", err)
 		return
 	}
@@ -427,6 +479,12 @@ func (r *Recorder) Find(id string) *RecordingInfo {
 
 // recordAudio is called for every Opus frame relayed on a channel.
 func (s *Server) recordAudio(agency string, channel int, user string, opus []byte) {
+	s.recordAudioIn(agency, channel, user, "", opus)
+}
+
+// recordAudioIn is recordAudio for a frame sent in the ad-hoc group whose id
+// is group ("" for none).
+func (s *Server) recordAudioIn(agency string, channel int, user, group string, opus []byte) {
 	if s.recorder == nil {
 		return
 	}
@@ -439,7 +497,7 @@ func (s *Server) recordAudio(agency string, channel int, user string, opus []byt
 	}
 	s.mu.RUnlock()
 	if !off {
-		s.recorder.RecordDir(agency, channel, user, dir, opus)
+		s.recorder.RecordTagged(agency, channel, user, dir, group, opus)
 	}
 }
 
@@ -506,7 +564,9 @@ func (s *Server) handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	path := filepath.Join(s.recorder.dir, filepath.Clean(info.File))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	// Private (never a shared cache), and kept for minutes, not a day: a
+	// shared computer should not hold the audio long after sign-out.
+	w.Header().Set("Cache-Control", "private, max-age=600")
 	http.ServeFile(w, r, path)
 }
 

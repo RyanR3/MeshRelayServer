@@ -208,7 +208,14 @@ func TestSignInWithLineBreakInNameLogsOneLine(t *testing.T) {
 	}
 	sink.take(a)
 
-	out := buf.String()
+	// Only this sign-in's lines: timers left by earlier tests may log into
+	// the shared logger while this one runs.
+	out := ""
+	for _, line := range strings.SplitAfter(buf.String(), "\n") {
+		if strings.Contains(line, "bob") || strings.Contains(line, "10.9.9.9") || strings.Contains(line, ":9555") {
+			out += line
+		}
+	}
 	if n := strings.Count(out, "\n"); n != 1 {
 		t.Fatalf("one sign-in wrote %d log lines:\n%s", n, out)
 	}
@@ -220,7 +227,16 @@ func TestSignInWithLineBreakInNameLogsOneLine(t *testing.T) {
 	// line per event.
 	buf.Reset()
 	s.handlePacket(append([]byte{PacketTypeJoin}, putStrBytes(nil, "x\ny")...), a)
-	if strings.Count(buf.String(), "\n") > 1 {
+	mine := 0
+	for _, line := range strings.SplitAfter(buf.String(), "\n") {
+		if strings.Contains(line, ":9555") || strings.Contains(line, `x\ny`) {
+			mine++
+		}
+		if strings.HasPrefix(line, "y") {
+			t.Fatalf("JOIN broke a log line: %q", buf.String())
+		}
+	}
+	if mine > 1 {
 		t.Fatalf("JOIN wrote several lines: %q", buf.String())
 	}
 }

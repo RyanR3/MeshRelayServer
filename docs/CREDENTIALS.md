@@ -64,8 +64,12 @@ So `users.json`, its backups and `.mrusers` exports stay secrets
 - **The server identity key.** Accounts moved to another server work only
   when the identity key goes with them (Settings → Move users, "identity
   key" on export and import). The import preview counts the accounts that
-  would sign in nowhere. A damaged or missing `server_identity.key` now stops
-  the server at start: a new key would make every stored credential useless.
+  would sign in nowhere. With a damaged or missing `server_identity.key` (and
+  accounts stored) the server starts without making a new key and keeps phone
+  sign-in off until the key is restored or a super admin accepts a new
+  identity: a new key would make every stored credential useless. Stored
+  credentials that fit no key in use (restored or imported without their key)
+  are reported in the log and on the dashboard (README, `server_identity.key`).
 
 ### QR tokens and guest events
 
@@ -73,6 +77,10 @@ One-time QR tokens live in memory only, for 15 minutes; their verifier is
 made when the token is created. A guest event's QR token is kept in
 `guest_events.json`, because the dashboard shows the event's QR again; it is
 a shared, expiring guest login (the event's account has its verifier).
+The self-service page (docs/SELF_ENROLL.md) issues the same one-time tokens,
+in memory only like the dashboard's; a new one from the page ends the
+previous unused one from the page, and switching the page off (server or
+agency) ends the unused ones it gave.
 
 ### Conversion at start-up
 

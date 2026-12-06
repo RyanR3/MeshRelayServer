@@ -1,0 +1,116 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+   Copyright (C) 2026 R3 Systems
+
+   Self-service phone enrolment page, on top of the dashboard's style.css. */
+
+body.enroll-page {
+    height: auto;
+    min-height: 100vh;
+    overflow: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 24px 12px;
+}
+
+.enroll-card {
+    background: #0D1117;
+    border: 1px solid #1E2733;
+    border-radius: 14px;
+    padding: 32px 24px;
+    width: 100%;
+    max-width: 440px;
+    text-align: center;
+}
+
+.enroll-logo {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    margin-bottom: 12px;
+}
+
+.enroll-card h1 {
+    font-size: 22px;
+    font-weight: 700;
+    margin-bottom: 12px;
+}
+
+.enroll-card p {
+    color: #8B949E;
+    font-size: 14px;
+    margin-bottom: 16px;
+}
+
+.enroll-btn {
+    display: block;
+    width: 100%;
+    padding: 12px;
+    margin-top: 8px;
+    background: #1F6FEB;
+    color: #FFF;
+    border: none;
+    border-radius: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.enroll-btn:hover { background: #1A5BCC; }
+.enroll-btn:disabled { background: #2A3441; cursor: not-allowed; }
+
+.enroll-btn-secondary {
+    background: #1A2230;
+    color: #C9D1D9;
+    border: 1px solid #2A3441;
+}
+
+.enroll-btn-secondary:hover { background: #212D3B; }
+
+.enroll-qr {
+    display: flex;
+    justify-content: center;
+    background: #FFF;
+    padding: 12px;
+    border-radius: 8px;
+    margin: 8px auto 0;
+    width: fit-content;
+    max-width: 100%;
+}
+
+.enroll-qr img, .enroll-qr canvas { max-width: 100%; height: auto; }
+.enroll-qr-expired { opacity: 0.15; }
+
+.enroll-steps {
+    text-align: left;
+    color: #C9D1D9;
+    font-size: 14px;
+    margin: 16px 0 12px 20px;
+}
+
+.enroll-steps li { margin-bottom: 6px; }
+
+.enroll-manual {
+    text-align: left;
+    background: #151B23;
+    border: 1px solid #2A3441;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    font-size: 14px;
+}
+
+.enroll-manual summary { cursor: pointer; color: #58A6FF; }
+.enroll-manual p { margin: 10px 0; }
+.enroll-manual dl { margin: 8px 0; }
+.enroll-manual dt { color: #8B949E; font-size: 12px; margin-top: 8px; }
+.enroll-manual dd { color: #E6EDF3; word-break: break-all; }
+.enroll-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+.enroll-actions { margin-top: 12px; }
+.enroll-form { margin: 0; }
+
+.enroll-msg { margin-top: 10px; font-size: 13px; color: #8B949E; min-height: 1em; }
+.enroll-msg.error { color: #F87171; }

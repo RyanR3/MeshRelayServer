@@ -79,6 +79,14 @@ made under that key is someone else.
   reason shown in the preview).
 - Lookups for sync code: `LookupUserByExternalID(source, id)` and
   `LookupAgencyByExternalID(source, id)` (identity.go).
+- Sources in use: `authentik` (accounts of the directory sync,
+  docs/DIRECTORY_SYNC.md), `takportal` (agencies linked by it) and `sso` (an
+  account a super admin links by hand to a person's single sign-on subject,
+  for the self-service page, docs/SELF_ENROLL.md). An account is the
+  directory sync's only when it has the source `authentik` **and** the sync
+  keeps a record of it: setting `authentik` by hand does not hand an account
+  to the sync (use **Let the directory manage this account** on the Directory
+  sync page for that), and the sync never changes an account linked by hand.
 
 ## Renaming a login (and moving it to another agency)
 
@@ -358,7 +366,10 @@ curl -b session=... -X PUT 'https://meshrelay.example.org/api/users/unit12/exter
 ## Data files and downgrade
 
 New fields are written only when used: `external_id`, `external_source`
-(users, agencies), `former_logins`, `disabled`, `invited_by_agency` (users),
+(users, agencies), `directory_managed` (users: the directory sync owns the
+account, docs/DIRECTORY_SYNC.md; cleared with any change of the external
+ID; never sent to phones; an import keeps it only with the source
+`authentik`), `former_logins`, `disabled`, `invited_by_agency` (users),
 `disabled`, `phone_account` (dashboard logins). A file without them is byte-for-byte what v4.13 writes, and v4.13
 reads a file with them (it ignores unknown fields). **A downgrade to v4.13
 loses them on its next save, and before that ignores them:** disabled accounts
@@ -407,13 +418,15 @@ its `phone_account` link is mapped to the agency here.
 
 ## What a directory sync would call
 
-A sync job (future work) would, per directory object:
+The Authentik (TAK Portal) sync in docs/DIRECTORY_SYNC.md follows this. Per
+directory object:
 
 1. `LookupAgencyByExternalID` / `LookupUserByExternalID` to find the record;
    create it (`AddUser`, agency create) and link it (`SetUserExternalID`,
    `SetAgencyExternalID`) when missing.
 2. Rename with the same code path as `PUT /api/users/{username}` (phones keep
-   working through former logins); move between agencies the same way.
+   working through former logins); move between agencies the same way (the
+   Authentik sync moves an account only after a super admin approved it).
 3. `SetAccountDisabled` when the person is deactivated in the directory, and
    again to enable; never delete on the first missed run (history and phones
    are kept while disabled).

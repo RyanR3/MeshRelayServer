@@ -994,3 +994,48 @@ func BenchmarkCrossEmergencyReconcile600(b *testing.B) {
 		s.reconcileCrossEmergencies()
 	}
 }
+
+// T-B9: another account that cycled an emergency under a free callsign
+// does not spend the cross-agency budget of the real unit that uses the
+// callsign next: its raise reaches the partner agency at once and its
+// clear is repeated.
+func TestTB9CrossBudgetPerSession(t *testing.T) {
+	s, sink := xServer(t)
+	bob := xPhoneOn(t, s, sink, "a2", "bob", xMA, true)
+	addUser(s, "a1", "evil", "pw-evil-123")
+	addUser(s, "a1", "real", "pw-real-123")
+	e := udp(30290)
+	mustLogin(t, s, sink, e, "evil", "a1", "pw-evil-123")
+	join(s, e, "Rescue1", xMA)
+	for i := 0; i < 24; i++ {
+		xEmergency(s, e, "Rescue1", xMA, i%2 == 0)
+	}
+	xEmergency(s, e, "Rescue1", xMA, false)
+	s.clearEmergency("a1", "Rescue1", "dispatch")
+	s.handleLeave(e)
+	s.flushClearRepeats(time.Now().Add(10 * time.Second))
+	r := udp(30291)
+	mustLogin(t, s, sink, r, "real", "a1", "pw-real-123")
+	join(s, r, "Rescue1", xMA)
+	s.handleHeartbeat(&HeartbeatPacket{Username: "Rescue1", Flags: HeartbeatFlagCatalog | HeartbeatFlagEmergencyChannel}, r)
+	sink.reset()
+	xEmergency(s, r, "Rescue1", xMA, true)
+	if al := parseAlerts(sink.take(bob)); len(al) == 0 || !al[0].active {
+		t.Fatalf("the real unit's raise did not reach the partner agency at once: %+v", al)
+	}
+	xEmergency(s, r, "Rescue1", xMA, false)
+	s.xemerg.mu.Lock()
+	b := s.xemerg.changes["sid:"+itoa(int(s.authSessions[r.String()].sid))]
+	s.xemerg.mu.Unlock()
+	if b == nil {
+		t.Fatal("the real unit's cross-agency changes were not charged to its own sign-in")
+	}
+	if al := parseAlerts(sink.take(bob)); len(al) == 0 || al[0].active {
+		t.Fatalf("the partner agency did not get the clear: %+v", al)
+	}
+	s.flushClearRepeats(time.Now().Add(1500 * time.Millisecond))
+	s.flushClearRepeats(time.Now().Add(3500 * time.Millisecond))
+	if n := len(parseAlerts(sink.take(bob))); n < 2 {
+		t.Fatalf("the real unit's clear was repeated %d times to the partner, want 2", n)
+	}
+}

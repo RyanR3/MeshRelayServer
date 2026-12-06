@@ -147,6 +147,13 @@ func TestRoster2SignInFlow(t *testing.T) {
 	nb := &r2Phone{self: "newbie"}
 	ob := &r2Phone{self: "oldie"}
 	hbNew := func() {
+		// A real phone's heartbeats are 10 s apart, past the relay's
+		// one-a-second limit per unit (T-B12).
+		s.mu.Lock()
+		if c := s.clients[userKey("a1", "newbie")]; c != nil {
+			c.lastHBRelay = time.Time{}
+		}
+		s.mu.Unlock()
 		s.handleHeartbeat(&HeartbeatPacket{Username: "newbie", Flags: HeartbeatFlagRoster2 | HeartbeatFlagEmergencyChannel}, pn)
 	}
 	hbNew()
@@ -423,5 +430,31 @@ func TestOldRosterBurstsCoalesced(t *testing.T) {
 	}
 	if cnt := int(last[1])<<8 | int(last[2]); cnt != 51 {
 		t.Fatalf("last roster lists %d of 51", cnt)
+	}
+}
+
+// T-B12: two sessions of one login sending heartbeats for one callsign as
+// fast as they can are relayed to a colleague at most once a second; each
+// sender still gets its own echo.
+func TestTB12HeartbeatRelayPerUnitLimited(t *testing.T) {
+	s, sink := newSecTestServer(t)
+	addUser(s, "a1", "crew", "pw-crew-123")
+	addUser(s, "a1", "mate", "pw-mate-123")
+	a, b, m := udp(30264), udp(30265), udp(30266)
+	mustLogin(t, s, sink, a, "crew", "a1", "pw-crew-123")
+	join(s, a, "Engine4", 1)
+	mustLogin(t, s, sink, b, "crew", "a1", "pw-crew-123")
+	mustLogin(t, s, sink, m, "mate", "a1", "pw-mate-123")
+	join(s, m, "mate", 1)
+	sink.reset()
+	for i := 0; i < 500; i++ {
+		s.handleHeartbeat(&HeartbeatPacket{Username: "Engine4"}, a)
+		s.handleHeartbeat(&HeartbeatPacket{Username: "Engine4"}, b)
+	}
+	if n := sink.countType(m, PacketTypeHeartbeat); n > 3 {
+		t.Fatalf("the colleague was sent %d copies of one unit's heartbeats in an instant", n)
+	}
+	if sink.countType(a, PacketTypeHeartbeat)+sink.countType(b, PacketTypeHeartbeat) < 500 {
+		t.Fatal("the senders did not get their echoes")
 	}
 }

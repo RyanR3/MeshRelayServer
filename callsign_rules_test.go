@@ -29,6 +29,7 @@ func TestOneLoginCannotJoinUnlimitedCallsigns(t *testing.T) {
 	a := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 40), Port: 41000}
 	mustLogin(t, s, sink, a, "unit1", "a1", "pw-unit1")
 	for i := 0; i < 50; i++ {
+		s.newCallsignRate = nil // this test is about the per-phone count, not the rate
 		s.handleJoin(&JoinPacket{Username: "ghost" + itoa(i), Channel: 1}, a)
 	}
 	if n := countRecordsAt(s, a); n > maxCallsignsPerSession {

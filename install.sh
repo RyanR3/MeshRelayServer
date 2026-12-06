@@ -14,6 +14,16 @@
 #     script, the sources) that root later runs or builds.
 #   - The binary and everything the server writes (config.json, users.json,
 #     web_admins.json, recordings/, backups/, ...) belong to SERVICE_USER.
+#
+# This script runs as root in folders the service can write to. Every root
+# operation there must be safe against the service swapping a file or folder
+# for a symbolic link meanwhile: ownership changes use `chown -h` (never
+# follows the last link) and run with `find -execdir` (inside the folder find
+# opened, so a folder swapped above it is not followed); mode changes run as
+# the file's owner (who cannot change anything outside its own files); new
+# files are written to a root-owned temporary file and renamed into place
+# (a rename replaces a link, never follows it); a path that is a symbolic
+# link where a real file or folder belongs is refused.
 set -e
 set -o pipefail
 
@@ -191,7 +201,7 @@ if [ "$SRC_OWNER" = "$SERVICE_USER" ] || [ "$SRC_OWNER" = "UNKNOWN" ]; then
                 chown -h "$SRC_OWNER:" "$f"
                 d="$(dirname "$f")"
                 while [ "$d" != "." ]; do
-                    chown "$SRC_OWNER:" "$d"
+                    chown -h "$SRC_OWNER:" "$d"
                     d="$(dirname "$d")"
                 done
             done
@@ -201,20 +211,90 @@ fi
 [ "$SRC_OWNER" != "$SERVICE_USER" ] || die "  The checkout must not belong to ${SERVICE_USER}."
 SRC_GROUP="$(id -gn "$SRC_OWNER")"
 
+# A folder of the checkout that root works in must be a real folder, not a
+# symbolic link (the service could have put one in its place).
+real_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ]
+}
+# find with a fixed PATH (-execdir refuses a PATH with relative entries).
+safe_find() {
+    env PATH=/usr/sbin:/usr/bin:/sbin:/bin find -P "$@"
+}
+# config_text: config.json's content, read only while it is a regular file
+# and never for long (the service could swap in a named pipe, which would
+# hang the installer).
+config_text() {
+    local c="$INSTALL_DIR/config.json"
+    [ -f "$c" ] && [ ! -L "$c" ] && timeout 10 cat -- "$c" 2>/dev/null
+}
+# NOFOLLOW_CHMOD MODE FILE...: add MODE bits (g+r or g+rwx) to each FILE
+# through a descriptor opened without following a link, so a link swapped
+# in between find's check and the change is refused, not followed; a file
+# with other hard links is left alone. Run as the file's owner.
+NOFOLLOW_CHMOD='
+import os, stat, sys
+bits = {"g+r": stat.S_IRGRP, "g+rwx": stat.S_IRWXG}[sys.argv[1]]
+bad = 0
+for p in sys.argv[2:]:
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        print("  not changed: %s (%s)" % (p, e.strerror), file=sys.stderr)
+        bad = 1
+        continue
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
+            os.fchmod(fd, stat.S_IMODE(st.st_mode) | bits)
+        else:
+            print("  not changed: %s (not a folder or a file with one link)" % p, file=sys.stderr)
+            bad = 1
+    finally:
+        os.close(fd)
+sys.exit(bad)
+'
+
 # Folders the service writes into: group SERVICE_USER, group-writable.
 chgrp "$SERVICE_USER" "$INSTALL_DIR"
 chmod g+rwx,+t "$INSTALL_DIR"
-if [ -d "$INSTALL_DIR/transcribe" ]; then
-    chgrp "$SERVICE_USER" "$INSTALL_DIR/transcribe"
-    chmod g+rwx,+t "$INSTALL_DIR/transcribe"
+for sub in transcribe web; do
+    if [ -L "$INSTALL_DIR/$sub" ]; then
+        die "  $INSTALL_DIR/$sub is a symbolic link, not the checkout's folder: not touching it.
+  If you did not put it there, treat this server as compromised (docs/HARDENING.md)."
+    fi
+done
+if real_dir "$INSTALL_DIR/transcribe"; then
+    chown -h "$SRC_OWNER:$SERVICE_USER" "$INSTALL_DIR/transcribe"
+    as_user "$SRC_OWNER" chmod g+rwx,+t "$INSTALL_DIR/transcribe"
 fi
-if [ -d "$INSTALL_DIR/web" ]; then
+if real_dir "$INSTALL_DIR/web"; then
     # The self-update renames new files into web/, so only the folders need
-    # group write; the service only has to read the files. Files a
-    # self-update left behind go back to the checkout's owner.
-    find "$INSTALL_DIR/web" -type d -exec chown "$SRC_OWNER:$SERVICE_USER" {} + -exec chmod g+rwx {} +
-    find "$INSTALL_DIR/web" ! -type d -exec chown -h "$SRC_OWNER:$SERVICE_USER" {} +
-    find "$INSTALL_DIR/web" -type f -exec chmod g+r {} +
+    # group write; the service only has to read the files. The folders are
+    # given to the checkout's owner; files a self-update left behind stay
+    # the service's own (it could replace them anyway), so the service can
+    # never move a file of the checkout's owner it wrote itself.
+    chown -h "$SRC_OWNER:$SERVICE_USER" "$INSTALL_DIR/web"
+    safe_find "$INSTALL_DIR/web" -mindepth 1 -type d -execdir chown -h "$SRC_OWNER:$SERVICE_USER" {} +
+    # A file with other hard links (one could be a root-owned file elsewhere)
+    # is left alone and named.
+    safe_find "$INSTALL_DIR/web" -mindepth 1 ! -type d -links 1 -execdir chgrp -h "$SERVICE_USER" {} +
+    safe_find "$INSTALL_DIR/web" -mindepth 1 -type f ! -links 1 -printf "  ${YELLOW}Left alone (it has other hard links): %p${NC}\n"
+    # Modes as the owner of each entry: neither can change a file it does
+    # not own, wherever a link swapped in meanwhile points.
+    as_user "$SRC_OWNER" chmod g+rwx "$INSTALL_DIR/web"
+    if command -v python3 >/dev/null 2>&1; then
+        safe_find "$INSTALL_DIR/web" -mindepth 1 -type d -user "$SRC_OWNER" -execdir runuser -u "$SRC_OWNER" -- python3 -I -c "$NOFOLLOW_CHMOD" g+rwx {} + || true
+        safe_find "$INSTALL_DIR/web" -type f -links 1 -user "$SRC_OWNER" -execdir runuser -u "$SRC_OWNER" -- python3 -I -c "$NOFOLLOW_CHMOD" g+r {} + || true
+        safe_find "$INSTALL_DIR/web" -type f -links 1 -user "$SERVICE_USER" -execdir runuser -u "$SERVICE_USER" -- python3 -I -c "$NOFOLLOW_CHMOD" g+r {} + || true
+    else
+        # Without Python: chmod as each entry's owner (a link swapped in
+        # between the check and the change is followed, but only to files
+        # that owner could change anyway).
+        echo -e "  ${YELLOW}python3 not found: web/ modes set with chmod, which follows a link swapped in during the run${NC}"
+        safe_find "$INSTALL_DIR/web" -mindepth 1 -type d -user "$SRC_OWNER" -execdir runuser -u "$SRC_OWNER" -- chmod g+rwx {} +
+        safe_find "$INSTALL_DIR/web" -type f -links 1 -user "$SRC_OWNER" -execdir runuser -u "$SRC_OWNER" -- chmod g+r {} +
+        safe_find "$INSTALL_DIR/web" -type f -links 1 -user "$SERVICE_USER" -execdir runuser -u "$SERVICE_USER" -- chmod g+r {} +
+    fi
 fi
 echo -e "  Checkout: ${SRC_OWNER}:${SRC_GROUP}; the service (${SERVICE_USER}) writes its own files only"
 
@@ -263,17 +343,66 @@ fi
 BUILD_TMP="$(mktemp -d)"
 trap 'rm -rf "$BUILD_TMP"' EXIT
 chown "$SRC_OWNER:" "$BUILD_TMP"
+# The build reads a clean copy of the sources, never this folder: the
+# service may write files here (see the top), and Go compiles every .go file
+# in a folder, so a file it dropped here would end up in the binary. With
+# git, the copy holds the tracked Go files only; without git, every Go file
+# must belong to the checkout's owner (or root).
+BUILD_SRC="$BUILD_TMP/src"
+mkdir "$BUILD_SRC"
+chown "$SRC_OWNER:" "$BUILD_SRC"
+if [ -d "$INSTALL_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    as_user "$SRC_OWNER" git -C "$INSTALL_DIR" ls-files -z -- go.mod go.sum '*.go' >"$BUILD_TMP/inputs" ||
+        die "  Could not list the tracked source files (git ls-files)."
+    UNTRACKED="$(as_user "$SRC_OWNER" git -C "$INSTALL_DIR" ls-files --others -- '*.go' 'go.work*' 'vendor/*' 2>/dev/null || true)"
+    if [ -n "$UNTRACKED" ]; then
+        echo -e "  ${RED}Go files in ${INSTALL_DIR} that are not part of the release (left out of the build):${NC}"
+        echo "$UNTRACKED" | sed 's/^/    /'
+        echo -e "  ${RED}If you did not put them there, treat this server as compromised (docs/HARDENING.md).${NC}"
+    fi
+else
+    # Without git: the Go files at the top of the folder (the only place the
+    # server's sources are), go.mod and go.sum. A file there that is not Go
+    # source (a web file the service moved there) is left out, loudly.
+    : >"$BUILD_TMP/inputs"
+    for f in go.mod go.sum; do printf '%s\0' "$f" >>"$BUILD_TMP/inputs"; done
+    for p in "$INSTALL_DIR"/*.go; do
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        f="${p##*/}"
+        if [ -f "$p" ] && [ ! -L "$p" ] && ! grep -qm1 -E '^package [A-Za-z_][A-Za-z0-9_]*' "$p"; then
+            echo -e "  ${RED}$f is not Go source: left out of the build.${NC}"
+            echo -e "  ${RED}If you did not put it there, treat this server as compromised (docs/HARDENING.md).${NC}"
+            continue
+        fi
+        printf '%s\0' "$f" >>"$BUILD_TMP/inputs"
+    done
+fi
+while IFS= read -r -d '' f; do
+    [ -f "$INSTALL_DIR/$f" ] && [ ! -L "$INSTALL_DIR/$f" ] || die "  Source file $f is missing or not a regular file; not building."
+    owner="$(stat -c %U "$INSTALL_DIR/$f")"
+    [ "$owner" = "$SRC_OWNER" ] || [ "$owner" = "root" ] ||
+        die "  Source file $f belongs to ${owner}, not to ${SRC_OWNER}: not building it into the server.
+  If you did not put it there, treat this server as compromised (docs/HARDENING.md)."
+done <"$BUILD_TMP/inputs"
+(cd "$INSTALL_DIR" && tar --null -T "$BUILD_TMP/inputs" -cf -) | as_user "$SRC_OWNER" tar -C "$BUILD_SRC" -xf - ||
+    die "  Could not copy the sources for the build."
 GO_ENV=(GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly CGO_ENABLED=0)
-if ! as_user "$SRC_OWNER" "${GO_ENV[@]}" "$GO_BIN" mod download; then
+if ! as_user "$SRC_OWNER" env -C "$BUILD_SRC" "${GO_ENV[@]}" "$GO_BIN" mod download; then
     die "  Could not download the Go modules (proxy.golang.org). Check this machine's internet access and re-run."
 fi
-as_user "$SRC_OWNER" "${GO_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false \
+as_user "$SRC_OWNER" env -C "$BUILD_SRC" "${GO_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false \
     -ldflags "-X main.Version=${VERSION}" -o "$BUILD_TMP/ptt-server" . ||
     die "  Build failed; the installed server was not changed."
 # Replace by rename: works while the old binary is running, and leaves the
 # service user as owner so the dashboard self-update can replace it too.
-install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0755 "$BUILD_TMP/ptt-server" "$INSTALL_DIR/.ptt-server.install"
-mv -f "$INSTALL_DIR/.ptt-server.install" "$INSTALL_DIR/ptt-server"
+# The work file has a new random name made by root (the folder's sticky bit
+# keeps the service from removing or renaming it), so nothing the service
+# put in the folder, of any name or type, can stop or redirect this step;
+# mv -T never moves it into a folder planted at ptt-server.
+PTT_TMP="$(mktemp "$INSTALL_DIR/.ptt-server.install.XXXXXX")" || die "  Could not create a work file in $INSTALL_DIR."
+install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0755 "$BUILD_TMP/ptt-server" "$PTT_TMP" &&
+    mv -fT "$PTT_TMP" "$INSTALL_DIR/ptt-server" ||
+    { rm -f "$PTT_TMP"; die "  Could not put the new program in place as $INSTALL_DIR/ptt-server (is something else there?); the installed server was not changed."; }
 rm -rf "$BUILD_TMP"
 trap - EXIT
 echo -e "  ${GREEN}Built version: ${VERSION}${NC}"
@@ -284,9 +413,23 @@ echo -e "  ${GREEN}Built version: ${VERSION}${NC}"
 # real certificate is configured. Plain HTTP sent admin passwords in the clear.
 echo -e "${YELLOW}[5/7] Checking config...${NC}"
 NEW_CONFIG=0
-if [ ! -f "$INSTALL_DIR/config.json" ]; then
+# The service can replace config.json: a link there is never written through.
+if [ -L "$INSTALL_DIR/config.json" ]; then
+    die "  $INSTALL_DIR/config.json is a symbolic link: not writing through it.
+  If you did not put it there, treat this server as compromised (docs/HARDENING.md);
+  otherwise replace it with the file itself and re-run."
+fi
+if [ -e "$INSTALL_DIR/config.json" ] && [ ! -f "$INSTALL_DIR/config.json" ]; then
+    die "  $INSTALL_DIR/config.json is not a regular file (a folder, a named pipe or a device): not reading it.
+  If you did not put it there, treat this server as compromised (docs/HARDENING.md);
+  otherwise replace it with the file itself and re-run."
+fi
+if [ ! -e "$INSTALL_DIR/config.json" ]; then
     NEW_CONFIG=1
-    cat > "$INSTALL_DIR/config.json" << 'CONF'
+    # Written to a root-owned temporary file (the service cannot replace it:
+    # the folder has the sticky bit), then renamed into place.
+    CONF_TMP="$(mktemp "$INSTALL_DIR/.config.json.XXXXXX")"
+    cat > "$CONF_TMP" << 'CONF'
 {
   "ptt_port": 5000,
   "web_port": 8080,
@@ -299,21 +442,30 @@ if [ ! -f "$INSTALL_DIR/config.json" ]; then
   "tls_self_signed": true
 }
 CONF
+    chown "$SERVICE_USER:$SERVICE_USER" "$CONF_TMP"
+    chmod 600 "$CONF_TMP"
+    mv -fT "$CONF_TMP" "$INSTALL_DIR/config.json"
     echo -e "  Created config.json (dashboard on HTTPS with a self-signed certificate)"
 else
     echo -e "  config.json exists (preserved)"
-    if ! grep -qE '"(tls_cert_file|tls_self_signed|trust_proxy)"' "$INSTALL_DIR/config.json"; then
+    if ! config_text | grep -qE '"(tls_cert_file|tls_self_signed|trust_proxy)"'; then
         echo -e "  ${YELLOW}The dashboard is served over plain HTTP: passwords cross the network in the clear.${NC}"
         echo -e "  ${YELLOW}To serve it over HTTPS with the server's own certificate, add \"tls_self_signed\": true${NC}"
         echo -e "  ${YELLOW}to config.json and restart (the address becomes https://...:8080).${NC}"
     fi
 fi
 
-# Restrict sensitive data files to the service user, owner-read/write only
-for f in config.json users.json web_admins.json agencies.json mutual_aid.json guest_events.json; do
-    if [ -f "$INSTALL_DIR/$f" ]; then
-        chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/$f"
-        chmod 600 "$INSTALL_DIR/$f"
+# Restrict sensitive data files to the service user, owner-read/write only.
+# The service can replace these files, so a symbolic link is never followed
+# (root would otherwise change the owner of whatever it points at): the
+# owner change does not follow links (chown -h), a file with other hard
+# links is left alone, and the mode is set by the service user itself, who
+# cannot change a file it does not own if a link was swapped in meanwhile.
+for f in config.json users.json web_admins.json agencies.json mutual_aid.json guest_events.json server_identity.key; do
+    if [ -f "$INSTALL_DIR/$f" ] && [ ! -L "$INSTALL_DIR/$f" ] && [ "$(stat -c %h "$INSTALL_DIR/$f")" = 1 ]; then
+        chown -h "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/$f"
+        as_user "$SERVICE_USER" chmod 600 "$INSTALL_DIR/$f" 2>/dev/null ||
+            echo -e "  ${YELLOW}Could not make $f owner-only (it changed while this ran?); check it.${NC}"
     fi
 done
 echo -e "  Sensitive files belong to ${SERVICE_USER}, owner-only (chmod 600)"
@@ -327,6 +479,8 @@ if ! command -v setcap >/dev/null 2>&1 && [ ! -x /sbin/setcap ]; then
         { apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq libcap2-bin >/dev/null 2>&1; } ||
         echo -e "  ${YELLOW}Could not install libcap2-bin; the service needs /sbin/setcap to start${NC}"
 fi
+UNIT_EXISTED=0
+[ -f /etc/systemd/system/${SERVICE_NAME}.service ] && UNIT_EXISTED=1
 cat > /etc/systemd/system/${SERVICE_NAME}.service << EOF
 [Unit]
 Description=MeshRelay PTT Server
@@ -339,6 +493,9 @@ WorkingDirectory=${INSTALL_DIR}
 ExecStartPre=+/sbin/setcap cap_net_bind_service=+ep ${INSTALL_DIR}/ptt-server
 ExecStart=${INSTALL_DIR}/ptt-server
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+# A core dump would hold every live session key. (A fuller sandbox is in
+# ptt-server.service.d/hardening.conf.example, see docs/HARDENING.md.)
+LimitCORE=0
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -374,14 +531,25 @@ else
     echo -e "  Firewall: UFW not active (see docs/HARDENING.md for rules)"
 fi
 
-# Sudoers: restrict ptt user to only restart its own service (for self-update)
+# Sudoers: restrict ptt user to only restart its own service (for self-update).
+# Written at the first install and refreshed while it exists; if an
+# administrator removed it (docs/HARDENING.md), it stays removed.
 SUDOERS_FILE="/etc/sudoers.d/ptt-server"
-echo "${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE_NAME}" > "$SUDOERS_FILE"
-chmod 440 "$SUDOERS_FILE"
-echo -e "  Sudoers: ${SERVICE_USER} can only restart ${SERVICE_NAME}"
+if [ "$UNIT_EXISTED" = 0 ] || [ -f "$SUDOERS_FILE" ]; then
+    echo "${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE_NAME}" > "$SUDOERS_FILE"
+    chmod 440 "$SUDOERS_FILE"
+    echo -e "  Sudoers: ${SERVICE_USER} can only restart ${SERVICE_NAME}"
+else
+    echo -e "  Sudoers: ${SUDOERS_FILE} was removed, left removed (the dashboard update then asks for a manual restart)"
+fi
 
-# Router port forwarding reminder
-PUBLIC_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || echo "unknown")
+# Router port forwarding reminder. The public address is looked up at
+# api.ipify.org (which then learns this server's address);
+# MESHRELAY_NO_IP_LOOKUP=1 sudo -E ./install.sh skips that.
+PUBLIC_IP="unknown"
+if [ "${MESHRELAY_NO_IP_LOOKUP:-0}" != 1 ]; then
+    PUBLIC_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || echo "unknown")
+fi
 echo ""
 echo -e "${YELLOW}============================================${NC}"
 echo -e "${YELLOW}  ACTION REQUIRED: Router Port Forwarding${NC}"
@@ -433,22 +601,40 @@ if [ -n "$DOMAIN" ]; then
 
         # Copy certs into the install directory so the ptt service user can read them
         # without needing to navigate letsencrypt's restrictive directory permissions.
-        cp "$CERT_DIR/fullchain.pem" "$INSTALL_DIR/fullchain.pem"
-        cp "$CERT_DIR/privkey.pem"   "$INSTALL_DIR/privkey.pem"
-        chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/fullchain.pem" "$INSTALL_DIR/privkey.pem"
-        chmod 640 "$INSTALL_DIR/fullchain.pem" "$INSTALL_DIR/privkey.pem"
+        # Removed first, never written through: the service can put a
+        # symbolic link there. The key is readable by the service only.
+        # Each goes to a root-owned temporary file, then is renamed over
+        # whatever is there (a rename never follows a link).
+        for pem in fullchain.pem:644 privkey.pem:600; do
+            PEM_TMP="$(mktemp "$INSTALL_DIR/.${pem%%:*}.XXXXXX")"
+            install -o "$SERVICE_USER" -g "$SERVICE_USER" -m "${pem##*:}" "$CERT_DIR/${pem%%:*}" "$PEM_TMP"
+            mv -fT "$PEM_TMP" "$INSTALL_DIR/${pem%%:*}"
+        done
 
-        # Update config.json to point at the local cert copies
-        python3 - <<PYEOF
-import json
+        # Update config.json to point at the local cert copies. Python in
+        # isolated mode (-I): this folder, where the service may write, is not
+        # searched for modules.
+        python3 -I - <<PYEOF
+import json, os, pwd, stat, tempfile
 path = "${INSTALL_DIR}/config.json"
-with open(path) as f:
+# Never through a link the service planted: read with O_NOFOLLOW, write a
+# new file and rename it over the old one.
+# O_NONBLOCK and the type check: a named pipe swapped in does not hang it.
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    raise SystemExit(path + " is not a regular file: not changed")
+with os.fdopen(fd) as f:
     cfg = json.load(f)
 cfg["tls_cert_file"] = "fullchain.pem"
 cfg["tls_key_file"]  = "privkey.pem"
 cfg["web_port"]      = 443
-with open(path, "w") as f:
+fd, tmp = tempfile.mkstemp(dir="${INSTALL_DIR}", prefix=".config.json.")
+with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=2)
+u = pwd.getpwnam("${SERVICE_USER}")
+os.chown(tmp, u.pw_uid, u.pw_gid)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
 print("  config.json updated")
 PYEOF
 
@@ -470,11 +656,15 @@ PYEOF
         RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/ptt-server-restart.sh"
         cat > "$RENEW_HOOK" << HOOK
 #!/bin/bash
-# Re-copy renewed certs into the server directory and restart
-cp /etc/letsencrypt/live/${DOMAIN}/fullchain.pem ${INSTALL_DIR}/fullchain.pem
-cp /etc/letsencrypt/live/${DOMAIN}/privkey.pem   ${INSTALL_DIR}/privkey.pem
-chown ${SERVICE_USER}:${SERVICE_USER} ${INSTALL_DIR}/fullchain.pem ${INSTALL_DIR}/privkey.pem
-chmod 640 ${INSTALL_DIR}/fullchain.pem ${INSTALL_DIR}/privkey.pem
+# Re-copy renewed certs into the server directory and restart. Each goes to
+# a root-owned temporary file, renamed over what is there (never written
+# through a link the service could have put in its place).
+set -e
+for pem in fullchain.pem:644 privkey.pem:600; do
+    tmp="\$(mktemp "${INSTALL_DIR}/.\${pem%%:*}.XXXXXX")"
+    install -o ${SERVICE_USER} -g ${SERVICE_USER} -m "\${pem##*:}" "/etc/letsencrypt/live/${DOMAIN}/\${pem%%:*}" "\$tmp"
+    mv -fT "\$tmp" "${INSTALL_DIR}/\${pem%%:*}"
+done
 systemctl restart ${SERVICE_NAME}
 HOOK
         chmod +x "$RENEW_HOOK"
@@ -494,12 +684,12 @@ HOOK
         fi
     fi
 else
-    if grep -q '"tls_self_signed": *true' "$INSTALL_DIR/config.json" 2>/dev/null; then
+    if config_text | grep -q '"tls_self_signed": *true'; then
         echo -e "  Skipping — the dashboard uses the server's own self-signed HTTPS certificate"
         DASHBOARD_URL="https://$(hostname -I 2>/dev/null | awk '{print $1}'):8080"
-    elif grep -q '"tls_cert_file"' "$INSTALL_DIR/config.json" 2>/dev/null; then
+    elif config_text | grep -q '"tls_cert_file"'; then
         echo -e "  Skipping — a certificate is already configured"
-        DASHBOARD_URL="https://$(hostname -I 2>/dev/null | awk '{print $1}'):$(sed -n 's/.*"web_port": *\([0-9]*\).*/\1/p' "$INSTALL_DIR/config.json" | head -n1)"
+        DASHBOARD_URL="https://$(hostname -I 2>/dev/null | awk '{print $1}'):$(config_text | sed -n 's/.*"web_port": *\([0-9]*\).*/\1/p' | head -n1)"
     else
         echo -e "  Skipping — dashboard will be available over HTTP"
         DASHBOARD_URL="http://$(hostname -I 2>/dev/null | awk '{print $1}'):8080"
@@ -525,13 +715,13 @@ if systemctl is-active --quiet "$SERVICE_NAME"; then
     echo ""
     echo -e "  Dashboard:  ${GREEN}${DASHBOARD_URL}${NC}"
     if [ -f "${INSTALL_DIR}/initial_admin_password.txt" ]; then
-        echo -e "  Login:      admin, one-time password (deleted at your first sign-in):"
+        echo -e "  Login:      admin, one-time password (deleted once you change it at your first sign-in):"
         echo -e "              sudo cat ${INSTALL_DIR}/initial_admin_password.txt"
     else
         echo -e "  Login:      your existing dashboard accounts"
     fi
     SELF_CRT="${INSTALL_DIR}/tls/selfsigned.crt"
-    if [ -f "$SELF_CRT" ] && grep -q '"tls_self_signed": *true' "$INSTALL_DIR/config.json" 2>/dev/null &&
+    if [ -f "$SELF_CRT" ] && config_text | grep -q '"tls_self_signed": *true' &&
         command -v openssl >/dev/null 2>&1; then
         echo -e "  Certificate: self-signed. Your browser will warn once; accept it only if it shows"
         echo -e "              SHA-256 $(openssl x509 -in "$SELF_CRT" -noout -fingerprint -sha256 | sed 's/.*=//')"

@@ -35,13 +35,15 @@ type fakeGitHub struct {
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	t.Helper()
+	pretendLinuxServer(t) // releases carry Linux programs only (updater.go)
 	f := &fakeGitHub{files: map[string][]byte{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a := r.Header.Get("Authorization"); a != "" {
 			t.Errorf("%s sent Authorization %q", r.URL.Path, a)
 		}
 		switch {
-		case r.URL.Path == "/repos/owner/repo/releases/latest":
+		case r.URL.Path == "/repos/owner/repo/releases/latest",
+			strings.HasPrefix(r.URL.Path, "/repos/owner/repo/releases/tags/"):
 			f.apiCalls.Add(1)
 			f.latest(w, r)
 		case strings.HasPrefix(r.URL.Path, "/download/"):
@@ -148,7 +150,7 @@ func TestUpdateDownloadsSendNoAuthorization(t *testing.T) {
 	if err := downloadFile(gh.srv.URL+"/download/ptt-server-linux", bin, 1<<20); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := s.verifyBinaryChecksum(bin, "ptt-server-linux", gh.srv.URL+"/download/SHA256SUMS", "")
+	ok, err := s.verifyBinaryChecksum(bin, "ptt-server-linux", gh.srv.URL+"/download/SHA256SUMS", "", "v9.9.9")
 	if err != nil || !ok {
 		t.Fatalf("checksum = %v, %v", ok, err)
 	}

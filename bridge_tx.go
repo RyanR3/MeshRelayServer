@@ -18,7 +18,10 @@ package main
 //     transmit there unless the bridge's owner allows guests on that bridge.
 //   - One transmission may last bridgeMaxTx. After that the unit's audio is
 //     dropped until it has been silent for bridgeTxGap, so a stuck microphone
-//     or a hostile client cannot hold the radio keyed. A normal user just
+//     or a hostile client cannot hold the radio keyed. It is measured per
+//     login account on each channel and per account on each radio, so
+//     alternating between two channels that key one radio (its own channel
+//     and a shared channel linked to it) does not reset it. A normal user just
 //     releases and presses again. A dispatch console has the same limit
 //     whenever its audio keys an LMR radio, on the bridge's channel or through
 //     a shared channel's linked radio (consoleRadioTimeOK).
@@ -35,6 +38,7 @@ package main
 // agency admin's setting (Agency.EmergencyLMRBridge).
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"strconv"
@@ -67,6 +71,11 @@ type bridgeTxGate struct {
 // gives fixed on/off segments. firstDrop is true on the frame that starts a
 // lockout.
 func (g *bridgeTxGate) allow(key string, now time.Time, extendWhileKeyed bool) (ok, firstDrop bool) {
+	return g.allowFor(key, now, bridgeMaxTx, extendWhileKeyed)
+}
+
+// allowFor is allow with maxTx in place of bridgeMaxTx.
+func (g *bridgeTxGate) allowFor(key string, now time.Time, maxTx time.Duration, extendWhileKeyed bool) (ok, firstDrop bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.m == nil {
@@ -95,7 +104,7 @@ func (g *bridgeTxGate) allow(key string, now time.Time, extendWhileKeyed bool) (
 		// Lockout served, or the unit was silent: a new transmission.
 		st.start, st.lockedUntil, st.told = now, time.Time{}, false
 	}
-	if now.Sub(st.start) >= bridgeMaxTx {
+	if now.Sub(st.start) >= maxTx {
 		st.lockedUntil = now.Add(bridgeTxGap)
 		first := !st.told
 		st.told = true
@@ -176,6 +185,14 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 	// per callsign: a login that JOINs a fresh callsign does not get a fresh
 	// 60 seconds.
 	acct := s.accountKeyLocked(client)
+	// The radio this frame keys, whichever channel reaches it: the bridge's
+	// own channel, or a shared channel linked to it (lmr_shared_link.go).
+	radio := ""
+	if b := s.lmrBridgeForChannel(client.Channel); b != nil && b.servesAgency(client.AgencyID) {
+		radio = b.ID
+	} else if isDirChannel(client.Channel) {
+		radio = s.radioSlotLocked(client)
+	}
 	s.mu.RUnlock()
 
 	key := userKey(client.AgencyID, client.Username) + "#" + itoa(client.Channel)
@@ -187,6 +204,15 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 		timeKeys = append(timeKeys, "acct#"+acct+"#"+itoa(client.Channel))
 	} else {
 		timeKeys = append(timeKeys, key)
+	}
+	if radio != "" {
+		// Counted per radio too: switching between two channels that key the
+		// same radio does not give a fresh transmission.
+		who := acct
+		if who == "" {
+			who = userKey(client.AgencyID, client.Username)
+		}
+		timeKeys = append(timeKeys, "radio#"+radio+"#"+who)
 	}
 	if refused != "" {
 		// Told once per transmission; one log line and one activity entry per
@@ -223,6 +249,12 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 			s.floor.Release(fkey, client.Channel, client.Username)
 		}
 		s.sendFloorToUserIn(fkey, client.Username, buildFloorPreempted(client.Channel, "Transmit limit", 0))
+		s.tellRadioCut(client, fmt.Sprintf("Your transmission on channel %d was cut: one transmission on a radio bridge "+
+			"may last %d seconds. Release and key again to continue.", client.Channel, int(bridgeMaxTx.Seconds())))
+	}
+	if ok && radio != "" {
+		// Airtime per account and continuous keying per radio (radio_duty.go).
+		ok = s.radioDutyAllowed(client, acct, radio, kind, now)
 	}
 	return ok
 }

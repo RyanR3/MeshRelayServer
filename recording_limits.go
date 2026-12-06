@@ -13,9 +13,18 @@ package main
 //   - One audio stream per session at a time. A request that arrives while
 //     one runs waits for it to end (only the newest such request waits;
 //     older ones are dropped).
-//   - Bytes: 30 MB at once, then 50 KB a second (180 MB an hour) per login
-//     account. A 10-minute Opus recording is about 2 MB. A request over the
-//     budget is dropped; the app asks again later.
+//   - Bytes (of recording audio; packet headers and encryption add a few
+//     percent on the wire): 8 MiB at once, then 20 KiB a second (72 MiB an hour) per
+//     session, so one phone of a shared login pulling recordings without
+//     pause never spends what its colleagues play. A 10-minute Opus
+//     recording is about 2 MB, so a phone opening History plays some 40
+//     minutes of audio at once and then several times faster than it can
+//     be listened to. Per login account, a much higher ceiling only
+//     protects the server (what all its sessions together can make it
+//     send, to themselves or, with a forged source address, to someone
+//     else): 64 MiB at once, then 160 KiB a second. A request over a budget
+//     is not served and the phone is told, at most once a minute, when it
+//     can play again.
 
 import (
 	"sync"
@@ -25,14 +34,21 @@ import (
 const (
 	recReqBurst   = 20
 	recReqRate    = 0.5 // per second
-	recByteBurst  = 30 << 20
-	recByteRate   = 50 << 10 // per second
+	recByteBurst  = 8 << 20
+	recByteRate   = 20 << 10 // per second
 	recStateIdle  = 10 * time.Minute
 	recStatesKept = 4096
 )
 
+// Per login account: the server's ceiling over all its sessions.
+const (
+	recAcctByteBurst = 64 << 20
+	recAcctByteRate  = 160 << 10 // per second
+)
+
 type recFetchSession struct {
 	reqs      tokenBucket
+	bytes     tokenBucket
 	streaming bool
 	pending   *RecordingAudioRequest
 	last      time.Time
@@ -92,15 +108,16 @@ func (l *recFetchLimits) request(key string, req *RecordingAudioRequest, now tim
 }
 
 // start: may a stream of n bytes for account begin now? Marks the session
-// streaming when it may.
-func (l *recFetchLimits) start(key, account string, n int, req *RecordingAudioRequest, now time.Time) bool {
+// streaming when it may. overBudget: refused for the session's or the
+// account's byte budget (the phone is told), not because a stream runs.
+func (l *recFetchLimits) start(key, account string, n int, req *RecordingAudioRequest, now time.Time) (ok, overBudget bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	st := l.sessionLocked(key, now)
 	if st.streaming {
 		cp := *req
 		st.pending = &cp
-		return false
+		return false, false
 	}
 	b := l.accounts[account]
 	if b == nil {
@@ -108,11 +125,18 @@ func (l *recFetchLimits) start(key, account string, n int, req *RecordingAudioRe
 		l.accounts[account] = b
 	}
 	l.acctSeen[account] = now
-	if !b.takeN(monoNanos(now), recByteRate, recByteBurst, float64(n)) {
-		return false
+	mono := monoNanos(now)
+	// The session's own budget first, then the account's ceiling; a
+	// refusal by the second gives the session its bytes back.
+	if !st.bytes.takeN(mono, recByteRate, recByteBurst, float64(n)) {
+		return false, true
+	}
+	if !b.takeN(mono, recAcctByteRate, recAcctByteBurst, float64(n)) {
+		st.bytes.tokens += float64(n)
+		return false, true
 	}
 	st.streaming = true
-	return true
+	return true, false
 }
 
 // finish: the session's stream ended. Returns the request that waited for

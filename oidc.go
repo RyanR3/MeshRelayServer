@@ -18,6 +18,10 @@ package main
 //	meshrelay-<agency>-admins     agency admin of <agency>
 //	meshrelay-<agency>-dispatch   dispatch (Command console) for <agency>
 //
+// MESHRELAY_OIDC_SUPER_ADMIN_GROUPS can name more groups whose members are
+// super admins (e.g. the provider's own admin group); a name matches a whole
+// group name only, ignoring case and surrounding spaces.
+//
 // The highest role wins; an agency must already exist in MeshRelay. A user in
 // none of these groups is refused. On each sign-in the account's role and
 // agency follow the groups, so removing someone from a group in the provider
@@ -34,8 +38,13 @@ package main
 //	MESHRELAY_OIDC_ISSUER         e.g. https://tak.example.org/application/o/meshrelay/
 //	MESHRELAY_OIDC_CLIENT_ID
 //	MESHRELAY_OIDC_CLIENT_SECRET
+//	MESHRELAY_OIDC_CLIENT_SECRET_FILE  file holding the client secret instead
+//	                              (regular file, not a symlink, mode 0600 or
+//	                              stricter); the variable above wins if both are set
 //	MESHRELAY_OIDC_REDIRECT_URL   https://meshrelay.example.org/api/oidc/callback
 //	MESHRELAY_OIDC_GROUP_PREFIX   default "meshrelay"
+//	MESHRELAY_OIDC_SUPER_ADMIN_GROUPS  comma-separated group names whose
+//	                              members are also super admins, e.g. "authentik Admins"
 //	MESHRELAY_OIDC_LABEL          login button text, default "Sign in with SSO"
 
 import (
@@ -66,6 +75,41 @@ type OIDCConfig struct {
 	RedirectURL  string
 	GroupPrefix  string
 	Label        string
+	// SuperAdminGroups: exact group names (any case) whose members are
+	// super admins besides <prefix>-super-admins.
+	SuperAdminGroups []string
+}
+
+// oidcSecretMaxBytes: the longest client secret a secret file may hold.
+const oidcSecretMaxBytes = 4096
+
+// readOIDCSecretFile reads the client secret from path (readPrivateFile's
+// rules, directory_sync.go). The secret never appears in an error.
+func readOIDCSecretFile(path string) (string, error) {
+	b, err := readPrivateFile(path, "client secret file", oidcSecretMaxBytes+1, true)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > oidcSecretMaxBytes {
+		return "", fmt.Errorf("the client secret file %s is larger than %d bytes", absPath(path), oidcSecretMaxBytes)
+	}
+	sec := strings.TrimSpace(string(b))
+	if sec == "" {
+		return "", fmt.Errorf("the client secret file %s is empty", absPath(path))
+	}
+	return sec, nil
+}
+
+// splitGroupList reads a comma-separated list of group names; empty entries
+// are dropped.
+func splitGroupList(v string) []string {
+	var out []string
+	for _, g := range strings.Split(v, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 func (c *OIDCConfig) enabled() bool {
@@ -80,8 +124,22 @@ func oidcConfigFromEnv() *OIDCConfig {
 		RedirectURL:  strings.TrimSpace(os.Getenv("MESHRELAY_OIDC_REDIRECT_URL")),
 		GroupPrefix:  strings.TrimSpace(os.Getenv("MESHRELAY_OIDC_GROUP_PREFIX")),
 		Label:        strings.TrimSpace(os.Getenv("MESHRELAY_OIDC_LABEL")),
+
+		SuperAdminGroups: splitGroupList(os.Getenv("MESHRELAY_OIDC_SUPER_ADMIN_GROUPS")),
 	}
 	os.Unsetenv("MESHRELAY_OIDC_CLIENT_SECRET")
+	if file := strings.TrimSpace(os.Getenv("MESHRELAY_OIDC_CLIENT_SECRET_FILE")); file != "" {
+		if c.ClientSecret != "" {
+			log.Printf("SSO: both MESHRELAY_OIDC_CLIENT_SECRET and MESHRELAY_OIDC_CLIENT_SECRET_FILE are set: using MESHRELAY_OIDC_CLIENT_SECRET, the file is not read")
+		} else {
+			sec, err := readOIDCSecretFile(file)
+			if err != nil {
+				log.Printf("SSO: MESHRELAY_OIDC_CLIENT_SECRET_FILE: %v — SSO off", err)
+				return nil
+			}
+			c.ClientSecret = sec
+		}
+	}
 	if c.GroupPrefix == "" {
 		c.GroupPrefix = "meshrelay"
 	}
@@ -129,6 +187,26 @@ type oidcMeta struct {
 type oidcPending struct {
 	nonce, verifier, next string
 	at                    time.Time
+	// purpose: what the sign-in is for, kept here on the server and never
+	// taken from the request (the callback is shared): oidcPurposeDashboard
+	// or oidcPurposeEnroll (self_enroll.go).
+	purpose string
+}
+
+// Sign-in purposes. Each has its own state cookie, so a browser that holds
+// one kind of sign-in cannot finish it as the other.
+const (
+	oidcPurposeDashboard = ""
+	oidcPurposeEnroll    = "enroll"
+)
+
+// oidcStateCookie is the name of the cookie that ties a sign-in of this
+// purpose to the browser that started it.
+func oidcStateCookie(purpose string) string {
+	if purpose == oidcPurposeEnroll {
+		return "oidc_enroll_state"
+	}
+	return "oidc_state"
 }
 
 const (
@@ -348,11 +426,19 @@ func (p *oidcProvider) verifyIDToken(raw, nonce string) (*idClaims, error) {
 // --- groups → role -------------------------------------------------------------
 
 // oidcRole maps group names to the strongest MeshRelay role. agencyExists
-// decides which agency groups count.
-func oidcRole(prefix string, groups []string, agencyExists func(string) bool) (role, agency string) {
+// decides which agency groups count. superGroups are more group names whose
+// members are super admins: whole names, any case, never a prefix.
+func oidcRole(prefix string, groups []string, superGroups []string, agencyExists func(string) bool) (role, agency string) {
 	p := strings.ToLower(prefix) + "-"
 	rank := map[string]int{"dispatch": 1, "agency_admin": 2, "super_admin": 3}
 	sort.Strings(groups) // deterministic when two agencies give the same rank
+	for _, g := range groups {
+		for _, sg := range superGroups {
+			if sg = strings.TrimSpace(sg); sg != "" && strings.EqualFold(strings.TrimSpace(g), sg) {
+				return "super_admin", ""
+			}
+		}
+	}
 	for _, g := range groups {
 		lg := strings.ToLower(strings.TrimSpace(g))
 		if !strings.HasPrefix(lg, p) {
@@ -378,6 +464,14 @@ func oidcRole(prefix string, groups []string, agencyExists func(string) bool) (r
 		}
 	}
 	return role, agency
+}
+
+// oidcSuperGroupsNote names the extra super-admin groups for log lines.
+func oidcSuperGroupsNote(groups []string) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" and in none of %q", groups)
 }
 
 // --- HTTP ----------------------------------------------------------------------
@@ -413,11 +507,19 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	m, err := s.oidc.metadata()
-	if err != nil {
+	if err := s.oidcBegin(w, r, oidcPurposeDashboard, safeNext(r.URL.Query().Get("next"))); err != nil {
 		log.Printf("SSO: cannot reach the provider: %v", err)
 		http.Redirect(w, r, "/login.html?sso_error="+url.QueryEscape("The sign-in service cannot be reached. Use your MeshRelay password."), http.StatusFound)
-		return
+	}
+}
+
+// oidcBegin records a sign-in for purpose and sends the browser to the
+// provider. It returns an error (and writes nothing) only when the
+// provider cannot be reached.
+func (s *Server) oidcBegin(w http.ResponseWriter, r *http.Request, purpose, next string) error {
+	m, err := s.oidc.metadata()
+	if err != nil {
+		return err
 	}
 	state, nonce, verifier := randomURLToken(24), randomURLToken(24), randomURLToken(48)
 	now := s.oidc.now()
@@ -430,14 +532,14 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	if len(s.oidc.pending) >= oidcPendingMax {
 		s.oidc.mu.Unlock()
 		http.Error(w, "too many sign-ins in progress, try again shortly", http.StatusServiceUnavailable)
-		return
+		return nil
 	}
-	s.oidc.pending[state] = oidcPending{nonce: nonce, verifier: verifier, next: safeNext(r.URL.Query().Get("next")), at: now}
+	s.oidc.pending[state] = oidcPending{nonce: nonce, verifier: verifier, next: next, at: now, purpose: purpose}
 	s.oidc.mu.Unlock()
 
 	// Ties the callback to THIS browser (login CSRF). Lax: the provider's
 	// redirect back is a top-level GET.
-	http.SetCookie(w, &http.Cookie{Name: "oidc_state", Value: state, Path: "/api/oidc/",
+	http.SetCookie(w, &http.Cookie{Name: oidcStateCookie(purpose), Value: state, Path: "/api/oidc/",
 		MaxAge: int(oidcPendingTTL / time.Second), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 
 	ch := sha256.Sum256([]byte(verifier))
@@ -456,11 +558,19 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		sep = "&"
 	}
 	http.Redirect(w, r, m.AuthEndpoint+sep+q.Encode(), http.StatusFound)
+	return nil
+}
+
+// clearOIDCStateCookie removes the state cookie of a sign-in of purpose,
+// with the attributes it was set with (oidcBegin).
+func clearOIDCStateCookie(w http.ResponseWriter, purpose string) {
+	http.SetCookie(w, &http.Cookie{Name: oidcStateCookie(purpose), Value: "", Path: "/api/oidc/",
+		MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 }
 
 func (s *Server) oidcFail(w http.ResponseWriter, r *http.Request, userMsg, logMsg string) {
 	log.Printf("SSO sign-in refused from %s: %q", s.clientIP(r), logMsg)
-	http.SetCookie(w, &http.Cookie{Name: "oidc_state", Value: "", Path: "/api/oidc/", MaxAge: -1, HttpOnly: true, Secure: true})
+	clearOIDCStateCookie(w, oidcPurposeDashboard)
 	http.Redirect(w, r, "/login.html?sso_error="+url.QueryEscape(userMsg), http.StatusFound)
 }
 
@@ -471,72 +581,62 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	state := q.Get("state")
-	c, err := r.Cookie("oidc_state")
-	if state == "" || err != nil || c.Value != state {
-		s.oidcFail(w, r, "Sign-in expired or was started in another browser. Try again.", "state missing or not this browser's")
+	// What the sign-in is for comes from the server's record of it, never
+	// from the request. Before that record is found, a failure is shown on
+	// the page of the sign-in this browser has started (a hint for the
+	// message only).
+	fail := s.oidcFail
+	if _, err := r.Cookie(oidcStateCookie(oidcPurposeDashboard)); err != nil {
+		if _, err := r.Cookie(oidcStateCookie(oidcPurposeEnroll)); err == nil {
+			fail = s.enrollOIDCFail
+		}
+	}
+	if state == "" {
+		fail(w, r, "Sign-in expired or was started in another browser. Try again.", "state missing")
 		return
 	}
 	s.oidc.mu.Lock()
 	pend, ok := s.oidc.pending[state]
-	delete(s.oidc.pending, state)
+	if ok {
+		// The browser must hold this sign-in's state in the cookie of its
+		// purpose: a dashboard state in the enrolment cookie (or the
+		// reverse) does not match.
+		if c, err := r.Cookie(oidcStateCookie(pend.purpose)); err != nil || c.Value != state {
+			s.oidc.mu.Unlock()
+			if pend.purpose == oidcPurposeEnroll {
+				fail = s.enrollOIDCFail
+			} else {
+				fail = s.oidcFail
+			}
+			fail(w, r, "Sign-in expired or was started in another browser. Try again.", "state not this browser's")
+			return
+		}
+		delete(s.oidc.pending, state)
+	}
 	s.oidc.mu.Unlock()
 	if !ok || s.oidc.now().Sub(pend.at) > oidcPendingTTL {
-		s.oidcFail(w, r, "Sign-in expired. Try again.", "unknown or expired state")
+		fail(w, r, "Sign-in expired. Try again.", "unknown or expired state")
 		return
 	}
-	if e := q.Get("error"); e != "" {
-		s.oidcFail(w, r, "The sign-in service did not sign you in.", "provider error "+e)
+	if pend.purpose == oidcPurposeEnroll {
+		s.finishEnrollSignIn(w, r, pend) // self_enroll.go
 		return
 	}
-	code := q.Get("code")
-	if code == "" {
-		s.oidcFail(w, r, "Sign-in failed. Try again.", "no code")
-		return
-	}
-	m, err := s.oidc.metadata()
-	if err != nil {
-		s.oidcFail(w, r, "The sign-in service cannot be reached.", err.Error())
-		return
-	}
-	form := url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {s.oidc.cfg.RedirectURL},
-		"code_verifier": {pend.verifier},
-	}
-	req, _ := http.NewRequest("POST", m.TokenEndpoint, strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.SetBasicAuth(url.QueryEscape(s.oidc.cfg.ClientID), url.QueryEscape(s.oidc.cfg.ClientSecret))
-	resp, err := s.oidc.client.Do(req)
-	if err != nil {
-		s.oidcFail(w, r, "The sign-in service cannot be reached.", "token request: "+err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	var tok struct {
-		IDToken string `json:"id_token"`
-		Error   string `json:"error"`
-	}
-	json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tok)
-	if resp.StatusCode != 200 || tok.IDToken == "" {
-		s.oidcFail(w, r, "Sign-in failed. Try again.", fmt.Sprintf("token endpoint HTTP %d %s", resp.StatusCode, tok.Error))
-		return
-	}
-	claims, err := s.oidc.verifyIDToken(tok.IDToken, pend.nonce)
-	if err != nil {
-		s.oidcFail(w, r, "Sign-in failed. Try again.", err.Error())
+	claims, userMsg, logMsg := s.oidcExchange(r, pend)
+	if claims == nil {
+		s.oidcFail(w, r, userMsg, logMsg)
 		return
 	}
 	username := strings.TrimSpace(claims.PreferredUsername)
 	if username == "" {
 		username = strings.TrimSpace(claims.Email)
 	}
-	if username == "" || len(username) > 64 || strings.ContainsAny(username, "\r\n\t:/\\<>\"'") {
+	if username == "" || len(username) > 64 || strings.ContainsAny(username, "\r\n\t:/\\<>\"'") || dirSyncActorName(username) {
 		s.oidcFail(w, r, "Your account has no usable username.", fmt.Sprintf("unusable username %q (sub %s)", username, claims.Sub))
 		return
 	}
 	s.mu.RLock()
-	role, agency := oidcRole(s.oidc.cfg.GroupPrefix, claims.Groups, func(a string) bool {
+	role, agency := oidcRole(s.oidc.cfg.GroupPrefix, claims.Groups, s.oidc.cfg.SuperAdminGroups, func(a string) bool {
 		for id := range s.agencies {
 			if strings.EqualFold(id, a) {
 				return true
@@ -553,7 +653,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 	if role == "" {
 		s.oidcFail(w, r, "Your account is not allowed into MeshRelay. Ask an administrator to add you to a MeshRelay group.",
-			fmt.Sprintf("%s is in no %s-* group", username, s.oidc.cfg.GroupPrefix))
+			fmt.Sprintf("%s is in no %s-* group%s", username, s.oidc.cfg.GroupPrefix, oidcSuperGroupsNote(s.oidc.cfg.SuperAdminGroups)))
 		return
 	}
 
@@ -617,7 +717,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	s.saveWebAdminsUnlocked()
 
 	token := s.createWebSession(key, &snap)
-	http.SetCookie(w, &http.Cookie{Name: "oidc_state", Value: "", Path: "/api/oidc/", MaxAge: -1, HttpOnly: true, Secure: true})
+	clearOIDCStateCookie(w, oidcPurposeDashboard)
 	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Path: "/", HttpOnly: true,
 		MaxAge: int(webSessionMaxLifetime / time.Second), Secure: true, SameSite: http.SameSiteStrictMode})
 	log.Printf("Web login successful (SSO): %q (role: %s, agency: %s) from %s", username, role, agency, s.clientIP(r))
@@ -634,6 +734,50 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>Signing in…</title><a href="%s">Continue</a>`,
 		htmlAttrEscape(next), htmlAttrEscape(next))
+}
+
+// oidcExchange turns the callback's code into verified ID token claims. On
+// failure claims is nil, with a message for the person and one for the log.
+func (s *Server) oidcExchange(r *http.Request, pend oidcPending) (claims *idClaims, userMsg, logMsg string) {
+	q := r.URL.Query()
+	if e := q.Get("error"); e != "" {
+		return nil, "The sign-in service did not sign you in.", "provider error " + e
+	}
+	code := q.Get("code")
+	if code == "" {
+		return nil, "Sign-in failed. Try again.", "no code"
+	}
+	m, err := s.oidc.metadata()
+	if err != nil {
+		return nil, "The sign-in service cannot be reached.", err.Error()
+	}
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {s.oidc.cfg.RedirectURL},
+		"code_verifier": {pend.verifier},
+	}
+	req, _ := http.NewRequest("POST", m.TokenEndpoint, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(url.QueryEscape(s.oidc.cfg.ClientID), url.QueryEscape(s.oidc.cfg.ClientSecret))
+	resp, err := s.oidc.client.Do(req)
+	if err != nil {
+		return nil, "The sign-in service cannot be reached.", "token request: " + err.Error()
+	}
+	defer resp.Body.Close()
+	var tok struct {
+		IDToken string `json:"id_token"`
+		Error   string `json:"error"`
+	}
+	json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tok)
+	if resp.StatusCode != 200 || tok.IDToken == "" {
+		return nil, "Sign-in failed. Try again.", fmt.Sprintf("token endpoint HTTP %d %s", resp.StatusCode, tok.Error)
+	}
+	c, err := s.oidc.verifyIDToken(tok.IDToken, pend.nonce)
+	if err != nil {
+		return nil, "Sign-in failed. Try again.", err.Error()
+	}
+	return c, "", ""
 }
 
 func htmlAttrEscape(s string) string {

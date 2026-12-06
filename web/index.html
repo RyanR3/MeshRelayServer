@@ -64,6 +64,10 @@
                     <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M3 21h18M9 8h1M9 12h1M9 16h1M14 8h1M14 12h1M14 16h1M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16"/></svg></span>
                     <span class="nav-label">Agencies</span>
                 </li>
+                <li class="nav-item super-admin-only" data-page="directory-sync">
+                    <span class="nav-icon"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></span>
+                    <span class="nav-label">Directory Sync</span>
+                </li>
                 <li class="nav-item admin-only" data-page="mutual-aid">
                     <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
                     <span class="nav-label">Mutual Aid</span>
@@ -419,6 +423,7 @@
                                     <th style="width: 44px;"></th>
                                     <th data-sort="name" onclick="sortUsersBy('name')">Name <span class="sort-arrow"></span></th>
                                     <th data-sort="username" onclick="sortUsersBy('username')">Username <span class="sort-arrow"></span></th>
+                                    <th id="users-dircs-th" style="display:none;" title="The radio callsign the directory (TAK Portal) holds, for accounts the directory manages. Read-only: change it in TAK Portal. The phone's callsign is not set from it.">Directory callsign</th>
                                     <th data-sort="status" onclick="sortUsersBy('status')">Status <span class="sort-arrow"></span></th>
                                     <th class="super-admin-only" data-sort="agency" onclick="sortUsersBy('agency')">Agency <span class="sort-arrow"></span></th>
                                     <th data-sort="role" onclick="sortUsersBy('role')">Role <span class="sort-arrow"></span></th>
@@ -897,6 +902,25 @@
                 </div>
             </div>
 
+            <!-- Directory sync (super admin): directory_sync.js, docs/DIRECTORY_SYNC.md -->
+            <div class="page" id="page-directory-sync">
+                <div class="page-header">
+                    <h2>Directory Sync</h2>
+                </div>
+                <p class="modal-hint">Reads users and agencies from Authentik, as TAK Portal manages them, with a view-only token. MeshRelay never writes to Authentik.
+                    Accounts created here by an admin are never changed by the sync. See docs/DIRECTORY_SYNC.md.</p>
+                <div id="dsync-status-msg" class="status-message" style="display: none;"></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-ready-panel" hidden></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-address-panel" hidden></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-paused-panel" hidden></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-moves-panel" hidden></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-handlinks-panel" hidden></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-status-panel"></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-settings-panel"></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-agencies-panel"></div>
+                <div class="panel" style="margin-bottom: 20px;" id="dsync-skipped-panel"></div>
+            </div>
+
             <div class="page" id="page-settings">
                 <div class="page-header">
                     <h2>Settings</h2>
@@ -1027,6 +1051,59 @@
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" id="guest-invites-toggle" onchange="saveGuestInvites()">
+                            <span class="toggle-slider"></span>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Self-service phone enrolment (self_enroll.go) -->
+                <div class="panel admin-only" style="margin-bottom: 20px;">
+                    <h3>Self-Service Phone Setup</h3>
+                    <div id="self-enroll-status" class="status-message" style="display: none;"></div>
+                    <div class="settings-row super-admin-only">
+                        <div class="settings-info">
+                            <div class="settings-label">Self-service page on this server</div>
+                            <div class="settings-description">
+                                People with a phone account sign in at <span id="self-enroll-url">/enroll</span> through single sign-on
+                                and get their own one-time QR code. No dashboard access. Only accounts linked to the person's
+                                single sign-on identity (by the directory sync, or an external ID set by a super admin) are matched.
+                                <span id="self-enroll-sso"></span>
+                            </div>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="self-enroll-server-toggle" onchange="saveSelfEnrollServer()">
+                            <span class="toggle-slider"></span>
+                        </label>
+                    </div>
+                    <div class="settings-row super-admin-only" style="margin-bottom: 4px;">
+                        <div class="settings-info">
+                            <div class="settings-label">Agency</div>
+                            <div class="settings-description">Super admins choose which agency to configure</div>
+                        </div>
+                        <select id="self-enroll-agency" onchange="fetchSelfEnroll()" style="margin-bottom: 0; width: auto; min-width: 200px;"></select>
+                    </div>
+                    <div class="settings-row">
+                        <div class="settings-info">
+                            <div class="settings-label">Members of this agency can get their own phone QR code</div>
+                            <div class="settings-description" id="self-enroll-description">
+                                Every code issued this way is listed in the activity log with the address it was asked from.
+                            </div>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="self-enroll-toggle" onchange="saveSelfEnroll()">
+                            <span class="toggle-slider"></span>
+                        </label>
+                    </div>
+                    <div class="settings-row">
+                        <div class="settings-info">
+                            <div class="settings-label">First phone only</div>
+                            <div class="settings-description">
+                                The page sets up a person's first phone only. Someone who already has a phone set up is told to ask
+                                an administrator for a new code.
+                            </div>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="self-enroll-first-toggle" onchange="saveSelfEnrollFirstPhone()">
                             <span class="toggle-slider"></span>
                         </label>
                     </div>
@@ -1393,6 +1470,8 @@
             <h2>Edit User</h2>
             <p class="modal-subtitle">Editing <strong id="editUserTitle"></strong></p>
             <input type="text" id="editName" placeholder="Name">
+            <input type="text" id="editDirCallsign" placeholder="Radio callsign in the directory: none" readonly style="display:none;"
+                title="The radio callsign TAK Portal holds for this person (read-only; the sync does not set the phone's callsign)">
             <input type="text" id="editUsername" placeholder="Username">
             <select id="editAgency" class="super-admin-only">
                 <option value="">Select Agency</option>
@@ -1723,6 +1802,8 @@
             <!-- Always visible: this modal IS the confirmation, so say plainly
                  what the button will do. -->
             <p style="color: #FBBF24; margin-bottom: 12px;">This will replace the running server binary and restart the service.</p>
+            <!-- How the release is checked (verification from /api/update/check). -->
+            <p id="update-verification" style="margin-bottom: 12px;"></p>
 
             <!-- Error / Success messages -->
             <div id="update-error" class="status-message error" style="display: none;"></div>
@@ -1735,6 +1816,9 @@
         </div>
     </div>
 
-    <script src="app.js?v=69"></script>
+    <script src="app.js?v=74"></script>
+    <script src="notices.js?v=5"></script>
+    <script src="directory_sync.js?v=6"></script>
+    <script src="enroll-settings.js?v=2"></script>
 </body>
 </html>

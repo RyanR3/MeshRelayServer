@@ -115,11 +115,16 @@ func TestHandshakeGateAdmitsReconnectStorm(t *testing.T) {
 			{IP: nat, Port: 20000 + i},
 			{IP: net.IPv4(203, 0, byte(i>>8), byte(i)), Port: 40000},
 		} {
-			if !g.allowHello(a) {
-				refused++
-				continue
+			// A hello refused from the open pool gets the cookie; the
+			// phone comes back with it and is served from the proven one.
+			proven := false
+			if !g.allowHello(a, false) {
+				if proven = true; !g.allowHello(a, true) {
+					refused++
+					continue
+				}
 			}
-			g.markHello(a, slot)
+			g.markHello(a, slot, proven)
 			tries := 1
 			if i%4 == 0 {
 				tries = 2
@@ -129,6 +134,7 @@ func TestHandshakeGateAdmitsReconnectStorm(t *testing.T) {
 					refused++
 				}
 			}
+			g.signedIn(a) // the sign-in completes (secure.go handleSecAuth)
 		}
 	}
 	if refused != 0 {

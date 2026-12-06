@@ -61,9 +61,37 @@ their apps are updated.
    versions above, and check that they show as "Secure" on the dashboard.
 3. Back up the data directory (encrypted, off the server), in particular
    `users.json`, `web_admins.json` and `server_identity.key`.
-4. Check that `server_identity.key` is present and readable by the service.
-   The server now refuses to start without it (every stored credential is
-   tied to it); restore it from a backup if it is missing.
+4. Check that `server_identity.key` is present and readable by the service
+   (servers since v4.7.0 have one; for an older server see "Upgrading from a
+   server older than v4.7.0" below). If a server that had one lost it, and
+   accounts with phone keys or converted credentials exist, or
+   `server_identity.fingerprint` names a key, the upgraded server starts but
+   creates no new key and keeps phone sign-in off, and says so in the log
+   every hour and on the dashboard; restore the key from the same backup as
+   `users.json`.
+
+## Upgrading from a server older than v4.7.0
+
+Servers older than v4.7.0 had no identity key: their data folder has no
+`server_identity.key` and no `server_identity.fingerprint`, and `users.json`
+holds old-format passwords only (no phone keys: QR enrolment came with the
+key). Nothing depends on a key there, so at the first start the upgraded
+server creates one, logs
+`WARNING: a new server identity key was created at upgrade: there was no server identity key, no record of one ...`,
+shows the same as a notice to super admins on the dashboard (it does not
+turn phone sign-in off; accept it there, or it goes at the next start),
+converts the passwords as described below, and phones sign in as before.
+Nothing has to be done by hand. Step 4 above does not apply; back up the
+folder as in step 3.
+
+The same happens to a folder from v4.7.0 to v4.14.0 that lost its key file
+but has only passwords (no QR-enrolled phone, no record file): its phones
+then report that the server key changed, because they had pinned the old
+key. Restore the old key before the first start to avoid that. A folder
+from v4.15.0 or later holds converted passwords and is refused (step 4). A
+`server_identity.fingerprint` that exists but is empty or damaged counts as
+a record: no key is created and phone sign-in stays off until the key is
+restored or a new identity is accepted.
 
 ## What happens at the first start
 

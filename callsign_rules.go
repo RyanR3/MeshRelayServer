@@ -19,7 +19,9 @@ package main
 //
 // A callsign the server already knows (it was JOINed before and is kept in
 // the last-channel list, or it is an account's name) keeps working
-// whatever it looks like, so no phone is cut off by an update.
+// whatever it looks like, so no phone is cut off by an update, unless it
+// looks like another account's login name (callsign_skeleton.go, which
+// also refuses new names that look like names in use).
 //
 // One phone (one signed-in address) may hold at most maxCallsignsPerSession
 // callsign records: the apps use one, and a callsign changed in the app
@@ -91,23 +93,6 @@ func (s *Server) isAgencyLabelLocked(label string) bool {
 		if strings.EqualFold(l, id) || (a != nil && strings.EqualFold(l, strings.TrimSpace(a.Name))) {
 			return true
 		}
-	}
-	return false
-}
-
-// knownCallsignLocked: has the server seen this callsign in this agency
-// before (JOINed and remembered, online now, or an account's name)? Such a
-// name keeps working under the rules above. Caller holds s.mu.
-func (s *Server) knownCallsignLocked(agencyID, name string) bool {
-	k := userKey(agencyID, name)
-	if _, ok := s.lastChannel[k]; ok {
-		return true
-	}
-	if _, ok := s.clients[k]; ok {
-		return true
-	}
-	if _, ok := s.users[k]; ok {
-		return true
 	}
 	return false
 }

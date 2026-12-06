@@ -16,6 +16,11 @@ import (
 // Because the rename puts a NEW inode in place, a file that was created 0644
 // by an older version becomes 0600 on its next save.
 func writeFileAtomic(path string, data []byte) error {
+	// An account file that failed to load is not written over until the
+	// operator decides (store_guard.go).
+	if err := writeBlockedErr(path); err != nil {
+		return err
+	}
 	// A symlinked data file keeps its link: write through to the target.
 	if target, err := filepath.EvalSymlinks(path); err == nil {
 		path = target

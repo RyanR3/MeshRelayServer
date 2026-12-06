@@ -16,17 +16,23 @@ package main
 //     in the release's SHA256SUMS; a missing line or a mismatch stops the
 //     install.
 //   - SHA256SUMS itself can be signed (Ed25519, docs/RELEASE_SIGNING.md).
-//     When releaseSigningPublicKey is set and the release carries
-//     SHA256SUMS.sig, a bad signature stops the install. With no key built in,
-//     or no signature in the release, the check is skipped and the log says
-//     so: SHA256SUMS from the same release then guards against damaged
-//     downloads only, not against a compromised release.
+//     When releaseSigningPublicKey is set, the release must carry
+//     SHA256SUMS.sig and it must verify: a missing or bad signature stops
+//     the install (and the helper download). What is signed is the
+//     release's tag and SHA256SUMS (releaseSignedText), so the files of an
+//     older genuine release served under a newer tag do not verify: an old
+//     release cannot be replayed past the downgrade confirmation. With no key built in, the
+//     check is skipped, the log says so and the dashboard's update dialog
+//     says the release is checked by checksum only: SHA256SUMS from the same
+//     release then guards against damaged downloads only, not against a
+//     compromised release.
 
 import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
+	"debug/elf"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -36,14 +42,23 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // releaseSigningPublicKey is the base64 Ed25519 public key whose signature
-// SHA256SUMS.sig must carry. Empty: signatures are not checked yet.
+// SHA256SUMS.sig must carry (or two, comma-separated, while the key is
+// being changed). Empty: signatures are not checked yet. (A
+// variable, so a build can also set it with
+// -ldflags "-X main.releaseSigningPublicKey=<base64>".)
 var releaseSigningPublicKey = ""
+
+// releaseSigningConfigured: a signing key is built in, so every release must
+// be signed.
+func releaseSigningConfigured() bool { return releaseSigningPublicKey != "" }
 
 // releaseDownloadPrefix is where this repository's release assets are
 // downloaded from; an asset's address must be prefix + tag + "/" + name.
@@ -104,15 +119,21 @@ type updatePlan struct {
 // checksum files from a release, refusing any address that is not this
 // repository's download address for that release.
 func planFromRelease(rel *GitHubRelease) (*updatePlan, error) {
+	if !releaseBuildsFor(updateMachine.goos, updateMachine.goarch) {
+		return nil, fmt.Errorf("releases carry server programs for Linux on x86-64 and ARM64 only, and this machine is %s/%s: "+
+			"update it by building from source", updateMachine.goos, updateMachine.goarch)
+	}
 	p := &updatePlan{Tag: rel.TagName}
 	for _, a := range rel.Assets {
 		ok := releaseAssetURL(a.BrowserDownloadURL, rel.TagName, a.Name)
 		switch {
 		case a.Name == archBinaryAsset(),
-			p.BinaryName != archBinaryAsset() && (a.Name == "ptt-server-linux" || a.Name == "ptt-server"):
+			genericBinaryOK() && p.BinaryName != archBinaryAsset() && (a.Name == "ptt-server-linux" || a.Name == "ptt-server"):
 			// Pick the asset matching THIS machine's architecture. Raspberry
-			// Pi deployments are aarch64 and releases ship both; a generic
-			// name is the last resort, and an exact match always wins.
+			// Pi deployments are aarch64 and releases ship both. A generic
+			// name is the last resort on x86-64 only (older releases); on
+			// any other processor it would be the x86-64 program, so a
+			// release without this machine's file is refused below.
 			if !ok {
 				return nil, fmt.Errorf("release asset %q has an unexpected download address", a.Name)
 			}
@@ -132,10 +153,14 @@ func planFromRelease(rel *GitHubRelease) (*updatePlan, error) {
 		}
 	}
 	if p.BinaryURL == "" {
-		return nil, fmt.Errorf("release %s has no server program for this machine", rel.TagName)
+		return nil, fmt.Errorf("release %s has no server program for this machine (%s/%s, file %s): not installed", rel.TagName,
+			updateMachine.goos, updateMachine.goarch, archBinaryAsset())
 	}
 	if p.SumsURL == "" {
 		return nil, fmt.Errorf("release %s has no SHA256SUMS; it cannot be verified", rel.TagName)
+	}
+	if releaseSigningConfigured() && p.SigURL == "" {
+		return nil, fmt.Errorf("release %s is not signed (no SHA256SUMS.sig), and this server installs signed releases only", rel.TagName)
 	}
 	return p, nil
 }
@@ -143,9 +168,18 @@ func planFromRelease(rel *GitHubRelease) (*updatePlan, error) {
 // releaseSums is a parsed SHA256SUMS: asset name -> hex SHA-256.
 type releaseSums map[string]string
 
+// releaseSignedText is what SHA256SUMS.sig signs: one line naming the
+// release's tag, then SHA256SUMS as it is (which names every file). build.sh
+// makes the same text.
+func releaseSignedText(tag string, sums []byte) []byte {
+	out := []byte("MeshRelay Server release " + tag + "\n")
+	return append(out, sums...)
+}
+
 // fetchReleaseSums downloads SHA256SUMS (and its signature when there is one
-// and a key is built in) and parses it.
-func fetchReleaseSums(sumsURL, sigURL string) (releaseSums, error) {
+// and a key is built in) and parses it. tag is the release being installed;
+// the signature must be for that tag.
+func fetchReleaseSums(sumsURL, sigURL, tag string) (releaseSums, error) {
 	if sumsURL == "" {
 		return nil, fmt.Errorf("no checksum file")
 	}
@@ -153,7 +187,7 @@ func fetchReleaseSums(sumsURL, sigURL string) (releaseSums, error) {
 	if err != nil {
 		return nil, fmt.Errorf("checksum file: %w", err)
 	}
-	if err := checkSumsSignature(body, sigURL); err != nil {
+	if err := checkSumsSignature(body, sigURL, tag); err != nil {
 		return nil, err
 	}
 	sums := releaseSums{}
@@ -169,20 +203,27 @@ func fetchReleaseSums(sumsURL, sigURL string) (releaseSums, error) {
 	return sums, nil
 }
 
-// checkSumsSignature verifies SHA256SUMS against SHA256SUMS.sig with the
-// built-in key (see the top of this file for when it is skipped).
-func checkSumsSignature(sums []byte, sigURL string) error {
+// checkSumsSignature verifies SHA256SUMS.sig over the release's tag and
+// SHA256SUMS with the built-in key (see the top of this file for when it is
+// skipped).
+func checkSumsSignature(sums []byte, sigURL, tag string) error {
 	if releaseSigningPublicKey == "" {
 		log.Printf("Update: SHA256SUMS signature not checked (no release signing key is built into this server)")
 		return nil
 	}
-	pub, err := base64.StdEncoding.DecodeString(releaseSigningPublicKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return fmt.Errorf("the built-in release signing key is not a valid Ed25519 public key")
+	// One key, or during a key change the new and the old one, separated by
+	// commas (docs/RELEASE_SIGNING.md): a signature by any of them counts.
+	var pubs []ed25519.PublicKey
+	for _, k := range strings.Split(releaseSigningPublicKey, ",") {
+		pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(k))
+		if err != nil || len(pub) != ed25519.PublicKeySize {
+			return fmt.Errorf("the built-in release signing key is not a valid Ed25519 public key")
+		}
+		pubs = append(pubs, ed25519.PublicKey(pub))
 	}
 	if sigURL == "" {
-		log.Printf("Update: the release has no SHA256SUMS.sig; signature not checked")
-		return nil
+		// A key is built in: every release must be signed.
+		return fmt.Errorf("the release has no SHA256SUMS.sig, and this server installs signed releases only")
 	}
 	raw, err := fetchSmall(sigURL, 4<<10)
 	if err != nil {
@@ -194,11 +235,20 @@ func checkSumsSignature(sums []byte, sigURL string) error {
 			return fmt.Errorf("SHA256SUMS.sig is not a signature")
 		}
 	}
-	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(ed25519.PublicKey(pub), sums, sig) {
-		return fmt.Errorf("SHA256SUMS signature does NOT match the release signing key: possible tampering")
+	if tag == "" {
+		return fmt.Errorf("the release has no version tag, so its signature cannot be checked")
 	}
-	log.Printf("Update: SHA256SUMS signature verified")
-	return nil
+	if len(sig) == ed25519.SignatureSize {
+		signed := releaseSignedText(tag, sums)
+		for _, pub := range pubs {
+			if ed25519.Verify(pub, signed, sig) {
+				log.Printf("Update: SHA256SUMS signature verified for release %s", tag)
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("SHA256SUMS.sig is not a signature of release %s by the release signing key: the files may be from another "+
+		"release (an older one offered under this version number) or tampered with", tag)
 }
 
 func fetchSmall(u string, max int64) ([]byte, error) {
@@ -248,13 +298,55 @@ func (sums releaseSums) verify(path string, names ...string) error {
 // verify the wrong program.
 func binaryNames(binaryName string) []string {
 	names := []string{binaryName}
-	if binaryName != "ptt-server-linux" && archBinaryAsset() == "ptt-server-linux" {
+	if !genericBinaryOK() {
+		return names
+	}
+	if binaryName != "ptt-server-linux" {
 		names = append(names, "ptt-server-linux")
 	}
 	if binaryName != "ptt-server" {
 		names = append(names, "ptt-server")
 	}
 	return names
+}
+
+// updateMachine is the machine the updater installs for: this one (tests
+// run on other machines than the servers they stand for).
+var updateMachine = struct{ goos, goarch string }{runtime.GOOS, runtime.GOARCH}
+
+// releaseBuildsFor: releases carry a server program for goos/goarch
+// (build.sh: ptt-server-linux, ptt-server-linux-arm64).
+func releaseBuildsFor(goos, goarch string) bool {
+	return goos == "linux" && (goarch == "amd64" || goarch == "arm64")
+}
+
+// genericBinaryOK: the generic program names of older releases may be used
+// (they were Linux x86-64 programs).
+func genericBinaryOK() bool {
+	return updateMachine.goos == "linux" && updateMachine.goarch == "amd64"
+}
+
+// checkProgramForThisMachine refuses a downloaded program that is not a
+// Linux program for this machine's processor: installed, it could not run,
+// and the service would not come back after the restart.
+func checkProgramForThisMachine(path string) error {
+	return checkProgramFor(path, updateMachine.goos, updateMachine.goarch)
+}
+
+func checkProgramFor(path, goos, goarch string) error {
+	want := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[goarch]
+	if goos != "linux" || want == elf.EM_NONE {
+		return fmt.Errorf("this machine (%s/%s) has no release program", goos, goarch)
+	}
+	f, err := elf.Open(path)
+	if err != nil {
+		return fmt.Errorf("the downloaded program is not a Linux program (%v); this machine is %s/%s", err, goos, goarch)
+	}
+	defer f.Close()
+	if f.Machine != want || f.Class != elf.ELFCLASS64 {
+		return fmt.Errorf("the downloaded program is for another processor (%s), and this machine is %s/%s: it could not run here", f.Machine, goos, goarch)
+	}
+	return nil
 }
 
 // compareVersions compares release versions ("v4.14.0", "4.10.0-rc1"):
@@ -385,4 +477,39 @@ func extractTarGz(r io.Reader, destDir string) error {
 			f.Close()
 		}
 	}
+}
+
+// pruneUpdateBackups keeps the newest keep update backups (folders named
+// by time, 20060102-150405) in dir and deletes the older ones: each holds a
+// whole binary and web/ copy, and they used to pile up for ever. Anything
+// else in the folder (other names, links) is left alone.
+func pruneUpdateBackups(dir string, keep int) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var stamps []string
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if _, err := time.Parse("20060102-150405", e.Name()); err == nil {
+			stamps = append(stamps, e.Name())
+		}
+	}
+	sort.Strings(stamps)
+	var gone []string
+	for len(stamps) > keep {
+		p := filepath.Join(dir, stamps[0])
+		stamps = stamps[1:]
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("Update: could not delete the old backup %s: %v", p, err)
+			continue
+		}
+		gone = append(gone, p)
+	}
+	if len(gone) > 0 {
+		log.Printf("Update: deleted %d old backup(s), keeping the newest %d in %s", len(gone), keep, dir)
+	}
+	return gone
 }

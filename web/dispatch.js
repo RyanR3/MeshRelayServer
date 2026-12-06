@@ -237,6 +237,7 @@ function connectDispatchWS() {
         else if (msg.type === 'direct') onDirectAnswer(msg);
         else if (msg.type === 'direct_end') onDirectEnd(msg);
         else if (msg.type === 'direct_unplayable') onDirectUnplayable(msg);
+        else if (msg.type === 'refused') onRefused(msg);
     };
 }
 
@@ -628,13 +629,13 @@ function renderUnits() {
             <div class="unit-avatar tak-avatar" style="background:${takTeamColor(t.group)}">${escHtml(t.callsign.charAt(0).toUpperCase())}</div>
             <div style="min-width:0"><div class="unit-name">${escHtml(t.callsign)} <span class="tak-tag">TAK</span></div>
                 <div class="unit-meta">${escHtml([t.group, t.role].filter(Boolean).join(' · ') || 'TAK user')}${t.source === 'master' ? ' · master TAK server' : ''}${!currentAgency ? ' · ' + escHtml(agencyName(t.agency)) : ''}</div></div>
-            <div class="unit-right">${t.battery ? `<span class="${t.battery <= 20 ? 'batt-low' : ''}">${t.battery}%</span> · ` : ''}${ago(Date.parse(t.at))}</div>
+            <div class="unit-right">${t.battery ? `<span class="${t.battery <= 20 ? 'batt-low' : ''}">${escHtml(String(t.battery))}%</span> · ` : ''}${ago(Date.parse(t.at))}</div>
         </div>`).join('') : '';
     document.getElementById('units-tab-count').textContent = units.length + takUnits.length;
     if (!rows.length && !tak.length) { list.innerHTML = '<div class="empty-small">No units online</div>'; return; }
     list.innerHTML = (rows.length && tak.length ? '<div class="units-section">MeshRelay</div>' : '') + rows.map(u => {
         const loc = u.location;
-        const batt = loc && loc.battery !== undefined ? `<span class="${loc.battery <= 20 ? 'batt-low' : ''}">${loc.battery}%</span> · ` : '';
+        const batt = loc && loc.battery !== undefined ? `<span class="${loc.battery <= 20 ? 'batt-low' : ''}">${escHtml(String(loc.battery))}%</span> · ` : '';
         const right = loc ? `${batt}${ago(Date.parse(loc.at))}` : '<span class="nofix">no position</span>';
         const signedIn = u.account && u.account !== u.username ? ` · ${escHtml(u.account)}` : '';
         const st = u.status ? `<span class="status-pill"><i style="background:${statusColor(u.status.code)}"></i>${escHtml(u.status.name)}</span> ` : '';
@@ -783,7 +784,7 @@ function unitPopup(key) {
         u.account && u.account !== u.username ? `Signed in as ${escHtml(u.account)}` : '',
         l.at ? `Position ${ago(Date.parse(l.at))}${l.acc ? ` · ±${Math.round(l.acc)} m` : ''}` : '',
         l.speed ? `Moving ${Math.round(l.speed * 2.237)} mph, heading ${Math.round(l.heading || 0)}°` : '',
-        l.battery !== undefined ? `Battery ${l.battery}%` : '',
+        l.battery !== undefined ? `Battery ${escHtml(String(l.battery))}%` : '',
         l.lat ? `${l.lat.toFixed(5)}, ${l.lon.toFixed(5)}` : '',
     ].filter(Boolean).map(r => `<div class="popup-row">${r}</div>`).join('');
     const a = escAttr(u.agency_id), ch = u.channel, un = escAttr(u.username);
@@ -1607,6 +1608,14 @@ function renderDirectFrom() {
         + (replying ? '' : `<button class="mini-btn direct-btn" onclick="talkToUnit('${escAttr(directFrom.agency)}', '${escAttr(directFrom.user)}')">Reply</button>`);
 }
 
+// The server refused a console action (too many in a short time): say what
+// was not done, and for a text message which one, so it can be sent again.
+function onRefused(msg) {
+    let text = msg.reason || 'An action was not done; try again.';
+    if (msg.command === 'message' && msg.text) text += ` (message: "${msg.text}")`;
+    showTxNotice(text);
+}
+
 let txNoticeTimer = null;
 function showTxNotice(text) {
     const el = document.getElementById('tx-notice');
@@ -1918,7 +1927,7 @@ function renderMessages() {
             ? (m.tak_uid
                 ? `<b onclick="messageTak('${escAttr(m.agency)}', '${escAttr(m.tak_uid)}', '${escAttr(m.from)}', '${escAttr(m.tak_source || '')}')">${escHtml(m.from)}</b> <span class="tak-tag">TAK</span>${m.tak_source === 'master' ? ' (master)' : ''} → Dispatch`
                 : `<b onclick="messageUnit('${escAttr(m.agency)}', '${escAttr(m.from)}')">${escHtml(m.from)}</b> → Dispatch`)
-            : `${escHtml(m.from)} → <b>${escHtml(m.to)}</b>${m.queued ? ` · ${m.queued} offline (will deliver)` : ''}${!m.sent && !m.queued ? (m.tak_uid ? ` · not delivered${m.not_sent ? ' (' + escHtml(m.not_sent) + ')' : ''}` : ' · nobody reached') : ''}`;
+            : `${escHtml(m.from)} → <b>${escHtml(m.to)}</b>${m.queued ? ` · ${m.queued} offline (will deliver)` : ''}${m.not_queued && (m.sent || m.queued) ? ` · ${m.not_queued} offline not delivered (${escHtml(m.not_sent || '')})` : ''}${!m.sent && !m.queued ? ((m.tak_uid || m.not_sent) ? ` · not delivered${m.not_sent ? ' (' + escHtml(m.not_sent) + ')' : ''}` : ' · nobody reached') : ''}`;
         const unreadCls = m.dir === 'in' && !m.read && !m.readSent ? ' unread' : '';
         return `<div class="msg ${m.dir}${unreadCls}"><div class="msg-meta">${who} · ${fmtTime(m.at)}</div>${escHtml(m.text)}</div>`;
     }).join('');

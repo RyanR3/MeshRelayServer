@@ -47,7 +47,7 @@ func main() {
 	// so don't prefix another one — that printed "vv3.3.0".
 	log.Printf("=== MeshRelay Server %s Starting ===", Version)
 	log.Printf("PTT Port: %d", config.PTTPort)
-	log.Printf("Web GUI: http://localhost:%d", config.WebPort)
+	log.Printf("Web GUI: http://%s", webShownAddr(config.WebBind, config.WebPort))
 	log.Printf("Max Clients: %d", config.MaxClients)
 	log.Printf("Max Channels: %d", config.MaxChannels)
 
@@ -56,6 +56,9 @@ func main() {
 	if oc := oidcConfigFromEnv(); oc != nil {
 		server.oidc = newOIDCProvider(oc)
 		log.Printf("SSO: dashboard sign-in through %s (groups %s-*)", oc.Issuer, oc.GroupPrefix)
+		if len(oc.SuperAdminGroups) > 0 {
+			log.Printf("SSO: members of these groups are also super admins: %q", oc.SuperAdminGroups)
+		}
 	}
 
 	// Start PTT UDP server

@@ -162,7 +162,11 @@ func (s *Server) SetUserExternalID(agencyID, username, source, id, by string) er
 	if u.ExternalSource == source && u.ExternalID == id {
 		return nil
 	}
-	u.ExternalSource, u.ExternalID = source, id
+	// A new or cleared link ends the directory sync's ownership (the
+	// account is managed here from now on), in the same save; it is never
+	// given by this route (only the sync, a hand-over or a super admin's
+	// import set the mark).
+	u.ExternalSource, u.ExternalID, u.DirectoryManaged = source, id, false
 	if err := s.saveUsers(); err != nil {
 		return err
 	}
@@ -752,6 +756,12 @@ type disableRequest struct {
 	callerName         string
 	callerAgency       string
 	callerSuper        bool
+	// syncExt: set by the directory sync (directory_sync.go), the external
+	// ID the account must still have; syncRec its record there. Without it
+	// (an admin's request), an enable is refused while the account is
+	// disabled by the sync (the directory decides).
+	syncExt string
+	syncRec *dirUserRec
 }
 
 var (
@@ -834,6 +844,9 @@ func (s *Server) SetAccountDisabled(req disableRequest, disable bool, reason str
 	now := time.Now()
 	s.mu.Lock()
 	u, a, err := s.checkDisableAllowedLocked(req, disable)
+	if err == nil {
+		err = s.dirSyncDisableRefusalLocked(req, u, disable)
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return res, err

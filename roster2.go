@@ -638,12 +638,12 @@ func (s *Server) roster2RefreshLinked(agencyID string) {
 // that state is not published yet (a change inside the delta window), the
 // next publish brings this client on with a delta from it. Call WITHOUT s.mu
 // held.
-func (s *Server) roster2SendFull(c *Client) {
+func (s *Server) roster2SendFull(c *Client) int {
 	s.mu.RLock()
 	agencyID, addr := c.AgencyID, c.Addr
 	s.mu.RUnlock()
 	if agencyID == "" || addr == nil {
-		return
+		return 0
 	}
 	v := s.r2ViewFor(agencyID)
 	v.mu.Lock()
@@ -664,8 +664,10 @@ func (s *Server) roster2SendFull(c *Client) {
 		}
 	}
 	gen := v.gen
+	sent := 0
 	for _, p := range pages {
 		s.sendPacket(p, addr)
+		sent += len(p)
 	}
 	// The client's generation is set before v.mu is released, so the next
 	// publish sees it.
@@ -675,6 +677,7 @@ func (s *Server) roster2SendFull(c *Client) {
 	c.r2.lastDigest = c.r2.lastFull // a FULL says all a digest would
 	s.mu.Unlock()
 	v.mu.Unlock()
+	return sent
 }
 
 // handleRoster2Request answers a 0x48: the FULL at once, or at the end of the
@@ -702,7 +705,21 @@ func (s *Server) handleRoster2Request(req *Roster2Request, addr *net.UDPAddr) {
 		s.mu.Unlock()
 		return
 	}
+	// The account's budget for requested FULLs (large_replies.go).
+	account := c.Account
+	if account == "" {
+		account = userKey(c.AgencyID, c.Username)
+	}
+	// Its session's and its account's budgets (large_replies.go): past
+	// them the FULL waits until they have refilled, as within the 5 s
+	// window below.
+	session := addr.String()
 	wait := roster2RequestWindow - time.Since(c.r2.lastFull)
+	if bw := s.largeReplies.wait(session, account, time.Now()); bw > 0 && bw > wait {
+		wait = bw
+		s.logEvery("r2req#"+account, "Roster request from %q [%s] at %s delayed %v: the phone's or its account's budget for large replies is spent",
+			c.Username, c.AgencyID, addr, bw.Round(time.Second))
+	}
 	if wait > 0 {
 		if !c.r2.reqPending {
 			c.r2.reqPending = true
@@ -712,7 +729,7 @@ func (s *Server) handleRoster2Request(req *Roster2Request, addr *net.UDPAddr) {
 				live := c.Roster2 && s.clients[userKey(c.AgencyID, c.Username)] == c
 				s.mu.Unlock()
 				if live {
-					s.roster2SendFull(c)
+					s.largeReplies.charge(session, account, s.roster2SendFull(c), time.Now())
 				}
 			})
 		}
@@ -721,7 +738,7 @@ func (s *Server) handleRoster2Request(req *Roster2Request, addr *net.UDPAddr) {
 	}
 	c.r2.lastFull = time.Now() // claimed now: a second request right behind waits
 	s.mu.Unlock()
-	s.roster2SendFull(c)
+	s.largeReplies.charge(session, account, s.roster2SendFull(c), time.Now())
 }
 
 // roster2Digests is the safety net, from the 10 s tick: a DIGEST every
@@ -844,7 +861,12 @@ const secOverhead = 9 + 16
 // longest prefix that one datagram carries once sealed. truncated reports a
 // cut.
 func oldRosterPacket(names []string) (pkt []byte, truncated bool) {
-	limit := maxDatagramPayload - secOverhead
+	return oldRosterPacketFor(names, maxDatagramPayload)
+}
+
+// oldRosterPacketFor is oldRosterPacket for a datagram payload of maxPayload.
+func oldRosterPacketFor(names []string, maxPayload int) (pkt []byte, truncated bool) {
+	limit := maxPayload - secOverhead
 	size := 3
 	n := 0
 	for _, name := range names {

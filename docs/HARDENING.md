@@ -28,7 +28,9 @@ Paths below assume the install folder `/opt/MeshRelayServer`; use yours.
 - The checkout belongs to the user who cloned it; the service only writes its
   own files (see the top of `install.sh`).
 - If you do not use the dashboard's built-in updater, remove
-  `/etc/sudoers.d/ptt-server` and update with `git pull && sudo ./install.sh`.
+  `/etc/sudoers.d/ptt-server` and update with `git pull && sudo ./install.sh`
+  (`install.sh` writes that file at the first install only, so it stays
+  removed).
 
 ## 2. systemd sandbox
 
@@ -78,12 +80,15 @@ table inet meshrelay {
   set admin_nets { type ipv4_addr; flags interval; elements = { 192.0.2.0/24 } }
   chain input {
     type filter hook input priority 0; policy drop;
-    ct state established,related accept
     iif lo accept
-    tcp dport 22 ip saddr @admin_nets accept
-    tcp dport { 443, 8080 } ip saddr @admin_nets accept
+    # Before the "established" rule: a phone's UDP flow counts as
+    # established after its first reply, so a limit placed after that rule
+    # would only see new flows.
     udp dport 5000 meter mr_src { ip saddr limit rate 400/second burst 800 packets } accept
     udp dport 5000 drop
+    ct state established,related accept
+    tcp dport 22 ip saddr @admin_nets accept
+    tcp dport { 443, 8080 } ip saddr @admin_nets accept
     icmp type echo-request limit rate 5/second accept
     ip6 nexthdr icmpv6 accept
   }
@@ -105,7 +110,11 @@ sudo ufw allow from 203.0.113.7 to any port 8080 proto tcp
 and to remove an older, wider rule: `sudo ufw delete allow 8080/tcp`.
 
 UFW has no per-source packet limit of its own; add one in
-`/etc/ufw/before.rules`, before the `COMMIT` line of the `*filter` table:
+`/etc/ufw/before.rules`, in the `*filter` table **before** the line
+`-A ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`
+(right after the `# End required lines` comment). Placed after it, as a line
+added before `COMMIT` would be, it limits new flows only: a phone's UDP flow
+counts as established after its first reply.
 
 ```
 -A ufw-before-input -p udp --dport 5000 -m hashlimit --hashlimit-mode srcip --hashlimit-name meshrelay --hashlimit-above 400/second --hashlimit-burst 800 -j DROP
@@ -124,7 +133,15 @@ then `sudo ufw reload`.
   and `"trusted_proxies": ["<the proxy's exact address>"]`.
 - Change the first admin password at once (the server forces it). The
   one-time password is in `initial_admin_password.txt`, readable by the
-  service user only, and deleted at the first sign-in; it is never logged.
+  service user only, and deleted once the first sign-in has replaced it; it
+  is never logged.
+- Give at least two people their own super admin login. A dashboard login
+  locked after wrong passwords can be cleared by a super admin in Users
+  ("Clear sign-in lock"), but the built-in `admin` account is not listed
+  there; with a single super admin, a locked `admin` means waiting
+  15 minutes, a browser that signed in to it before, or a restart (a
+  restart clears every sign-in lock; see README, "Wrong passwords and the
+  log").
 - Settings changed from the dashboard or API are limited to run-time ones
   (README, `POST /api/config`); paths, ports and TLS stay in `config.json`.
 
@@ -137,12 +154,18 @@ then `sudo ufw reload`.
 
 ## 6. TAK link
 
-The server checks the TAK server's certificate on every connection and
-refuses a changed one that is not a CA-signed server certificate until an
-admin trusts it (README, "How the TAK server is recognised"). Still prefer a
-private network or VPN between the two servers, and look at Settings > TAK
-Server after the first connection: it shows the key fingerprint that was
-recorded.
+The server checks the TAK server's certificate on every connection, refuses
+a TAK user's client certificate outright, and refuses a changed one that is
+not a CA-signed server certificate until an admin trusts it (README, "How the
+TAK server is recognised"). Set `"tak_strict_server_cert": true` when your
+TAK server's certificate names the address you configured: then only such a
+certificate is accepted on the CA, at the first connection too, and anything
+else must be the recorded key or be trusted by an admin (no trust on first
+use). Each time a link's recorded key is created or moves, super admins see a
+notice with the certificate's subject and fingerprint ("This was not me"
+clears it and turns the link off). Still prefer a private network or VPN
+between the two servers, and look at Settings > TAK Server after the first
+connection: it shows the key fingerprint that was recorded.
 
 ## 7. Files and backups
 
@@ -155,14 +178,26 @@ recorded.
   `tak_connections.json`, `tak_master.json`, `tls/`, `recordings/` and
   transcripts.
 - `users.json.before-verifiers-*` and `web_admins.json.before-verifiers-*`
-  (made once when upgrading to verifiers) and any `users.json` or `.mrusers`
-  file from an older server hold the old-format values, which DO sign in as
-  each account: delete them once phones sign in on the upgraded server.
+  (made once when upgrading to verifiers), `*.before-import-*` backups made by
+  an import on v4.14.0 or older, and any `users.json` or `.mrusers` file from an
+  older server hold the old-format values, which DO sign in as each account:
+  delete them once phones sign in on the upgraded server. The dashboard notice
+  has a delete button for the server's own copies (the upgrade's are deleted
+  by itself after `old_credential_files_delete_days`, default 14) and names
+  other files in the data folder that hold such values (`users.json.bak`,
+  renamed copies, sub-folders) for you to delete. Copies outside the data
+  folder (backups) are yours to find.
+- `users.json` together with `server_identity.key` is as good as every
+  account's password to someone who can also get between a phone and the
+  server. Back them up together, encrypted, and restore them together before
+  the first start (a restore without the key leaves phone sign-in off until the
+  key is back; the dashboard and the log say so).
 - Back up off the server, encrypted (for example `age` or `gpg`), with a
   retention limit. Do not leave old copies (`backup-*`, `*.bak*`) readable on
   the server.
-- Clean up now and then: old binaries in `backups/`, `*.bak*` files and
-  leftover `.*.tmp-*` files from interrupted saves.
+- Clean up now and then: `*.bak*` files, `*.damaged-*` copies you no longer
+  need, and leftover `.*.tmp-*` files from interrupted saves. The updater keeps
+  only the newest five program backups in `backups/`.
 
 ## 8. Logs
 
@@ -180,7 +215,10 @@ recorded.
 - Watch the release feed and update within days for security releases.
 - The dashboard updater installs only the newest release, checks every file
   against its `SHA256SUMS`, and refuses an older version unless you confirm a
-  downgrade (`confirm_downgrade` on `POST /api/update/apply`).
+  downgrade (`confirm_downgrade` on `POST /api/update/apply`). Until a release
+  signing key is built in (`docs/RELEASE_SIGNING.md`) the update dialog says
+  the release is checked by checksum only; once one is, unsigned releases are
+  refused.
 - To check a release yourself, rebuild it from the tag with the Go version in
   `go.mod` and compare SHA-256 values: `build.sh` builds reproducibly
   (`-trimpath`, `-buildvcs=false`, `CGO_ENABLED=0` for Linux). See also

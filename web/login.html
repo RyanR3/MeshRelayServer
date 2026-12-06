@@ -193,10 +193,16 @@
 
         // If already logged in, redirect to appropriate page based on role
         fetch('/api/session', { credentials: 'same-origin' })
-        .then(r => r.ok ? r.json() : null)
+        .then(r => r.json().catch(() => null))
         .then(data => {
             if (data && data.status === 'ok') {
                 window.location.href = afterLogin(data.role);
+            } else if (data && data.ended) {
+                // Why this browser was signed out (e.g. the account signed in
+                // on too many browsers).
+                const errorEl = document.getElementById('error');
+                errorEl.textContent = data.ended;  // textContent: never HTML
+                errorEl.style.display = 'block';
             }
         })
         .catch(() => {});

@@ -44,8 +44,19 @@ const (
 	messageHistoryLen = 300
 	pendingPerUnit    = 20
 	pendingMessageTTL = 24 * time.Hour
-	// pendingUnitsMax: offline units with waiting messages, server-wide.
-	pendingUnitsMax = 5000
+	// pendingUnitsMax: offline units with waiting messages, and
+	// pendingMsgsMax: waiting messages, server-wide (a memory bound; each
+	// agency and console account also has its share, dispatch_limits.go).
+	pendingUnitsMax = 10000
+	pendingMsgsMax  = 20000
+	// Of those, pendingMsgsReserve messages and pendingUnitsReserve units
+	// are kept for agencies with fewer than pendingMsgsFloor messages and
+	// pendingUnitsFloor units waiting: every agency is guaranteed at least
+	// that much, however full one large agency made the table.
+	pendingMsgsReserve  = 5000
+	pendingUnitsReserve = 2500
+	pendingMsgsFloor    = 250
+	pendingUnitsFloor   = 50
 )
 
 var unitStatusNames = map[uint8]string{
@@ -124,7 +135,10 @@ type dispatchMsg struct {
 	TakSource string `json:"tak_source,omitempty"`
 	Sent      int    `json:"sent,omitempty"`   // units it reached now
 	Queued    int    `json:"queued,omitempty"` // offline units it will reach on join
-	// NotSent: why a message to a TAK user did not go out ("" when it did).
+	// NotQueued: offline units it could not wait for (NotSent says why).
+	NotQueued int `json:"not_queued,omitempty"`
+	// NotSent: why a message to a TAK user did not go out, or why it could
+	// not wait for an offline unit ("" when it did).
 	NotSent string `json:"not_sent,omitempty"`
 	// unlisted: the TAK user was not in the connection's unit list (log only).
 	unlisted bool
@@ -133,6 +147,7 @@ type dispatchMsg struct {
 type pendingMsg struct {
 	data []byte
 	at   time.Time
+	from string // the console account that sent it (its share, dispatch_limits.go)
 }
 
 type dispatchOps struct {
@@ -177,10 +192,22 @@ func (s *Server) setUnitStatus(agency, user string, code uint8, note, by string)
 		note = note[:200]
 	}
 	o := s.ops()
+	k := userKey(agency, user)
 	o.mu.Lock()
-	o.status[userKey(agency, user)] = &unitStatus{Code: code, Note: note, At: time.Now(), SetBy: by}
+	prev := o.status[k]
+	if prev == nil && len(o.status) >= unitStatusMax {
+		o.mu.Unlock()
+		s.logEvery("ustatusfull#"+agency, "Unit status of %q [%s] not kept: %d units already have one", clipUTF8(user, 64), agency, unitStatusMax)
+		return
+	}
+	o.status[k] = &unitStatus{Code: code, Note: note, At: time.Now(), SetBy: by}
 	o.mu.Unlock()
-	log.Printf("Unit status: %q [%s] -> %q (by %q)", user, agency, unitStatusNames[code], nonEmpty(by, "unit"))
+	// Logged when the status changes, not for every repeat of it, and at
+	// most once every 10 s per unit with a count (log_limit.go): a phone
+	// switching between two codes wrote a line per packet.
+	if prev == nil || prev.Code != code {
+		s.logEvery("ustatus#"+k, "Unit status: %q [%s] -> %q (by %q)", clipUTF8(user, 64), agency, unitStatusNames[code], clipUTF8(nonEmpty(by, "unit"), 64))
+	}
 	s.sendToConsoles(agency, map[string]interface{}{
 		"type": "status", "agency": agency, "user": user, "code": code,
 		"name": unitStatusNames[code], "note": note, "by": by, "at": time.Now().Format(time.RFC3339),
@@ -210,14 +237,23 @@ func (s *Server) consoleSetStatus(console *Client, agency, user string, code uin
 	if console.AgencyID != "" && console.AgencyID != agency {
 		return
 	}
-	s.setUnitStatus(agency, user, code, "", console.Username)
+	if _, ok := unitStatusNames[code]; !ok {
+		return
+	}
+	// Only a unit that exists: a status for an invented name grew a table
+	// and the log without bound (retest R-C1).
 	s.mu.RLock()
+	known := s.consoleUnitKnownLocked(agency, user)
 	c := s.clients[userKey(agency, user)]
 	var addr *net.UDPAddr
-	if c != nil {
+	if c != nil && !isConsoleAddr(c.Addr) {
 		addr = c.Addr
 	}
 	s.mu.RUnlock()
+	if !known {
+		return
+	}
+	s.setUnitStatus(agency, user, code, "", console.Username)
 	if addr != nil {
 		s.sendPacket(buildUnitStatus(code, "Set by dispatch"), addr)
 	}
@@ -248,12 +284,20 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 	var rcpts []rcpt
 	var agency, label string
 	viaTak := false // the unit's client takes no texts: its TAK unit does
+	unknownUnit := false
 
 	s.mu.RLock()
 	allowed := func(a string) bool { return console.AgencyID == "" || console.AgencyID == a }
 	switch {
 	case unit != nil && allowed(unit.Agency):
-		agency, label = unit.Agency, unit.User
+		agency, label = unit.Agency, clipUTF8(unit.User, 64)
+		if !s.consoleUnitKnownLocked(unit.Agency, unit.User) {
+			// Not a unit of the agency: nothing is sent or kept for it
+			// (invented names filled the waiting table, retest R-C2), and
+			// the console is told.
+			unknownUnit = true
+			break
+		}
 		k := userKey(unit.Agency, unit.User)
 		var addr *net.UDPAddr
 		if c := s.clients[k]; c != nil {
@@ -281,8 +325,22 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 			}
 		}
 	}
+	// Only a real agency gets a message history: a super admin's console
+	// (no agency of its own) could name any agency and grow a history for
+	// each invented name (retest S-C12). The console only offers real ones.
+	_, realAgency := s.agencies[agency]
+	realAgency = realAgency || len(rcpts) > 0 // a unit of it is connected or has an account
 	s.mu.RUnlock()
 	if agency == "" {
+		return
+	}
+	if !realAgency {
+		s.logEvery("dmsg#noagency#"+console.Username, "Dispatch message from %q to an agency that does not exist (%d characters) not kept", console.Username, len(agency))
+		return
+	}
+	if unknownUnit {
+		s.recordMessage(dispatchMsg{At: now.UnixMilli(), Agency: agency, Dir: "out", From: console.Username,
+			To: label, Text: text, NotSent: "no such unit in this agency"})
 		return
 	}
 	if viaTak {
@@ -299,7 +357,9 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 	}
 
 	data := buildDispatchMessage("Dispatch ("+console.Username+")", text, now)
-	sent, queued := 0, 0
+	sent, queued, refused := 0, 0, 0
+	notQueued := ""
+	from := userKey(console.AgencyID, console.Username)
 	o := s.ops()
 	for _, r := range rcpts {
 		if r.addr != nil {
@@ -308,25 +368,111 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 			continue
 		}
 		o.mu.Lock()
-		if _, has := o.pending[r.key]; !has && len(o.pending) >= pendingUnitsMax {
-			o.prunePendingLocked(now)
-			if len(o.pending) >= pendingUnitsMax {
-				// Full of live queues (a console typing to invented unit
-				// names): this message is not queued.
-				o.mu.Unlock()
-				continue
+		why := o.pendingRefusalLocked(r.key, agency, from, now)
+		if why == "" {
+			// Never past pendingPerUnit: a full queue refuses the new
+			// message with the reason (pendingRefusalLocked) instead of
+			// dropping its oldest, which the console already showed as
+			// waiting (retest S-C11).
+			o.pending[r.key] = append(o.pending[r.key], pendingMsg{data, now, from})
+			queued++
+		} else {
+			notQueued = why
+			refused++
+		}
+		o.mu.Unlock()
+	}
+	// A message that could not wait for an offline unit is never dropped
+	// silently: the console shows why it was not delivered.
+	s.recordMessage(dispatchMsg{At: now.UnixMilli(), Agency: agency, Dir: "out", From: console.Username,
+		To: label, Text: text, Sent: sent, Queued: queued, NotQueued: refused, NotSent: notQueued})
+}
+
+// pendingRefusalLocked: why a message for the offline unit key (of agency,
+// from the console account from) cannot wait, or "" if it can. Caller holds
+// o.mu.
+//
+// Bounds, each refusal with its reason on the console:
+//   - pendingPerUnit messages per unit (the unit's expired ones are dropped
+//     first; a full queue refuses the new message, it never drops an older
+//     one the console showed as waiting);
+//   - pendingPerAccount per console account and pendingUnitsPerAgency units
+//     per agency (dispatch_limits.go);
+//   - the server-wide pendingMsgsMax / pendingUnitsMax, of which
+//     pendingMsgsReserve / pendingUnitsReserve are kept for agencies still
+//     under their guaranteed pendingMsgsFloor / pendingUnitsFloor, so one
+//     large agency cannot crowd every other out (retest S-C5).
+func (o *dispatchOps) pendingRefusalLocked(key, agency, from string, now time.Time) string {
+	if q := o.pending[key]; len(q) > 0 {
+		live := q[:0]
+		for _, m := range q {
+			if now.Sub(m.at) < pendingMessageTTL {
+				live = append(live, m)
 			}
 		}
-		q := append(o.pending[r.key], pendingMsg{data, now})
-		if len(q) > pendingPerUnit {
-			q = q[len(q)-pendingPerUnit:]
+		if len(live) == 0 {
+			delete(o.pending, key)
+		} else {
+			o.pending[key] = live
 		}
-		o.pending[r.key] = q
-		o.mu.Unlock()
-		queued++
 	}
-	s.recordMessage(dispatchMsg{At: now.UnixMilli(), Agency: agency, Dir: "out", From: console.Username,
-		To: label, Text: text, Sent: sent, Queued: queued})
+	fromCount, agencyUnits, agencyMsgs, total := 0, 0, 0, 0
+	prefix := agency + ":"
+	count := func() {
+		fromCount, agencyUnits, agencyMsgs, total = 0, 0, 0, 0
+		for k, q := range o.pending {
+			mine := strings.HasPrefix(k, prefix)
+			if mine {
+				agencyUnits++
+				agencyMsgs += len(q)
+			}
+			total += len(q)
+			for _, m := range q {
+				if m.from == from {
+					fromCount++
+				}
+			}
+		}
+	}
+	count()
+	_, has := o.pending[key]
+	// The server-wide room this agency may use: all of it while under its
+	// floor, all but the reserve above it.
+	msgRoom, unitRoom := pendingMsgsMax, pendingUnitsMax
+	limits := func() {
+		msgRoom, unitRoom = pendingMsgsMax, pendingUnitsMax
+		if agencyMsgs >= pendingMsgsFloor {
+			msgRoom = pendingMsgsMax - pendingMsgsReserve
+		}
+		if agencyUnits >= pendingUnitsFloor {
+			unitRoom = pendingUnitsMax - pendingUnitsReserve
+		}
+	}
+	limits()
+	full := func() bool {
+		return fromCount >= pendingPerAccount || total >= msgRoom ||
+			(!has && (agencyUnits >= pendingUnitsPerAgency || len(o.pending) >= unitRoom))
+	}
+	if full() {
+		o.prunePendingLocked(now)
+		_, has = o.pending[key]
+		count()
+		limits()
+	}
+	switch {
+	case len(o.pending[key]) >= pendingPerUnit:
+		return fmt.Sprintf("the unit is offline and already has %d messages waiting; it gets them when it signs in", pendingPerUnit)
+	case fromCount >= pendingPerAccount:
+		return fmt.Sprintf("the unit is offline and this console already has %d messages waiting", pendingPerAccount)
+	case !has && agencyUnits >= pendingUnitsPerAgency:
+		return fmt.Sprintf("the unit is offline and %d units of this agency already have messages waiting", pendingUnitsPerAgency)
+	case total >= msgRoom || (!has && len(o.pending) >= unitRoom):
+		if msgRoom < pendingMsgsMax && total < pendingMsgsMax || unitRoom < pendingUnitsMax && len(o.pending) < pendingUnitsMax {
+			return fmt.Sprintf("the unit is offline and this agency already has %d messages for %d offline units waiting; the rest of the server's table is kept for other agencies", agencyMsgs, agencyUnits)
+		}
+		return "the unit is offline and the server's table of waiting messages is full"
+	}
+	return ""
 }
 
 // handleDispatchMessage: a unit replied to dispatch.
@@ -426,11 +572,11 @@ func (s *Server) recordMessage(m dispatchMsg) {
 		if m.unlisted {
 			why += ", TAK user not listed"
 		}
-		log.Printf("Dispatch message %s [%s] %q -> %q (%d chars) NOT sent: %s", m.Dir, m.Agency, m.From, m.To, len(m.Text), why)
+		s.logEvery("dmsg#"+m.Agency+"#"+m.From, "Dispatch message %s [%s] %q -> %q (%d chars) NOT sent: %s", m.Dir, m.Agency, m.From, m.To, len(m.Text), why)
 	case m.unlisted:
-		log.Printf("Dispatch message %s [%s] %q -> %q (%d chars) sent to a TAK user not listed", m.Dir, m.Agency, m.From, m.To, len(m.Text))
+		s.logEvery("dmsg#"+m.Agency+"#"+m.From, "Dispatch message %s [%s] %q -> %q (%d chars) sent to a TAK user not listed", m.Dir, m.Agency, m.From, m.To, len(m.Text))
 	default:
-		log.Printf("Dispatch message %s [%s] %q -> %q (%d chars)", m.Dir, m.Agency, m.From, m.To, len(m.Text))
+		s.logEvery("dmsg#"+m.Agency+"#"+m.From, "Dispatch message %s [%s] %q -> %q (%d chars)", m.Dir, m.Agency, m.From, m.To, len(m.Text))
 	}
 	msg := map[string]interface{}{"type": "message"}
 	b, _ := json.Marshal(m)

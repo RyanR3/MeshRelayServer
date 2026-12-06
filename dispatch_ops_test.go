@@ -128,7 +128,8 @@ func TestDispatchMessagesBothWaysAndOffline(t *testing.T) {
 		t.Fatalf("history has %d", len(h))
 	}
 
-	// Offline unit: queued, delivered on join.
+	// Offline unit (an account of the agency): queued, delivered on join.
+	s.users = map[string]*UserAccount{userKey("ag", "bob"): {Username: "bob", AgencyID: "ag", Role: "user"}}
 	s.consoleSendMessage(console, "Call me", &messageTarget{Agency: "ag", User: "bob"}, "", "")
 	bobAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 45000}
 	var bobGot []byte

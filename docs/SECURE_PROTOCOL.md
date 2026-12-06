@@ -118,8 +118,11 @@ first contact. `message` is `Authenticated[|domain=<d>][|devkey=<64 hex>]`.
 token; it is the credential from then on.
 
 The server keeps no state before step 3. If step 4 is lost, the client
-repeats step 3 unchanged and gets the same step 4 again. A hello is good
-for 10 to 20 seconds.
+repeats step 3 unchanged and gets the same step 4 again, while the session
+it made lives. A step 3 is never accepted twice: once its session was
+replaced by another sign-in at that address or has ended, the same step 3
+gets no answer for as long as it could still verify. A hello is good for 10
+to 20 seconds.
 
 ## Session
 
@@ -161,27 +164,100 @@ Rules:
 ## Session moves
 
 A phone that changes network keeps its session: the first valid packet from
-the new address moves it. The server moves it only when:
+the new address moves it, and replies go there at once. The server moves it
+only when:
 
 - the packet's counter is above every counter received before (a packet
   that was held back on the path and sent later from another address does
   not move the session; it is dropped);
 - nobody else is signed in at the new address (another secure session);
-  the packet is dropped and the phone signs in again after its liveness
-  watchdog fires;
-- the session has moves left: 6 at once, then one more per 10 seconds. A
-  refused move drops the packet; the phone's next heartbeat tries again.
+- the session has moves left: 6 at once, then one more per 10 seconds.
+
+When a move is refused the packet is still handled (it is the phone's own),
+and answered at the address the session is at.
+
+The address a session signed in from is its **home**: the phone proved it
+receives there by answering the hello reply. A move back home, or back to
+the address the session was at just before, is always allowed and gives
+back the move spent on leaving (30 at once, then one a second), so packets
+replayed from other addresses between the phone's own cannot use up its
+moves, and a phone that flaps between two networks never runs out. The way
+back to an address other than home is used up by taking it. Whoever
+controls a session's packets can therefore move it about twice a second
+after the first few dozen moves, not thousands of times; each move walks
+only the client records of the session's agency. Away from home:
+
+- for 40 seconds after leaving, every packet for the session is also sent
+  home, so a phone whose packets were replayed from elsewhere keeps hearing
+  everything until its own next packet brings the session back;
+- every moved session has an allowance of its own, never shared with the
+  other sessions of its login: large replies to requests (`0x11` roster,
+  `0x47` full roster pages, `0x34` transcript history, `0x36` recording
+  audio, `0x39` catalog pages, `0x3C`/`0x3E` channel images) come out of a
+  credit that starts empty at each new address and grows by three times
+  the bytes received from there plus 16 KB a second, up to 160 KB (above
+  the full roster of a 5,000-unit agency), so a phone that stays at its new
+  address gets its roster, history and recordings at normal speed within a
+  few seconds and one forged packet buys nothing at once; everything else
+  (audio, heartbeats, texts) has 16 KB a second, up to 32 KB saved (it
+  starts empty at sign-in and fills at that rate), which
+  covers two busy channels heard together (a 24 kbit/s stream is about
+  5.5 KB a second with packet overhead). No holder of a shared login (a
+  crew, a guest event) can reduce what another holder's moved phone
+  receives, and any number of a login's phones behind one NAT that all
+  rebound hear a busy channel completely;
+- only small packets beyond a session's own allowance are counted per login
+  account and destination address (an IPv4 address or an IPv6 /64):
+  `away_bytes_per_destination`, default 256 KB a second after 512 KB at
+  once, and per login account over all destinations,
+  `away_bytes_per_account` (default 4 MB a second after 8 MB at once).
+  These bound only what goes beyond the per-session allowances (several
+  channels at once, very large text bursts). Past either, packets are not
+  sent and the server logs one line a minute for that account (and
+  address). Large replies beyond a session's credit are not sent either
+  (one log line a minute per session); the app asks again.
+
+A new sign-in from the new address lifts both limits.
+
+The released apps give the server no faster proof of a new address: none
+answers a challenge or echoes a value unique to its session, and the only
+packet some of them answer by signing in again (an in-session sign-out,
+`0x09 0x02`) makes the iOS app, the ATAK plugin and the Gateway app stop for
+good. Android, iOS, the ATAK plugin and the Gateway app sign in again by
+themselves when they see a network change; a move without a new sign-in is
+mostly a NAT rebinding, or the Pi bridge and MeshPTT, which keep their
+session.
 
 A move carries the address's sign-in and the client records of the
 session's own login account. Records of any other account at the old
 address stay where they are.
 
-Future work (needs a client change): path validation. The server would
-keep sending to the old address and send an encrypted challenge to the new
-one, moving only when the phone echoes it (as QUIC does), so that an
-on-path attacker holding a captured packet cannot point a phone's downlink
-at another address even briefly. Today that window lasts until the phone's
-next packet.
+What remains (needs a client change): path validation. The server would
+send an encrypted challenge to the new address and move only when the phone
+echoes it (as QUIC does). No released app answers such a challenge. Until
+then, someone on the phone's path who sends the phone's packets from
+another address before the phone's own arrive (or drops the phone's own)
+can point the session's downlink there; the phone keeps receiving the
+copies sent home for 40 seconds, and its own next packet brings the session
+back. An account holder who can forge source addresses can still point its
+own sessions at a third party's address. Each session parked there brings
+its own allowance (16 KB a second of small packets, up to 32 KB saved but
+starting empty at sign-in, so signing sessions out and in again brings no
+fresh allowance, and up
+to 16 KB a second of large replies plus three times what the forged
+requests carry, 160 KB at most at once), and beyond those the login shares
+the per-destination budget. So one login with N sessions parked on one
+address can send it about N x 32 KB + 256 KB a second by default: with the
+default 50 sessions per login (`max_sessions_per_account`) about 1.8 MB a
+second (15 Mbit/s); with a guest event's 500 sessions
+(`max_sessions_per_guest_event`) about 16 MB a second (130 Mbit/s). Over
+all third parties together one login can send N x 32 KB + 4 MB a second.
+Measured in-process with 49 sessions of one login parked on one address and
+a talker at 400 KB a second: about 1.2 MB a second reach that address, and
+about 1.0 to 1.1 MB a second when the sessions are signed out and in again
+70 to 160 times a second (before the allowance started empty at sign-in,
+that churn reached 3.3 to 6.3 MB a second). Each login counts separately. The sessions-per-account limits are what
+bound this; lower them for logins that do not need many phones.
 
 ## No fallback
 
@@ -244,18 +320,91 @@ the amplification factor is below 1 for every unauthenticated packet.
 ## Server load limits
 
 Each hello the server answers and each step 3 it opens costs it a key
-agreement. The server spends at most 2,500 at once and then 250 a second
-for one source address (an IPv4 address or an IPv6 /64), and 4,000 at once
-and then 1,000 a second in total. A step 3 from an address:port that was
-not sent a step 2 in that time slot also takes from a small server-wide
-allowance (200 at once, then 50 a second), so junk step-3 packets cannot use
-up what real phones need. A hello over the limit gets the `0x45` cookie
-(the client repeats step 1 with it); a step 3 over the limit, or from an
-address locked out for wrong passwords, gets no answer (the client repeats
-it, or starts again). These limits admit 2,000 phones signing in within 10
-seconds from one NAT address.
+agreement. They come out of two separate budgets:
+
+- **Proven**: a hello that returns a valid `0x45` cookie for its
+  address:port (the sender receives there, so it is not a forged source),
+  and the step 3 that follows it.
+  - Server-wide: measured at start-up (the best of 12 short runs spread
+    over some 100 ms, so other start-up work does not make it too low) and
+    once more a minute later (the higher figure is kept), a third of the
+    handshake workers' time, between 1,000 and 8,000 a second (four
+    seconds' worth at once). The log says the figure.
+  - One source address (an IPv4 address or an IPv6 /64): 2,500 at once,
+    then 250 a second.
+  - Key agreements from one address not followed by a completed sign-in:
+    1,000 at once, then 40 a second; each sign-in that completes gives its
+    two back. Past that, only a port's hello served at most once per 10
+    seconds (at most 200 at once and 50 a second per address, plus two for
+    every sign-in that completes) and the step 3 after it are served. A
+    real phone starts every attempt from a new port, so 2,000 phones behind
+    one NAT never notice; one device behind the address that returns
+    cookies from thousands of ports and never signs in is held to those
+    rates whatever number of ports it uses.
+  - A port's first hello may not take the last 100 of either allowance
+    above. A hello from a port within 2 seconds of its first refusal may:
+    every app follows the cookie it gets back one round trip later, so a
+    phone's second try is served ahead of a device that uses each of
+    thousands of ports once. A port gets such a window once per 2 minutes
+    (as long as a NAT keeps a mapping, so a phone is not handed a port
+    another device used within it). A device that sends every port's
+    hello twice to look like a phone competes with the phones' second
+    tries again; it then gets a share in proportion to what it sends.
+  - The step 3 after an answered hello is served with it (it is the
+    same sign-in).
+  - One address:port: 4 hellos at once, then one a second, and 4 again
+    after a sign-in from it completes (a client that keeps its socket). Port
+    allowances and the record of which address:port was sent a step 2 are
+    kept by exact address:port; an entry shared with another sender is
+    taken over or kept apart, never a reason to refuse it.
+  - Addresses where a phone is signed in, or signed in within 10 minutes,
+    come first. One login account's completed sign-ins give their budget
+    back and give their address that priority up to 1,000 at once (a guest
+    event's whole login coming back after a restart, with room), then 10 a
+    second; past that they still complete, but give nothing back, and the
+    addresses they come from lose the priority for a minute (the log says
+    which account, once a minute). Otherwise one valid login signing in
+    again and again from a few addresses kept every address that had not
+    signed in recently out of the budget. Any other address, while the server-wide budget is below
+    half, gets at most 4 % of the server-wide rate, may not take its last
+    eighth, and an address sending more than 10 proven requests a second
+    may not take its last quarter.
+- **Open**: every other hello, and the step 3 that follows it: 1,000 at once
+  and then 100 a second per source address, 2,000 at once and then 500 a
+  second in total. A step 3 from an address:port that was not sent a step 2
+  in that time slot also takes from a small server-wide allowance (200 at
+  once, then 50 a second), so junk step-3 packets cannot use up what real
+  phones need.
+
+Forged or cookie-less hellos can therefore use up the open budget only. A
+hello over the open budget, or whose step-2 record could not be kept, gets
+the `0x45` cookie; the client repeats step 1 with it and is served from the
+proven budget. A step 3 over the limit, or from an address locked out for
+wrong passwords (unless it follows a step 2 sent there), gets no answer
+(the client repeats it, or starts again). Every hello answered with a
+cookie is counted, by reason, in a once-a-minute log line.
+
+What remains: a returning phone (at an address with a live or recent
+sign-in) is not held back by strangers. A first-time phone at a new address
+competes, request for request, with every other new address for the last
+part of the server-wide budget. In simulations on the slowest setting
+(1,000 a second) none of these stopped a phone elsewhere from signing in:
+4 to 250 addresses returning cookies flat out from many ports; up to 1,000
+addresses each staying under 10 proven requests a second. 2,000 phones
+behind one address sign in within the same 2 to 3 seconds with 0 to 30 such
+addresses attacking; 200 phones behind the same address as a device with
+3,000 ports did so with a median of 0.1 s and the last after 15 s (Android
+back-off). An attacker holding a valid login can make its own addresses
+"signed in" and so share the returning phones' priority; that is bounded by
+the per-address limits above and is visible in the log as that account's
+sign-ins. The hellos themselves can still fill the server's receive queue
+(that needs a link, not an amplifier).
 
 The server stores each credential's verifier (`StoredKey`, `ServerKey`,
 docs/CREDENTIALS.md) and derives none at sign-in (a one-time QR token's is
 made when the token is created), so a whole fleet signs in again after a
 restart at the pace of the limits above.
+
+Time slots for the hello (and the cookie) are counted on the server's
+monotonic clock from its start, so a wall clock set back never brings back
+a slot whose step 3 the server has already forgotten.

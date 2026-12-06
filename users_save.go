@@ -83,7 +83,7 @@ func (s *Server) writeUsersSnapshot(seq uint64, users []*UserAccount) error {
 	if seq <= f.written {
 		return nil
 	}
-	if err := writeJSONFileAtomic(s.config.UsersFile, users); err != nil {
+	if err := noteAccountSave("users", s.config.UsersFile, writeJSONFileAtomic(s.config.UsersFile, users)); err != nil {
 		return err
 	}
 	f.written = seq

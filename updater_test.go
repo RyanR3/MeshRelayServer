@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -175,7 +176,7 @@ func sumLine(data []byte, name string) string {
 // The web bundle is checked against SHA256SUMS like the binary: a changed
 // web.tar.gz, or one with no line, stops the update with nothing staged.
 func TestStageUpdateVerifiesWebBundle(t *testing.T) {
-	bin := []byte("new server binary")
+	bin := fakeProgram("linux", runtime.GOARCH, "new server binary")
 	good := webTarGz(t, map[string]string{"index.html": "<html>ok</html>"})
 	evil := webTarGz(t, map[string]string{"app.js": "steal()"})
 	cases := []struct {
@@ -252,38 +253,38 @@ func TestReleaseDownloadRefusesForeignRedirect(t *testing.T) {
 	}
 }
 
-// SHA256SUMS signatures: checked when a key is built in and the release
-// carries SHA256SUMS.sig; skipped (with a log line) otherwise.
+// SHA256SUMS signatures: required and checked when a key is built in;
+// skipped (with a log line) when none is.
 func TestReleaseSumsSignature(t *testing.T) {
 	gh := newFakeGitHub(t)
 	sums := []byte(sumLine([]byte("x"), "ptt-server-linux"))
 	gh.files["SHA256SUMS"] = sums
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	gh.files["SHA256SUMS.sig"] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sums)) + "\n")
+	gh.files["SHA256SUMS.sig"] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, releaseSignedText("v9.9.9", sums))) + "\n")
 	otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
 	_ = otherPub
-	gh.files["bad.sig"] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(otherPriv, sums)))
+	gh.files["bad.sig"] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(otherPriv, releaseSignedText("v9.9.9", sums))))
 	u := gh.srv.URL + "/download/v9.9.9/"
 
 	prev := releaseSigningPublicKey
 	t.Cleanup(func() { releaseSigningPublicKey = prev })
 
 	releaseSigningPublicKey = ""
-	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"bad.sig"); err != nil {
+	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"bad.sig", "v9.9.9"); err != nil {
 		t.Fatalf("no key built in: %v", err)
 	}
 	releaseSigningPublicKey = base64.StdEncoding.EncodeToString(pub)
-	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"SHA256SUMS.sig"); err != nil {
+	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"SHA256SUMS.sig", "v9.9.9"); err != nil {
 		t.Fatalf("good signature: %v", err)
 	}
-	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"bad.sig"); err == nil {
+	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"bad.sig", "v9.9.9"); err == nil {
 		t.Fatal("a signature by another key was accepted")
 	}
-	if _, err := fetchReleaseSums(u+"SHA256SUMS", ""); err != nil {
-		t.Fatalf("unsigned release with a key built in: %v", err)
+	if _, err := fetchReleaseSums(u+"SHA256SUMS", "", "v9.9.9"); err == nil {
+		t.Fatal("unsigned release accepted with a key built in")
 	}
 	gh.files["SHA256SUMS"] = append(sums, []byte(sumLine([]byte("y"), "web.tar.gz"))...)
-	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"SHA256SUMS.sig"); err == nil {
+	if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"SHA256SUMS.sig", "v9.9.9"); err == nil {
 		t.Fatal("a changed SHA256SUMS passed its old signature")
 	}
 }
@@ -306,4 +307,104 @@ func TestCompareVersions(t *testing.T) {
 		}
 	}
 	_ = fmt.Sprint
+}
+
+// R-C6 / D-07: with a release signing key built in (a test key, set here
+// only), a release with no signature or a bad one is refused before
+// anything is staged; a correctly signed one is installed. Without a key
+// the update check says the release is checked by checksum only.
+func TestRC6SignatureRequiredWhenKeyBuiltIn(t *testing.T) {
+	bin := fakeProgram("linux", runtime.GOARCH, "new server binary")
+	sums := []byte(sumLine(bin, archBinaryAsset()))
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	prev := releaseSigningPublicKey
+	t.Cleanup(func() { releaseSigningPublicKey = prev })
+
+	// During a key change two keys are built in: either one's signature counts.
+	{
+		gh := newFakeGitHub(t)
+		gh.files["SHA256SUMS"] = sums
+		gh.files["SHA256SUMS.sig"] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, releaseSignedText("v9.9.9", sums))))
+		u := gh.srv.URL + "/download/v9.9.9/"
+		releaseSigningPublicKey = base64.StdEncoding.EncodeToString(otherPub) + "," + base64.StdEncoding.EncodeToString(pub)
+		if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"SHA256SUMS.sig", "v9.9.9"); err != nil {
+			t.Fatalf("signature by the second built-in key: %v", err)
+		}
+		releaseSigningPublicKey = base64.StdEncoding.EncodeToString(otherPub)
+		if _, err := fetchReleaseSums(u+"SHA256SUMS", u+"SHA256SUMS.sig", "v9.9.9"); err == nil {
+			t.Fatal("signature by a key that is not built in accepted")
+		}
+	}
+
+	for _, c := range []struct {
+		name    string
+		sig     []byte // nil: the release has no SHA256SUMS.sig
+		wantErr bool
+	}{
+		{"no signature", nil, true},
+		{"garbage signature", []byte("not a signature\n"), true},
+		{"signed by another key", []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(otherPriv, releaseSignedText("v9.9.9", sums)))), true},
+		{"signed", []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, releaseSignedText("v9.9.9", sums))) + "\n"), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			gh.files[archBinaryAsset()] = bin
+			gh.files["SHA256SUMS"] = sums
+			names := []string{archBinaryAsset(), "SHA256SUMS"}
+			if c.sig != nil {
+				gh.files["SHA256SUMS.sig"] = c.sig
+				names = append(names, "SHA256SUMS.sig")
+			}
+			rel := &GitHubRelease{}
+			json.Unmarshal([]byte(releaseWithTag(gh, "v9.9.9", names...)), rel)
+
+			releaseSigningPublicKey = ""
+			if _, err := planFromRelease(rel); err != nil {
+				t.Fatalf("no key built in: %v", err)
+			}
+			releaseSigningPublicKey = base64.StdEncoding.EncodeToString(pub)
+			plan, err := planFromRelease(rel)
+			if c.sig == nil {
+				if err == nil {
+					t.Fatal("an unsigned release was planned with a key built in")
+				}
+				// Even a plan made without the check is refused at download.
+				plan = &updatePlan{Tag: "v9.9.9", BinaryName: archBinaryAsset(),
+					BinaryURL: gh.srv.URL + "/download/v9.9.9/" + archBinaryAsset(), SumsURL: gh.srv.URL + "/download/v9.9.9/SHA256SUMS"}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			s := newWebTestServer(t)
+			dir := t.TempDir()
+			_, _, err = s.stageUpdate(plan, dir, filepath.Join(dir, "web"))
+			if c.wantErr {
+				if err == nil {
+					t.Fatal("release staged")
+				}
+				if _, e := os.Stat(filepath.Join(dir, "ptt-server.new")); e == nil {
+					t.Fatal("binary staged although the signature check failed")
+				}
+			} else if err != nil {
+				t.Fatalf("signed release refused: %v", err)
+			}
+		})
+	}
+
+	// The update dialog's wording comes from the check's verification field.
+	gh := newFakeGitHub(t)
+	gh.latest = func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(gh.releaseJSON(archBinaryAsset(), "SHA256SUMS", "SHA256SUMS.sig")))
+	}
+	for key, want := range map[string]string{"": "checksum_only", base64.StdEncoding.EncodeToString(pub): "signature"} {
+		releaseSigningPublicKey = key
+		latestReleaseCache = &updateCheckCache{}
+		s := newWebTestServer(t)
+		rec := doReq(s.webHandler(), "POST", "/api/update/check", "super", "")
+		var got map[string]interface{}
+		json.Unmarshal(rec.Body.Bytes(), &got)
+		if got["verification"] != want {
+			t.Fatalf("key %q: verification = %v, want %s (%s)", key, got["verification"], want, rec.Body.String())
+		}
+	}
 }

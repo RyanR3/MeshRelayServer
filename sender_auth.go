@@ -4,7 +4,6 @@
 package main
 
 import (
-	"log"
 	"net"
 	"sort"
 	"strings"
@@ -91,9 +90,28 @@ func (s *Server) adoptSenderAddr(c *Client, addr *net.UDPAddr, why string) {
 	if addr == nil || (c.Addr != nil && c.Addr.String() == addr.String()) {
 		return
 	}
-	log.Printf("Client %q [%s] address changed %v -> %v (%s)", c.Username, c.AgencyID, c.Addr, addr, why)
-	c.Addr = addr
+	// Two sessions of one login sending for the same callsign in turn move
+	// it on every packet: one line per callsign every 10 s (log_limit.go).
+	s.logEveryNamed("addrchg#"+userKey(c.AgencyID, c.Username), c.Username, "Client %q [%s] address changed %v -> %v (%s)", c.Username, c.AgencyID, c.Addr, addr, why)
+	s.setClientAddrLocked(c, addr)
 	s.emergencyMembersChanged()
+}
+
+// setClientAddrLocked changes a client record's address. The record's
+// address is read under s.mu, or, by the audio relay walking a channel's
+// members (relayAudioOn), under that channel's lock only; so the write
+// holds both (it was a data race with the relay). A record is a member only
+// of the channel channelKey(c.AgencyID, c.Channel) (handleJoin). Caller holds
+// s.mu (write) and no channel lock and no secure-table lock (a channel lock
+// is held while sending, which takes those).
+func (s *Server) setClientAddrLocked(c *Client, addr *net.UDPAddr) {
+	if ch := s.channels[channelKey(c.AgencyID, c.Channel)]; ch != nil {
+		ch.mu.Lock()
+		c.Addr = addr
+		ch.mu.Unlock()
+		return
+	}
+	c.Addr = addr
 }
 
 // findClientInAgencies finds an online client by callsign among the allowed

@@ -95,8 +95,18 @@ const (
 )
 
 // exportScryptN is the scrypt cost of new exports (128 MiB, about half a
-// second on a Raspberry Pi 5). Tests lower it. Imports accept 2^14 to 2^20.
+// second on a Raspberry Pi 5). Tests lower it. Imports accept 2^14 to
+// importScryptNMax with r 8 and p 1, the only values any export has used: a
+// crafted file with cost 2^20 and p 4 made the server allocate over 2 GB.
 var exportScryptN = 1 << 17
+
+const importScryptNMax = 1 << 17
+
+// scryptParamsOK: the cost parameters an export file may ask for (checked on
+// import and again where the key is derived).
+func scryptParamsOK(n, r, p int) bool {
+	return n >= 1<<14 && n <= importScryptNMax && n&(n-1) == 0 && r == exportScryptR && p == exportScryptP
+}
 
 // One export or import at a time: each holds the scrypt work area.
 var migrationSlot = make(chan struct{}, 1)
@@ -206,6 +216,9 @@ func (s *Server) buildExport(scope string, withIdentity bool, by string) (*expor
 }
 
 func exportAEAD(passphrase string, salt []byte, n, r, p int) (cipher.AEAD, error) {
+	if !scryptParamsOK(n, r, p) && !(n == exportScryptN && r == exportScryptR && p == exportScryptP) {
+		return nil, errors.New("the file's encryption header is not valid")
+	}
 	key, err := scrypt.Key([]byte(passphrase), salt, n, r, p, 32)
 	if err != nil {
 		return nil, err
@@ -277,7 +290,7 @@ func openExport(file []byte, passphrase string) (*exportPayload, *exportEnvelope
 	salt, err1 := base64.StdEncoding.DecodeString(k.Salt)
 	nonce, err2 := base64.StdEncoding.DecodeString(env.Nonce)
 	ct, err3 := base64.StdEncoding.DecodeString(env.Data)
-	if k.Name != "scrypt" || k.N < 1<<14 || k.N > 1<<20 || k.N&(k.N-1) != 0 || k.R != 8 || k.P < 1 || k.P > 4 ||
+	if k.Name != "scrypt" || !scryptParamsOK(k.N, k.R, k.P) ||
 		err1 != nil || len(salt) < 16 || len(salt) > 64 || env.Cipher != exportCipher ||
 		err2 != nil || len(nonce) != 12 || err3 != nil || len(ct) < 16 {
 		return nil, nil, errors.New("the file's encryption header is not valid")
@@ -508,6 +521,9 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	if err := validateExternalRef(cp.ExternalSource, cp.ExternalID); err != nil {
 		return nil, err
 	}
+	// The directory sync's mark goes with its external ID only (an import
+	// is a super admin's: the route is theirs alone).
+	cp.DirectoryManaged = u.DirectoryManaged && dirSyncSourced(&cp)
 	if u.Disabled != nil {
 		d := *u.Disabled
 		if !validTime(d.At) || !validFreeText(d.Reason, maxDisableReason) || !validFreeText(d.By, 200) || !validFreeText(d.ByAgency, 200) {
@@ -1293,6 +1309,9 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 	}
 	if writeErr == nil && plan.Identity.Replace {
 		writeErr = writeFileAtomic(s.identityFile(), []byte(hex.EncodeToString(plan.identity.Bytes())+"\n"))
+		if writeErr == nil { // the next start must recognise it (identity_guard.go)
+			writeErr = writeFileAtomic(s.identitySidePath(identityRecordFile), []byte(fingerprintOf(plan.identity.PublicKey().Bytes())+"\n"))
+		}
 	}
 	if writeErr != nil {
 		restore()
@@ -1355,6 +1374,8 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 		s.setIdentity(plan.identity)
 		res.IdentityReplaced = true
 	}
+	// Stored credentials that fit no key in use are reported (identity_guard.go).
+	s.identityCheckAccounts("after the user import")
 	log.Printf("User import by %q: %d agencies created, %d phone accounts, %d dashboard accounts (%d replaced), %d skipped, %d sessions ended, identity key replaced: %v",
 		by, res.Agencies, res.Users, res.WebAdmins, res.Replaced, res.Skipped, res.SessionsEnded, res.IdentityReplaced)
 	s.activityLog.Add("users_imported", by, fmt.Sprintf("Imported from a file exported by %s on %s: %d agencies created, %d phone accounts, %d dashboard accounts (%d replaced), %d skipped%s",

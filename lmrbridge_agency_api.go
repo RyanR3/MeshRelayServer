@@ -161,7 +161,8 @@ func (s *Server) handleCreateMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	// getSession RLocks s.mu and Go's RWMutex is not reentrant, so resolve the
 	// caller BEFORE taking the write lock.
 	createdBy := ""
-	if sess := s.getSession(r); sess != nil {
+	sess := s.getSession(r)
+	if sess != nil {
 		createdBy = sess.Username
 	}
 
@@ -183,9 +184,23 @@ func (s *Server) handleCreateMyLMRBridge(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := validateLMRBridgeNames(&req.Username, &req.Name, &req.ChannelName); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if why := reservedLoginRefusal(sess, req.Username); why != "" {
+		writeJSONError(w, http.StatusBadRequest, why)
+		return
+	}
 	channelName := req.ChannelName
 	if channelName == "" {
 		channelName = DefaultLMRChannelName
+	}
+	// The gateway login is an account like any other: not under a login
+	// name held after an admin was deleted or renamed (web_name_hold.go).
+	if why := s.nameHoldRefusal(sess, mine, req.Username); why != "" {
+		writeJSONError(w, http.StatusConflict, why)
+		return
 	}
 
 	s.mu.Lock()
@@ -205,11 +220,18 @@ func (s *Server) handleCreateMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	// A gateway account can outlive its bridge if an earlier delete failed
 	// part-way. Say which it is, rather than letting AddUser fail later with a
 	// message about users that does not mention bridges.
-	if _, taken := s.users[userKey(mine, req.Username)]; taken {
+	if s.accountNameTakenLocked(mine, req.Username, "") { // any letter case
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict,
 			"an account named \""+req.Username+"\" already exists in this agency — "+
 				"pick another gateway username, or remove that user first")
+		return
+	}
+	// Its share of the server-wide LMR block (account_limits.go): one agency
+	// took all 50 channels before.
+	if err := s.lmrBridgeRoomLocked(mine); err != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
 	channel := s.pickLMRChannel()
@@ -238,7 +260,7 @@ func (s *Server) handleCreateMyLMRBridge(w http.ResponseWriter, r *http.Request)
 	// The gateway account is a normal PTT user, so the normal (encrypted)
 	// sign-in works with no special case.
 	if _, err := s.AddUser(req.Username, "LMR Gateway: "+b.displayName(),
-		req.Password, mine, "user"); err != nil {
+		req.Password, mine, "user", createdBy); err != nil {
 		s.mu.Lock()
 		delete(s.lmrBridges, b.ID)
 		s.mu.Unlock()

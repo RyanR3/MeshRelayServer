@@ -99,8 +99,9 @@ func TestTakServerIdentity(t *testing.T) {
 	if _, err := takVerdict(t, cfg, user); err == nil {
 		t.Fatal("another TAK user's client certificate was accepted as the TAK server")
 	}
-	var pin *errTakPinChanged
-	if _, err := takVerdict(t, cfg, user); !errors.As(err, &pin) || pin.spki != spkiFingerprint(user.cert) {
+	// A client certificate is never the server: not even offered for trust.
+	var notServer *errTakNotServer
+	if _, err := takVerdict(t, cfg, user); !errors.As(err, &notServer) || notServer.spki != spkiFingerprint(user.cert) {
 		t.Fatalf("refusal does not carry the new key: %v", err)
 	}
 	if p, err := takVerdict(t, cfg, renewed); err != nil || p.mode != "ca" {
@@ -142,8 +143,10 @@ func TestTakPinChangeNeedsAdmin(t *testing.T) {
 
 	ca := mkTakCert(t, "TAK-CA", true, nil, nil)
 	me := mkTakCert(t, "meshrelay", false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, ca)
-	first := mkTakCert(t, "takserver", false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, ca) // not a server cert: pinned
-	second := mkTakCert(t, "intruder", false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, ca)
+	// No CA came back at enrollment, so the first server certificate is
+	// pinned. (A client certificate is refused outright: TestRD05TakLink.)
+	first := mkTakCert(t, "takserver", false, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, ca)
+	second := mkTakCert(t, "intruder", false, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, ca)
 
 	var mu sync.Mutex
 	current := first
@@ -169,7 +172,7 @@ func TestTakPinChangeNeedsAdmin(t *testing.T) {
 	s := newWebTestServer(t)
 	cfg := TakConfig{AgencyID: "fire", Host: "127.0.0.1", AllowLocal: true, StreamPort: ln.Addr().(*net.TCPAddr).Port,
 		CertPEM: me.pem, KeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: mustECDER(me.key)})),
-		CAPEMs: []string{ca.pem}, Enabled: true, Callsign: "Dispatch", UID: "u1"}
+		Enabled: true, Callsign: "Dispatch", UID: "u1"}
 	s.startTak(cfg)
 	defer s.stopTak("fire")
 	cfgNow := func() TakConfig {

@@ -21,12 +21,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
@@ -44,7 +44,9 @@ func (s *Server) StartWeb() error {
 	handler := s.webHandler()
 	addr := fmt.Sprintf("%s:%d", s.config.WebBind, s.config.WebPort)
 	if err := ensureSelfSignedTLS(s.config); err != nil {
-		return fmt.Errorf("self-signed TLS: %w", err)
+		// Not fatal: the files are tried below, and if they do not load the
+		// dashboard uses a temporary certificate (web_tls_fallback.go).
+		log.Printf("WARNING: TLS: the self-signed dashboard certificate could not be made: %v", err)
 	}
 
 	// pprof: only start if explicitly enabled, and bind to loopback only
@@ -74,16 +76,21 @@ func (s *Server) StartWeb() error {
 	// takes effect without a restart (the dashboard went down on 2026-09-25
 	// serving a certificate that had been renewed a month earlier).
 	if s.config.TLSCertFile != "" && s.config.TLSKeyFile != "" {
+		warnKeyFileMode(s.config.TLSKeyFile)
 		reloader, err := newCertReloader(s.config.TLSCertFile, s.config.TLSKeyFile)
 		if err != nil {
-			return err
+			// Never a stop for the phones, never plain HTTP: a temporary
+			// certificate until the files load (web_tls_fallback.go).
+			if reloader, err = fallbackCertReloader(s.config, err); err != nil {
+				return err
+			}
 		}
 		srv.TLSConfig = webTLSConfig(reloader)
 		s.webCerts = reloader
 		if s.config.selfSignedCert {
 			go s.watchSelfSignedHosts(10 * time.Minute)
 		}
-		log.Printf("Web GUI server starting on https://localhost%s (TLS enabled)", addr)
+		log.Printf("Web GUI server starting on https://%s (TLS enabled)", webShownAddr(s.config.WebBind, s.config.WebPort))
 		return srv.ServeTLS(ln, "", "")
 	}
 
@@ -93,8 +100,11 @@ func (s *Server) StartWeb() error {
 	}
 	// No TLS — warn if binding to non-loopback
 	log.Printf("WARNING: Web dashboard running without TLS on %s — admin credentials transmitted in cleartext", addr)
-	log.Printf("WARNING: Set tls_cert_file and tls_key_file in config.json to enable TLS")
-	log.Printf("Web GUI server starting on http://localhost%s", addr)
+	log.Printf("WARNING: Add \"tls_self_signed\": true (or tls_cert_file and tls_key_file) to config.json and restart to enable TLS; super admins see this on the dashboard too")
+	if s.config.WebBind == "" {
+		log.Printf("Note: the dashboard listens on every network interface; set web_bind in config.json to one address to limit it")
+	}
+	log.Printf("Web GUI server starting on http://%s", webShownAddr(s.config.WebBind, s.config.WebPort))
 	return srv.Serve(ln)
 }
 
@@ -102,7 +112,7 @@ func (s *Server) StartWeb() error {
 // session checks and security headers. Split out of StartWeb so tests can
 // drive the real router.
 func (s *Server) webHandler() http.Handler {
-	return s.securityHeaders(limitBodies(s.csrfGuard(s.authMiddleware(s.webRouter()))))
+	return s.securityHeaders(noStoreAPI(limitBodies(s.csrfGuard(s.authMiddleware(s.webRouter()))))) // noStoreAPI: web_static.go
 }
 
 // webRouter registers every dashboard / console route.
@@ -138,6 +148,9 @@ func (s *Server) webRouter() *mux.Router {
 	// matrix in web_security.go (deny-by-default: unlisted = super_admin).
 	api := r.PathPrefix("/api").Subrouter()
 	api.Use(s.rolePolicyMiddleware)
+	s.registerSecurityNoticeRoutes(api) // security_notices.go
+	s.registerDirectorySyncRoutes(api)  // directory_sync_api.go
+	s.registerSelfEnrollRoutes(r, api)  // self_enroll.go: /enroll pages, own session
 	api.HandleFunc("/logout", s.handleLogout).Methods("POST")
 	api.HandleFunc("/stats", s.handleStats).Methods("GET")
 	api.HandleFunc("/clients", s.handleClients).Methods("GET")
@@ -160,6 +173,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/users/{username}/role", s.handleUpdateRole).Methods("PUT")
 	api.HandleFunc("/users/{username}/enroll", s.handleGenerateEnrollToken).Methods("POST")
 	api.HandleFunc("/users/{username}/sign-out-phones", s.handleSignOutPhones).Methods("POST")
+	api.HandleFunc("/users/{username}/clear-signin-lock", s.requireSuperAdmin(s.handleClearSignInGuard)).Methods("POST")
 	// Identity (identity_api.go): disable/enable, former logins, external IDs.
 	api.HandleFunc("/users/{username}/disable", s.requireAdmin(s.handleSetUserDisabled(true))).Methods("POST")
 	api.HandleFunc("/users/{username}/enable", s.requireAdmin(s.handleSetUserDisabled(false))).Methods("POST")
@@ -354,7 +368,8 @@ func (s *Server) webRouter() *mux.Router {
 	}
 	r.HandleFunc("/dispatch", toCommand)
 	r.HandleFunc("/dispatch.html", toCommand)
-	r.PathPrefix("/").Handler(http.FileServer(http.Dir(s.config.webDir())))
+	// No folder listings, dot-files or links out of the folder (web_static.go).
+	r.PathPrefix("/").Handler(http.FileServer(staticFS{root: s.config.webDir()}))
 
 	return r
 }
@@ -369,6 +384,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if path == "/api/login" || path == "/api/session" || path == "/health" ||
 			path == "/api/oidc/config" || path == "/api/oidc/login" || path == "/api/oidc/callback" ||
 			path == "/api/managed/tak" ||
+			selfEnrollPublicPath(path) || // self_enroll.go: its own session, never this one
 			path == "/login.html" || path == "/dispatch.html" || path == "/dispatch" || path == "/command" ||
 			path == "/dispatch.js" || path == "/dispatch.css" ||
 			path == "/style.css" ||
@@ -430,6 +446,28 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// loginLogName is how a sign-in's typed name appears in the log: the stored
+// name of the dashboard account it matches, or, for a name that matches no
+// account (often a password typed into the name box), only its length. The
+// agency is shown only when it is one the server has.
+func (s *Server) loginLogName(agency, typed string, account *WebAdmin) (name, agencyID string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if account == nil {
+		if k := findKeyFold(s.webAdmins, userKey(agency, typed)); k != "" {
+			account = s.webAdmins[k]
+		}
+	}
+	if account != nil {
+		return account.Username, account.AgencyID
+	}
+	ag := "(unknown agency)"
+	if _, ok := s.agencies[agency]; ok || agency == "" {
+		ag = agency
+	}
+	return fmt.Sprintf("(no such account, %d characters)", utf8.RuneCountInString(typed)), ag
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -445,34 +483,25 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	req.Username = strings.TrimSpace(req.Username)
 	req.AgencyID = strings.TrimSpace(req.AgencyID)
+	// Cheap refusals before any limit or password check: no account has an
+	// empty or a 257-character name, and an empty password matches none.
+	if req.Username == "" || req.Password == "" || len(req.Username) > 256 || len(req.AgencyID) > 256 {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
 
 	// Wrong-password limits (ratelimit.go): per browser address; an account
 	// is guarded only under a guess from many addresses, and then still
-	// accepts the addresses that have signed in to it before.
+	// accepts the browsers known for it (web_login_known.go).
 	ip := s.clientIP(r)
 	// Case-folded the way the account lookup below matches (EqualFold), so
 	// "ſ" for "s" and the like count against the same account.
 	acct := foldKey(userKey(req.AgencyID, req.Username))
-	// One password check at a time per address (web_login_gate.go): the
-	// failure is counted before the same address can try again, so a burst
-	// cannot get past the limit below.
-	unreserve, ok := webPasswordGate.reserve(ip)
-	if !ok {
-		refuseAddrBusy(w)
-		return
-	}
-	defer unreserve()
-	if locked, left, what := s.loginLimit.blocked(ip, acct); locked {
-		mins := int(left.Minutes()) + 1
-		log.Printf("Web login refused (%s locked %s more after too many wrong passwords): %q [%q] from %s",
-			what, left.Round(time.Second), req.Username, req.AgencyID, ip)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Retry-After", strconv.Itoa(int(left.Seconds())+1))
-		w.WriteHeader(http.StatusTooManyRequests)
-		fmt.Fprintf(w, `{"error":"too many attempts, try again in %d minute(s)"}`, mins)
-		return
-	}
 
+	// The account first (cheap, no password check): whether the browser is
+	// known depends on which account it signs in to, and on that account
+	// existing and not being disabled (retest S-C1).
 	s.mu.RLock()
 	adminKey := userKey(req.AgencyID, req.Username)
 	admin, exists := s.webAdmins[adminKey]
@@ -498,14 +527,60 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Work from a copy: the stored entry may be edited concurrently.
 	var snap WebAdmin
+	disabled := false
 	if exists {
 		snap = *admin
+		disabled = s.accountDisabledLocked(adminKey)
 	}
 	s.mu.RUnlock()
 
+	// A browser known for THIS account: its reserved password-check share,
+	// past an account guard and a /48 lock, and with its cookie past the
+	// lock of its address (web_login_known.go).
+	var kb knownBrowser
+	if exists && !disabled && !snap.SSO {
+		kb = s.knownFor(r, ip, adminKey, &snap)
+	}
+	// One password check at a time per address, or per known cookie
+	// (web_login_gate.go): the failure is counted before the same address or
+	// cookie can try again, so a burst cannot get past the limits below.
+	unreserve, ok := webPasswordGate.reserveFor(ip, kb.device, kb.known())
+	if !ok {
+		refuseAddrBusy(w)
+		return
+	}
+	defer unreserve()
+	locked, left, what := false, time.Duration(0), ""
+	if l, t := s.loginLimit.addrLocked(ip); l && kb.device == "" {
+		locked, left, what = true, t, "address"
+	}
+	if l, t := s.loginLimit.accountLocked(acct); !locked && l && !kb.known() {
+		locked, left, what = true, t, "account"
+	}
+	if n := net48(ip); !locked && !kb.known() && n != "" {
+		if l, t := s.known().nets.blocked(n); l {
+			locked, left, what = true, t, "IPv6 /48"
+		}
+	}
+	if locked {
+		mins := int(left.Minutes()) + 1
+		// Logged at most a few times a second in all: under a flood every
+		// refused try wrote a line (web_login_known.go).
+		if n, ok := lockedLoginLogAllowed(time.Now()); ok {
+			who, whoAg := s.loginLogName(req.AgencyID, req.Username, nil)
+			log.Printf("Web login refused (%s locked %s more after too many wrong passwords): %q [%q] from %s%s",
+				what, left.Round(time.Second), who, whoAg, ip, n)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", strconv.Itoa(int(left.Seconds())+1))
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprintf(w, `{"error":"too many attempts, try again in %d minute(s)"}`, mins)
+		return
+	}
+
 	// At most a few password checks at once: each costs a bcrypt, and the
 	// login page is open to the internet. The queue is short and bounded.
-	unslot, got := webPasswordGate.slot()
+	unslot, got := webPasswordGate.slot(kb.account)
 	if !got {
 		refuseGateBusy(w, webPasswordGate.wait)
 		return
@@ -524,32 +599,39 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		checkDashboardPassword(req.Password, dummyPasswordHash())
 	}
 	unslot()
-	disabled := false
-	if ok {
-		s.mu.RLock()
-		disabled = s.accountDisabledLocked(adminKey)
-		s.mu.RUnlock()
-	}
-	if disabled {
+	if ok && disabled {
 		// The right password for a disabled account: the same answer as a
 		// wrong one (nothing about the account to a caller not signed in),
 		// not counted as a wrong password and not as a success (identity.go).
-		log.Printf("Web login refused: account %q [%q] is disabled, from %s", req.Username, req.AgencyID, ip)
+		log.Printf("Web login refused: account %q [%q] is disabled, from %s", snap.Username, snap.AgencyID, ip)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		w.Write([]byte(`{"error":"invalid username or password"}`))
 		return
 	}
 	if !ok {
+		var known *WebAdmin
+		if exists {
+			known = &snap
+		}
+		who, whoAg := s.loginLogName(req.AgencyID, req.Username, known)
 		if s.loginLimit.failed(ip, acct) {
-			log.Printf("Web login lockout: too many wrong passwords for %q [%q] from %s", req.Username, req.AgencyID, s.clientIP(r))
+			log.Printf("Web login lockout: too many wrong passwords for %q [%q] from %s", who, whoAg, ip)
+		}
+		if n := net48(ip); n != "" && s.known().nets.fail(n) {
+			log.Printf("Web login: too many wrong passwords from the IPv6 network %s; browsers not known there are refused for a while", strings.TrimPrefix(n, "net:"))
+		}
+		if kb.known() {
+			// A known cookie or address that guessed wrong is a stranger's
+			// for a while: it never adds tries (web_login_known.go).
+			s.knownFailed(kb, ip)
 		}
 		// Say WHICH half failed in the journal (never to the client): a
 		// missing account and a wrong password are different problems.
 		if !exists {
-			log.Printf("Failed web login: no dashboard account for %q [%q] from %s", req.Username, req.AgencyID, s.clientIP(r))
+			log.Printf("Failed web login: no dashboard account for %q [%q] from %s", who, whoAg, ip)
 		} else {
-			log.Printf("Failed web login: wrong password for %q [%q] from %s", req.Username, req.AgencyID, s.clientIP(r))
+			log.Printf("Failed web login: wrong password for %q [%q] from %s", who, whoAg, ip)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -558,7 +640,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.loginLimit.succeeded(ip, foldKey(adminKey))
-	s.removeInitialPasswordFile(adminKey)
+	s.noteKnownSignIn() // the address, kept across restarts
+	// The first admin password file goes once that password is replaced
+	// (handleChangePassword): a sign-in that must still change it keeps the
+	// file, the only copy of a password the account still has.
+	if !snap.MustChangePassword {
+		s.removeInitialPasswordFile(adminKey)
+	}
 
 	// Transparently migrate legacy SHA-256 hashes to bcrypt on successful login
 	if !isBcryptHash(snap.PasswordHash) {
@@ -568,9 +656,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			snap.PasswordHash = newHash
 			s.saveWebAdminsUnlocked()
-			log.Printf("Upgraded password hash to bcrypt for user: %q", req.Username)
+			log.Printf("Upgraded password hash to bcrypt for user: %q", snap.Username)
 		}
 	}
+	// A new known-device cookie (renewed at every sign-in), for the stored
+	// state just used, after any hash upgrade above.
+	s.setKnownDevice(w, r, foldKey(adminKey), &snap)
 
 	// Create the session against the STORED account (canonical case): the
 	// name typed at login may differ in case from the account's.
@@ -608,6 +699,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 
+	// Signing out also ends this browser's known-device cookie (a shared
+	// computer is not left "known" for the account, web_login_known.go).
+	s.signOutKnownDevice(w, r)
+
 	// Clear the cookie
 	http.SetCookie(w, &http.Cookie{
 		Name:     "session",
@@ -628,7 +723,11 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	if session == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(`{"error":"not authenticated"}`))
+		out := map[string]string{"error": "not authenticated"}
+		if why := endedSessionReason(sessionToken(r)); why != "" {
+			out["ended"] = why // shown on the sign-in page (web_static.go)
+		}
+		json.NewEncoder(w).Encode(out)
 		return
 	}
 
@@ -651,6 +750,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 // getSession returns a snapshot of the request's session with the account's
 // current role and agency, or nil if there is no valid session.
 func (s *Server) getSession(r *http.Request) *WebSession {
+	if sess := internalSession(r); sess != nil {
+		return sess // the directory sync calling a handler (directory_sync.go)
+	}
 	return s.sessionFor(sessionToken(r))
 }
 
@@ -966,6 +1068,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	releaseSock, okSock, whySock := openSessionSocket(token, session.adminKey) // web_static.go
+	if !okSock {
+		http.Error(w, whySock, http.StatusTooManyRequests)
+		return
+	}
+	defer releaseSock()
 	wsAgency := session.AgencyID
 	// What this socket may see: everything for a super admin, otherwise the
 	// session's own agency only.
@@ -1099,7 +1207,57 @@ func (s *Server) handleGetUsers(w http.ResponseWriter, r *http.Request) {
 		agencyFilter = session.AgencyID
 	}
 	users := s.GetUsers(agencyFilter, callerRole, callerAgency, callerUsername, session.adminKey)
+	if isSuperAdmin(session) {
+		// Accounts under the dashboard sign-in guard (too many wrong
+		// passwords from many addresses): the super admin may clear it for a
+		// new device of the real owner (web_login_known.go).
+		for _, u := range users {
+			name, _ := u["username"].(string)
+			ag, _ := u["agency_id"].(string)
+			if s.dashboardGuarded(ag, name) {
+				u["signin_guarded"] = true
+			}
+		}
+	}
 	json.NewEncoder(w).Encode(users)
+}
+
+// dashboardGuarded: is the dashboard login of agency/username (or a super
+// admin's of that name, which has no agency) under the sign-in guard?
+func (s *Server) dashboardGuarded(agency, username string) bool {
+	for _, k := range []string{userKey(agency, username), userKey("", username)} {
+		if l, _ := s.loginLimit.accountLocked(foldKey(k)); l {
+			return true
+		}
+	}
+	return false
+}
+
+// handleClearSignInGuard (super admin): ends the sign-in guard of one
+// dashboard login, so its owner can sign in from a new device at once
+// instead of waiting out the lock. Wrong passwords from an address still
+// lock that address.
+func (s *Server) handleClearSignInGuard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	username := mux.Vars(r)["username"]
+	agencyID := r.URL.Query().Get("agency")
+	if agencyID == "" {
+		agencyID = "default"
+	}
+	if !s.dashboardGuarded(agencyID, username) {
+		writeJSONError(w, http.StatusNotFound, "this account's dashboard sign-in is not locked")
+		return
+	}
+	if s.loginLimit != nil {
+		for _, k := range []string{userKey(agencyID, username), userKey("", username)} {
+			s.loginLimit.acct.success("acct:" + foldKey(k))
+		}
+	}
+	session := s.getSession(r)
+	log.Printf("Dashboard sign-in lock of %q [%s] cleared by %q", username, agencyID, session.Username)
+	s.activityLog.Add("signin_lock_cleared", username,
+		fmt.Sprintf("Dashboard sign-in lock cleared by %s", session.Username), agencyID)
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -1175,12 +1333,23 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		req.Role = "user"
 	}
 
+	if why := reservedLoginRefusal(session, req.Username); why != "" {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusBadRequest, why)
+		return
+	}
+
 	s.mu.RLock()
 	taken := s.accountNameTakenLocked(req.AgencyID, req.Username, "")
 	s.mu.RUnlock()
 	if taken {
 		w.Header().Set("Content-Type", "application/json")
 		writeJSONError(w, http.StatusConflict, "a user with that name (in any letter case) already exists in this agency")
+		return
+	}
+	if why := s.nameHoldRefusal(session, req.AgencyID, req.Username); why != "" { // web_name_hold.go
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusConflict, why)
 		return
 	}
 
@@ -1197,7 +1366,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := s.AddDispatchUser(req.Username, req.Name, req.Password, req.AgencyID); err != nil {
+		if err := s.AddDispatchUser(req.Username, req.Name, req.Password, req.AgencyID, session.Username); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
 			writeErrorBody(w, err.Error())
@@ -1214,7 +1383,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	enrollToken, err := s.AddUser(req.Username, req.Name, req.Password, req.AgencyID, req.Role)
+	enrollToken, err := s.AddUser(req.Username, req.Name, req.Password, req.AgencyID, req.Role, session.Username)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
@@ -1371,6 +1540,11 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 			results = append(results, rowResult{line, username, "error", err.Error(), ""})
 			continue
 		}
+		if why := reservedLoginRefusal(session, username); why != "" {
+			failed++
+			results = append(results, rowResult{line, username, "error", why, ""})
+			continue
+		}
 		if err := validateNewPassword(password); err != nil {
 			failed++
 			results = append(results, rowResult{line, username, "error", err.Error(), ""})
@@ -1414,9 +1588,14 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 			results = append(results, rowResult{line, username, "skipped", "already exists (name matches in a different letter case)", ""})
 			continue
 		}
+		if why := s.nameHoldRefusal(session, agencyID, username); why != "" { // web_name_hold.go
+			failed++
+			results = append(results, rowResult{line, username, "error", why, ""})
+			continue
+		}
 
 		if role == "dispatch" {
-			if err := s.AddDispatchUser(username, name, password, agencyID); err != nil {
+			if err := s.AddDispatchUser(username, name, password, agencyID, session.Username); err != nil {
 				if strings.Contains(err.Error(), "exists") {
 					skipped++
 					results = append(results, rowResult{line, username, "skipped", err.Error(), ""})
@@ -1431,7 +1610,7 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		token, err := s.addUser(username, name, password, agencyID, role, verifiers[username+"\x00"+password])
+		token, err := s.addUser(username, name, password, agencyID, role, verifiers[username+"\x00"+password], session.Username)
 		if err != nil {
 			if strings.Contains(err.Error(), "exists") {
 				skipped++
@@ -1500,15 +1679,32 @@ func (s *Server) handleGenerateEnrollToken(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusConflict, "this account is disabled; enable it first")
 		return
 	}
+	name, agency := user.Username, user.AgencyID
+	s.mu.Unlock()
 
-	token := s.GenerateEnrollmentToken(user.Username, user.AgencyID)
+	// A QR code signs a phone in as the account: not for another admin
+	// unless a server admin asks.
+	if why := s.accountControlRefusal(session, agency, name, controlEnroll); why != "" {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusForbidden, why)
+		return
+	}
+
+	s.mu.Lock()
+	if _, still := s.users[userKey(agency, name)]; !still {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	token := s.GenerateEnrollmentToken(name, agency)
 	s.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
 		"enrollment_token": token,
-		"username":         user.Username,
-		"agency_id":        user.AgencyID,
+		"username":         name,
+		"agency_id":        agency,
 	})
 }
 
@@ -1544,6 +1740,11 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if why := reservedLoginRefusal(session, *req.NewUsername); why != "" {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusBadRequest, why)
+			return
+		}
 	}
 	if req.Name != nil {
 		if err := validateDisplayName("name", *req.Name); err != nil {
@@ -1556,6 +1757,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if err := validateNewPassword(*req.Password); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// The same rule as the password route: not one's own without the
+		// current password, not another admin's unless a server admin.
+		if why := s.accountControlRefusal(session, agencyID, username, controlPassword); why != "" {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusForbidden, why)
 			return
 		}
 	}
@@ -1609,6 +1817,27 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte(`{"error":"user not found"}`))
+		return
+	}
+	// The directory sync owns the login name, agency, password and display
+	// name of the accounts it made (directory_sync_api.go): checked here, under the lock
+	// and on the request as decoded, so no body shape gets past it.
+	ownedWhat := ""
+	switch {
+	case req.NewUsername != nil && *req.NewUsername != "" && *req.NewUsername != username:
+		ownedWhat = "renamed here"
+	case req.NewAgencyID != nil && *req.NewAgencyID != "" && *req.NewAgencyID != user.AgencyID:
+		ownedWhat = "moved to another agency here"
+	case req.Password != nil && *req.Password != "":
+		ownedWhat = "given a password"
+	case req.Name != nil && *req.Name != user.Name:
+		// The directory is the source of the display name: an edit here
+		// would be undone by the next pass.
+		ownedWhat = "given another display name here"
+	}
+	if why := s.directoryEditRefusalLocked(r, user, ownedWhat); why != nil {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, why.code, why.msg)
 		return
 	}
 
@@ -1665,6 +1894,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// refused edit (HTTP 409) must not have replaced the password or ended
 	// sessions first.
 	if newKey != oldKey {
+		if why := ""; !strings.EqualFold(newUsername, username) {
+			if why = s.nameHoldRefusal(session, newAgency, newUsername); why != "" { // web_name_hold.go
+				w.Header().Set("Content-Type", "application/json")
+				writeJSONError(w, http.StatusConflict, why)
+				return
+			}
+		}
 		if why := s.renameRefusedLocked(user); why != "" {
 			w.Header().Set("Content-Type", "application/json")
 			writeJSONError(w, http.StatusConflict, why)
@@ -1711,6 +1947,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		// Also update web admin password if applicable
 		if admin != nil {
 			admin.PasswordHash = newBh
+			// Set by someone else (one's own is refused above): the
+			// account chooses its own at the next sign-in, as after a reset
+			// on the password route.
+			if !admin.SSO {
+				admin.MustChangePassword = true
+			}
 			adminPasswordChanged = true
 		}
 	}
@@ -1849,8 +2091,18 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		s.activityLog.Add("user_renamed", newUsername, fmt.Sprintf("Login %s [%s] renamed to %s [%s] by %s; %d enrolled phone(s) keep signing in with the old name",
 			username, agencyID, newUsername, newAgency, session.Username, kept), newAgency)
+		if (user.Role == "admin" || (admin != nil && admin.Role == "agency_admin")) && adminKey != session.adminKey &&
+			!strings.EqualFold(newUsername, username) {
+			// Under s.mu: peerAdminAction takes only the hold table's and
+			// the activity log's own locks.
+			s.peerAdminAction(session, agencyID, username, "renamed", " (now "+newUsername+")") // web_name_hold.go
+		}
 	} else {
-		s.activityLog.Add("user_updated", newUsername, fmt.Sprintf("Updated user (was: %s in %s)", username, agencyID), newAgency)
+		pwNote := ""
+		if newBh != "" {
+			pwNote = "; password set"
+		}
+		s.activityLog.Add("user_updated", newUsername, fmt.Sprintf("Updated user (was: %s in %s) by %s%s", username, agencyID, session.Username, pwNote), newAgency)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1902,9 +2154,20 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	guests, err := s.removeUser(agencyID, username)
+	self, targetAdmin := s.passwordTargetLocked(session, agencyID, username)
+	guests, err := s.removeUserChecked(agencyID, username, func(u *UserAccount) error {
+		if why := s.directoryEditRefusalLocked(r, u, "deleted here"); why != nil {
+			return why
+		}
+		return nil
+	}, session.Username)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		var hr *httpRefusal
+		if errors.As(err, &hr) {
+			writeJSONError(w, hr.code, hr.msg)
+			return
+		}
 		if errors.Is(err, errLastSuperAdmin) {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
@@ -1915,6 +2178,9 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.revokeWebSessions(userKey(agencyID, username), "")
 	s.endOrphanEmergencies() // its emergency, and its guests', end
+	if targetAdmin && !self {
+		s.peerAdminAction(session, agencyID, username, "deleted", "") // web_name_hold.go
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	// guests_removed: the guests it had invited from the app, deleted with
@@ -1990,6 +2256,51 @@ func (s *Server) passwordTargetLocked(session *WebSession, agencyID, username st
 	return self, admin
 }
 
+// What a dashboard request would do to another account that hands its
+// holder control of it: set its password, change its role (a demotion
+// followed by a promotion with a new dashboard password is a password reset),
+// or obtain a phone enrolment code that signs in as it.
+type accountControl int
+
+const (
+	controlPassword accountControl = iota
+	controlRole
+	controlEnroll
+)
+
+// accountControlRefusal is the one rule for every route that sets a
+// password, a role or an enrolment code (handleUpdateUser,
+// handleUpdatePassword, handleUpdateRole, handleGenerateEnrollToken):
+//
+//   - one's own password is changed only on Change Password, which asks for
+//     the current one (a borrowed session must not be enough), whatever the
+//     role;
+//   - a server admin may do the rest to any account;
+//   - an agency admin may not do any of it to another admin (an account of
+//     equal or higher role): only a server admin can. Its own role and its
+//     own phone's enrolment code stay its own business.
+//
+// The caller has already checked that the account is in its agency. Returns
+// "" when allowed, else the reason for a 403. Takes the server lock for
+// reading.
+func (s *Server) accountControlRefusal(session *WebSession, agencyID, username string, what accountControl) string {
+	self, targetIsAdmin := s.passwordTargetLocked(session, agencyID, username)
+	if self && what == controlPassword {
+		return "change your own password with Change Password (it asks for your current password)"
+	}
+	if isSuperAdmin(session) || self || !targetIsAdmin {
+		return ""
+	}
+	switch what {
+	case controlPassword:
+		return "only a server admin can reset another admin's password"
+	case controlRole:
+		return "only a server admin can change another admin's role"
+	default:
+		return "only a server admin can make a QR code for another admin"
+	}
+}
+
 // forcePasswordChange marks the account's dashboard login (if it has one) as
 // having to choose a new password at its next sign-in.
 func (s *Server) forcePasswordChange(agencyID, username string) {
@@ -2031,17 +2342,9 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	self, targetIsAdmin := s.passwordTargetLocked(session, agencyID, username)
-	if self {
-		// One's own password is changed on the change-password page, which
-		// asks for the current one: a stolen session must not be enough.
+	if why := s.accountControlRefusal(session, agencyID, username, controlPassword); why != "" {
 		w.Header().Set("Content-Type", "application/json")
-		writeJSONError(w, http.StatusForbidden, "change your own password with Change Password (it asks for your current password)")
-		return
-	}
-	if targetIsAdmin && !isSuperAdmin(session) {
-		w.Header().Set("Content-Type", "application/json")
-		writeJSONError(w, http.StatusForbidden, "only a server admin can reset another admin's password")
+		writeJSONError(w, http.StatusForbidden, why)
 		return
 	}
 
@@ -2061,8 +2364,18 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.UpdatePassword(agencyID, username, req.Password); err != nil {
+	if err := s.updatePasswordChecked(agencyID, username, req.Password, func(u *UserAccount) error {
+		if why := s.directoryEditRefusalLocked(r, u, "given a password"); why != nil {
+			return why
+		}
+		return nil
+	}); err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		var hr *httpRefusal
+		if errors.As(err, &hr) {
+			writeJSONError(w, hr.code, hr.msg)
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		writeErrorBody(w, err.Error())
 		return
@@ -2073,6 +2386,7 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	// choose its own at the next sign-in.
 	s.forcePasswordChange(agencyID, username)
 	log.Printf("Password updated for user: %q [%s] by %q", username, agencyID, session.Username)
+	s.activityLog.Add("user_password_set", username, "Password set by "+session.Username, agencyID)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status":"ok"}`))
@@ -2126,13 +2440,39 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"error":"role must be user, admin, or super_admin"}`))
 		return
 	}
+	if why := s.accountControlRefusal(session, agencyID, username, controlRole); why != "" {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusForbidden, why)
+		return
+	}
 
 	s.mu.RLock()
 	oldRole := ""
+	var dirOwned bool
 	if u, ok := s.users[userKey(agencyID, username)]; ok {
 		oldRole = u.Role
+		dirOwned = s.dirOwnership(u)
 	}
 	s.mu.RUnlock()
+	// The directory sync never disables, renames or deletes an account with
+	// a dashboard role: giving one of its accounts a role (and with it a
+	// dashboard password) takes it out of the directory's hands, which only
+	// a super admin decides.
+	if req.Role != oldRole && dirOwned && !isSuperAdmin(session) {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusForbidden, "This account is managed by the directory: only a super admin can change its role.")
+		return
+	}
+	// Promotion to a dashboard role under a held login name (or one that
+	// looks like it): an account created under that name some other way
+	// must not become the admin that had it (web_name_hold.go).
+	if req.Role != oldRole && (req.Role == "admin" || req.Role == "super_admin") {
+		if why := s.nameHoldRefusal(session, agencyID, username); why != "" {
+			w.Header().Set("Content-Type", "application/json")
+			writeJSONError(w, http.StatusConflict, why)
+			return
+		}
+	}
 	if err := s.UpdateUserRole(agencyID, username, req.Role, req.Password); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -2151,6 +2491,7 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 	// the same role does not.
 	if oldRole != req.Role {
 		s.revokeWebSessions(userKey(agencyID, username), "")
+		s.activityLog.Add("user_role_changed", username, fmt.Sprintf("Role changed from %s to %s by %s", oldRole, req.Role, session.Username), agencyID)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -2193,13 +2534,17 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 		mustChange, curHash = admin.MustChangePassword, admin.PasswordHash
 	}
 	if u, ok := s.users[session.adminKey]; ok {
-		pttName = u.Username
+		// An account the directory manages never gets a phone password
+		// (its phones use device keys): only the dashboard password changes.
+		if !s.dirOwnership(u) {
+			pttName = u.Username
+		}
 	}
 	s.mu.RUnlock()
 	if !mustChange {
 		ip := s.clientIP(r)
 		acct := foldKey(session.adminKey)
-		unreserve, reserved := webPasswordGate.reserve(ip)
+		unreserve, reserved := webPasswordGate.reserve(ip, true) // a session: known for its account
 		if !reserved {
 			refuseAddrBusy(w)
 			return
@@ -2212,7 +2557,7 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 			fmt.Fprintf(w, `{"error":"too many attempts, try again in %d minute(s)"}`, int(left.Minutes())+1)
 			return
 		}
-		unslot, got := webPasswordGate.slot()
+		unslot, got := webPasswordGate.slot(acct) // a session: this account's reserved share
 		if !got {
 			refuseGateBusy(w, webPasswordGate.wait)
 			return
@@ -2271,6 +2616,7 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	}
 	admin.PasswordHash = newHash
 	admin.MustChangePassword = false
+	adminSnap := *admin
 
 	// End every OTHER session of this account (a stolen cookie dies with the
 	// old password); this one carries on under the new hash.
@@ -2284,10 +2630,12 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	// entry too, and changing only the dashboard hash leaves the app unable to
 	// log in with the new password — the two stores must not drift apart.
 	pttSynced := false
-	if user, ok := s.users[session.adminKey]; ok && pttPw != nil && user.Username == pttPw.Name {
+	user, ok := s.users[session.adminKey]
+	byDirectory := ok && s.dirOwnership(user)
+	if ok && !byDirectory && pttPw != nil && user.Username == pttPw.Name {
 		user.Password, user.PasswordHash = pttPw, ""
 		pttSynced = true
-	} else if ok {
+	} else if ok && !byDirectory {
 		log.Printf("Password change: the phone password of %q was not changed (the account changed meanwhile, or no identity key)", username)
 	}
 	s.mu.Unlock()
@@ -2305,7 +2653,11 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.removeInitialPasswordFile(session.adminKey)
+	// The new password ended every known-device cookie of the account
+	// (web_login_known.go); this browser gets a new one.
+	s.setKnownDevice(w, r, foldKey(session.adminKey), &adminSnap)
 	log.Printf("Web admin password changed for: %q [%s]", username, session.AgencyID)
+	s.activityLog.Add("user_password_set", username, "Own dashboard password changed by "+username, session.AgencyID)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"status":"ok"}`))
 }
@@ -2635,6 +2987,9 @@ func (s *Server) handleCreateAgencyAdmin(w http.ResponseWriter, r *http.Request)
 	}
 
 	log.Printf("Created agency admin: %q for agency %s", req.Username, agencyID)
+	if sess := s.getSession(r); sess != nil {
+		s.activityLog.Add("user_created", req.Username, fmt.Sprintf("Agency admin login created in agency %s by %s", agencyID, sess.Username), agencyID)
+	}
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "username": req.Username})
 }
 
@@ -2897,6 +3252,10 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 			w.Write([]byte(`{"error":"invalid expires_in duration (use e.g. 2h, 24h, 168h)"}`))
 			return
 		}
+		if err := checkGuestEventExpiry(dur); err != nil { // account_limits.go
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		t := time.Now().Add(dur)
 		expiresAt = &t
 	}
@@ -2930,6 +3289,10 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 	}
 
 	ev, err := s.CreateGuestEvent(req.Name, ownerAgencyID, req.Channel, expiresAt, createdBy, req.Agencies)
+	if errors.Is(err, errAgencyLimit) {
+		writeJSONError(w, http.StatusConflict, strings.TrimPrefix(err.Error(), errAgencyLimit.Error()+": "))
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		writeErrorBody(w, err.Error())
@@ -3129,6 +3492,12 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	releaseSock, okSock, whySock := openSessionSocket(token, session.adminKey) // web_static.go
+	if !okSock {
+		http.Error(w, whySock, http.StatusTooManyRequests)
+		return
+	}
+	defer releaseSock()
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -3224,6 +3593,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 
 	// Read pump — handles inbound binary audio + JSON channel switch
 	go func() {
+		var lastRefusedNote time.Time // consoleRefusedNotice (dispatch_limits.go)
 		for {
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
@@ -3264,6 +3634,19 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					} `json:"tak"`
 				}
 				if err := json.Unmarshal(data, &msg); err != nil {
+					continue
+				}
+				// Held to a person's pace, per account (dispatch_limits.go);
+				// push-to-talk (press and release) always goes through. A
+				// refused command is never dropped silently: the console is
+				// told what was not done (retest S-C10).
+				if msg.Type != "ptt" && !consoleCommandAllowed(key, time.Now()) {
+					if note := consoleRefusedNotice(&lastRefusedNote, msg.Type, msg.Text, time.Now()); note != nil {
+						select {
+						case dc.Text <- note:
+						default:
+						}
+					}
 					continue
 				}
 				switch msg.Type {
@@ -3616,6 +3999,12 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		"release_notes": release.Body,
 		"release_url":   release.HTMLURL,
 		"assets_found":  planErr == nil,
+		// How the download is checked (updater.go): "signature" when a
+		// release signing key is built in, else "checksum_only".
+		"verification": "checksum_only",
+	}
+	if releaseSigningConfigured() {
+		out["verification"] = "signature"
 	}
 	if planErr != nil {
 		out["message"] = planErr.Error()
@@ -3772,6 +4161,7 @@ func (s *Server) performUpdate(plan *updatePlan) {
 	if _, err := os.Stat(webDir); err == nil {
 		copyDir(webDir, filepath.Join(backupDir, "web"))
 	}
+	pruneUpdateBackups(filepath.Join(installDir, "backups"), 5) // updater.go
 
 	// Stage 4: Install
 	s.setUpdateStatus("installing", 70, "Installing update...", "")
@@ -3814,7 +4204,7 @@ func (s *Server) performUpdate(plan *updatePlan) {
 // server is running on. Releases ship ptt-server-linux (amd64) alongside
 // ptt-server-linux-arm64; the updater must not mix them up.
 func archBinaryAsset() string {
-	if runtime.GOARCH == "arm64" {
+	if updateMachine.goarch == "arm64" {
 		return "ptt-server-linux-arm64"
 	}
 	return "ptt-server-linux"
@@ -3841,7 +4231,7 @@ func (s *Server) stageUpdate(plan *updatePlan, installDir, webDir string) (tmpBi
 	}
 
 	s.setUpdateStatus("verifying", 5, "Downloading checksums...", "")
-	sums, err := fetchReleaseSums(plan.SumsURL, plan.SigURL)
+	sums, err := fetchReleaseSums(plan.SumsURL, plan.SigURL, plan.Tag)
 	if err != nil {
 		// FAIL CLOSED: cannot verify => do not install.
 		return fail(5, "Release checksums could not be verified, update aborted", err)
@@ -3857,6 +4247,9 @@ func (s *Server) stageUpdate(plan *updatePlan, installDir, webDir string) (tmpBi
 	s.setUpdateStatus("verifying", 25, "Verifying binary checksum...", "")
 	if err := sums.verify(tmpBinary, binaryNames(plan.BinaryName)...); err != nil {
 		return fail(25, "Binary checksum verification FAILED, update aborted", err)
+	}
+	if err := checkProgramForThisMachine(tmpBinary); err != nil {
+		return fail(25, "The release's server program is not for this machine, update aborted", err)
 	}
 	os.Chmod(tmpBinary, 0o755)
 	log.Printf("Binary checksum verified successfully")
@@ -3887,8 +4280,10 @@ func (s *Server) stageUpdate(plan *updatePlan, installDir, webDir string) (tmpBi
 // nil) when it matches, (false, nil) on a mismatch, (false, err) when the
 // checksums could not be fetched or have no line for it. Callers treat
 // anything but (true, nil) as fatal.
-func (s *Server) verifyBinaryChecksum(binaryPath, binaryName, checksumURL, sigURL string) (bool, error) {
-	sums, err := fetchReleaseSums(checksumURL, sigURL)
+//
+// tag is the release the file comes from (the signature must be for it).
+func (s *Server) verifyBinaryChecksum(binaryPath, binaryName, checksumURL, sigURL, tag string) (bool, error) {
+	sums, err := fetchReleaseSums(checksumURL, sigURL, tag)
 	if err != nil {
 		return false, err
 	}
@@ -3986,6 +4381,9 @@ type certReloader struct {
 	cert              *tls.Certificate
 	certMod, keyMod   time.Time
 	lastCheck         time.Time
+	// fallback: serving a temporary certificate because the files did not
+	// load (web_tls_fallback.go).
+	fallback bool
 }
 
 func newCertReloader(certFile, keyFile string) (*certReloader, error) {
@@ -4025,7 +4423,9 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		r.lastCheck = time.Now()
 		cm, km, err := r.mtimes()
 		if err != nil {
-			log.Printf("TLS certificate check failed, keeping current certificate: %v", err)
+			if !r.fallback { // the fallback's notice already says so
+				log.Printf("TLS certificate check failed, keeping current certificate: %v", err)
+			}
 		} else if !cm.Equal(r.certMod) || !km.Equal(r.keyMod) {
 			cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
 			if err != nil {
@@ -4033,6 +4433,7 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			} else {
 				r.cert, r.certMod, r.keyMod = &cert, cm, km
 				r.trusted.Store(publiclyTrusted(&cert))
+				r.fallbackEnded()
 				if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 					log.Printf("TLS certificate reloaded: %q, expires %s", leaf.Subject.CommonName, leaf.NotAfter.Format(time.RFC3339))
 				} else {
@@ -4042,4 +4443,14 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		}
 	}
 	return r.cert, nil
+}
+
+// webShownAddr: the dashboard's address for the start-up line: the
+// configured web_bind, or localhost when it listens on every interface.
+func webShownAddr(bind string, port int) string {
+	host := strings.Trim(bind, "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "localhost"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }

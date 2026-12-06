@@ -122,6 +122,75 @@ type Config struct {
 	// with more channels switched on, no channel marker is published (area
 	// markers still are) and the dashboard says so. 0 = the default, 2000.
 	DirMapMarkersMax int `json:"dir_map_markers_max,omitempty"`
+	// OldCredentialFilesDeleteDays: days after which the pre-verifier
+	// credential backups an upgrade left (users.json.before-verifiers-*,
+	// web_admins.json.before-verifiers-*) are deleted, once sign-ins have
+	// worked since (old_credentials.go). Unset = 14; 0 = never.
+	OldCredentialFilesDeleteDays *int `json:"old_credential_files_delete_days,omitempty"`
+	// TakStrictServerCert: a TAK server is accepted on its CA only with a
+	// certificate that says it is a server (server-auth key usage) and
+	// names the configured address; anything else must match the pinned
+	// key (tak_trust.go). Off by default.
+	TakStrictServerCert bool `json:"tak_strict_server_cert,omitempty"`
+	// SelfEnroll turns on the self-service phone enrolment page /enroll
+	// (self_enroll.go; needs single sign-on). Off by default. People are
+	// matched to accounts only by the provider's subject; an old
+	// "self_enroll_match_username" key in config.json is ignored.
+	SelfEnroll bool `json:"self_enroll,omitempty"`
+	// GuestEventsPerAgency caps the guest events an agency admin's agency
+	// may have at once (expired ones do not count; the server admin is not
+	// limited). 0 = the default, 100.
+	GuestEventsPerAgency int `json:"guest_events_per_agency,omitempty"`
+	// LMRBridgesPerAgency caps the LMR bridges an agency admin's agency may
+	// have (the server admin is not limited, up to the block of 50).
+	// 0 = the default, 10.
+	LMRBridgesPerAgency int `json:"lmr_bridges_per_agency,omitempty"`
+	// Per login account (account_limits.go): sessions signed in and joined
+	// at once (0 = default 50), callsign records online (0 = default 75),
+	// and for a guest event's shared QR login both (0 = default 500). Past
+	// one, only a stale session or unit (or the same device's old session)
+	// makes room; otherwise the newcomer is refused.
+	MaxSessionsPerAccount    int `json:"max_sessions_per_account,omitempty"`
+	MaxUnitsPerAccount       int `json:"max_units_per_account,omitempty"`
+	MaxSessionsPerGuestEvent int `json:"max_sessions_per_guest_event,omitempty"`
+	// MaxSessionsPerGuest: sessions and units of one guest invited from
+	// the app (a guest is one person; 0 = default 3, never more than the
+	// account ceilings above). Counted per guest, never against its
+	// inviter.
+	MaxSessionsPerGuest int `json:"max_sessions_per_guest,omitempty"`
+	// MaxOrphanEmergenciesPerAccount: emergencies of one login whose
+	// sign-in has ended and whose unit is offline (0 = default 5); past it
+	// the login's oldest such emergency is cleared (emergency_orphans.go).
+	MaxOrphanEmergenciesPerAccount int `json:"max_orphan_emergencies_per_account,omitempty"`
+	// What may be sent to addresses that sessions moved to without a new
+	// sign-in (session_away.go), in bytes a second: per login account and
+	// destination address (0 = default 262144) and per login account over
+	// all destinations (0 = default 4194304). Bursts are twice these.
+	AwayBytesPerDestination int `json:"away_bytes_per_destination,omitempty"`
+	AwayBytesPerAccount     int `json:"away_bytes_per_account,omitempty"`
+	// MaxGuestEventSessionsPerAddress: how many of a guest event's sessions
+	// and units one address (IPv4, or IPv6 /64) may hold. 0 = no hard cap:
+	// only once the event is 90% full is an address holding half of it
+	// held back.
+	MaxGuestEventSessionsPerAddress int `json:"max_guest_event_sessions_per_address,omitempty"`
+	// Per-agency share of max_clients (account_session_limits.go): once the
+	// server holds 90% of max_clients and has more than one agency, an
+	// agency holding AgencySharePercent of max_clients (0 = default 50,
+	// 100 = no share) or its own number in AgencyMaxClients gets no new
+	// units.
+	AgencySharePercent int            `json:"agency_share_percent,omitempty"`
+	AgencyMaxClients   map[string]int `json:"agency_max_clients,omitempty"`
+	// Radio duty (radio_duty.go): seconds of keying one phone (sign-in
+	// session) has on one radio, refilled one second every two (0 = default
+	// 180), and
+	// seconds a radio may be keyed without a break whoever talks before a
+	// 2-second pause is enforced (0 = default 120).
+	RadioAirtimePerPhoneS int `json:"radio_airtime_per_phone_s,omitempty"`
+	RadioMaxContinuousS   int `json:"radio_max_continuous_s,omitempty"`
+	// DirectorySync: read-only sync of users and agencies from Authentik as
+	// TAK Portal manages them (directory_sync.go, docs/DIRECTORY_SYNC.md).
+	// Off unless "enabled". The API token is never stored here.
+	DirectorySync *DirectorySyncConfig `json:"directory_sync,omitempty"`
 }
 
 // SipGatewayConfig configures the MCX SIP gateway (Step 5 stub).
@@ -186,6 +255,9 @@ var retiredConfigKeys = []struct{ key, note string }{
 	// The repository is public: the updater and the speech-to-text helper
 	// installer use the public release downloads, without a token.
 	{"github_token", "github_token is no longer used and was removed from config.json"},
+	// Self-service phone setup matches a person only by the provider's
+	// subject (self_enroll.go); matching by login name was removed.
+	{"self_enroll_match_username", "self_enroll_match_username is no longer used (self-service phone setup matches people only by their linked single sign-on identity) and was removed from config.json"},
 }
 
 // dropRetiredConfigKeys removes retiredConfigKeys from the config file on
@@ -228,5 +300,8 @@ func (c *Config) Save(filename string) error {
 		// next start treat the self-signed pair as the operator's own.
 		cp.TLSCertFile, cp.TLSKeyFile = "", ""
 	}
+	// The directory sync's environment values stay out of the file
+	// (directory_sync.go, forSave).
+	cp.DirectorySync = cp.DirectorySync.forSave()
 	return writeJSONFileAtomic(filename, &cp)
 }

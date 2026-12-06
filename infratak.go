@@ -29,6 +29,11 @@ package main
 //	MESHRELAY_MANAGE_TOKEN      bearer token for the platform's provisioning calls (/api/managed/*)
 //	MESHRELAY_TLS_SELF_SIGNED   "1": self-signed HTTPS dashboard when no certificate is configured
 //	MESHRELAY_TLS_HOSTS         names/addresses for that certificate (comma-separated)
+//	MESHRELAY_DIRECTORY_SYNC    1 = turn the directory sync on, 0 = off (directory_sync.go)
+//	MESHRELAY_DIRECTORY_URL     Authentik address for the directory sync
+//	MESHRELAY_DIRECTORY_TOKEN_FILE file holding its view-only API token
+//	MESHRELAY_DIRECTORY_TOKEN   the token itself (removed from the environment once read)
+//	MESHRELAY_DIRECTORY_CA_FILE PEM certificate(s) of a private CA for that address
 
 import (
 	"fmt"
@@ -95,6 +100,7 @@ func applyEnvOverrides(c *Config) {
 		c.ManageToken = v
 		os.Unsetenv("MESHRELAY_MANAGE_TOKEN")
 	}
+	applyDirectorySyncEnv(c) // directory_sync.go
 }
 
 // isManaged: a platform installs and updates this server.

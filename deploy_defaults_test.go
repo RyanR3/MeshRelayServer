@@ -89,7 +89,7 @@ func TestInstallServiceUserHasNoSudo(t *testing.T) {
 	if !strings.Contains(src, "useradd --system --no-create-home") || !strings.Contains(src, "nologin") {
 		t.Error("the service user is not a no-login system account")
 	}
-	sudo := regexp.MustCompile(`(?m)^echo "\$\{SERVICE_USER\} ALL=\(root\) NOPASSWD: ([^"]*)" > "\$SUDOERS_FILE"$`).FindStringSubmatch(src)
+	sudo := regexp.MustCompile(`(?m)^\s*echo "\$\{SERVICE_USER\} ALL=\(root\) NOPASSWD: ([^"]*)" > "\$SUDOERS_FILE"$`).FindStringSubmatch(src)
 	if sudo == nil || sudo[1] != "/usr/bin/systemctl restart ${SERVICE_NAME}" {
 		t.Fatalf("sudo rule for the service user: %v", sudo)
 	}

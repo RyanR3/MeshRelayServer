@@ -157,10 +157,12 @@ func (l *failLimiter) size() int {
 // unit, a gateway or the admin locked out with a few packets.
 //
 // An account is only "guarded" when failures arrive from many addresses at
-// once (a distributed guess, acctMax in a window). While guarded, sign-in for
-// that account is accepted only from addresses that signed in to it
-// successfully before — so the people who use the account keep working, and
-// the correct password from a known address always gets through.
+// once (a distributed guess, acctMax in a window; failures from an address
+// that is already locked do not count). While guarded, a password for that
+// account is accepted only from addresses that signed in to it successfully
+// before — so the people who use the account keep working, and the correct
+// password from a known address always gets through. A device key or a QR
+// token (which cannot be guessed) is accepted from anywhere (secure.go).
 //
 // Counting uses the account the request RESOLVES to, never the agency text in
 // the packet: a junk agency name used to give a fresh counter per guess. A
@@ -236,18 +238,33 @@ func (g *signInGuard) blocked(ip string, accounts ...string) (bool, time.Duratio
 
 // failed records a wrong password (the dashboard, the encrypted phone
 // sign-in: both prove a round trip); true when it locked the address or put
-// an account under guard.
+// an account under guard. A failure from an address that is already locked
+// counts against that address only (it keeps it locked): otherwise one
+// stranger address could put any account under guard by itself, which
+// takes failures from several addresses (acctMax, ipMax each).
 func (g *signInGuard) failed(ip string, accounts ...string) bool {
 	if g == nil {
 		return false
 	}
-	locked := g.ips.fail("ip:" + guardAddr(ip))
+	key := "ip:" + guardAddr(ip)
+	if was, _ := g.ips.blocked(key); was {
+		return g.ips.fail(key)
+	}
+	locked := g.ips.fail(key)
 	for _, a := range accounts {
 		if g.acct.fail("acct:" + a) {
 			locked = true
 		}
 	}
 	return locked
+}
+
+// failedAddress records a failure against the address only.
+func (g *signInGuard) failedAddress(ip string) bool {
+	if g == nil {
+		return false
+	}
+	return g.ips.fail("ip:" + guardAddr(ip))
 }
 
 // succeeded remembers the address as one that uses this account.

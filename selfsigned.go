@@ -14,6 +14,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,7 +56,8 @@ func ensureSelfSignedTLS(c *Config) error {
 	if changed {
 		log.Printf("TLS: new self-signed dashboard certificate for %s", strings.Join(selfSignedHosts(c), ", "))
 	}
-	log.Printf("TLS: self-signed dashboard certificate, fingerprint SHA-256 %s (compare it with what your browser shows)", fp)
+	log.Printf("TLS: self-signed dashboard certificate, fingerprint SHA-256 %s (compare it with what your browser shows); "+
+		"public key SHA-256 %s (stays the same when the certificate is re-issued for new addresses)", fp, pubKeyFingerprint(certPath))
 	return nil
 }
 
@@ -114,11 +117,60 @@ func selfSignedCurrent(certPath, keyPath string, hosts []string) bool {
 	if err != nil || time.Until(c.NotAfter) < 30*24*time.Hour {
 		return false
 	}
-	return strings.Join(certHosts(c), ",") == strings.Join(hosts, ",")
+	if strings.Join(certHosts(c), ",") != strings.Join(hosts, ",") {
+		return false
+	}
+	// A damaged key, or one that is not the certificate's, used to stop the
+	// server when the dashboard started: re-issue instead.
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
+		log.Printf("WARNING: TLS: the self-signed dashboard certificate %s and its key %s do not load together (%v); they are re-issued", absPath(certPath), absPath(keyPath), err)
+		return false
+	}
+	return true
+}
+
+// selfSignedKeyReplaced: why the built-in certificate's key was replaced at
+// this start ("" when it was not), for the dashboard notice.
+var selfSignedKeyReplaced atomic.Value
+
+func selfSignedNotices() []securityNotice {
+	out := webTLSFallbackNotices() // web_tls_fallback.go
+	msg, _ := selfSignedKeyReplaced.Load().(string)
+	if msg == "" {
+		return out
+	}
+	return append(out, securityNotice{ID: "self_signed_key_replaced", Title: "The dashboard's HTTPS key was replaced", Text: msg})
+}
+
+// selfSignedKey is the key of the built-in certificate: the one already on
+// disk when it is usable, so that re-issuing the certificate (new
+// addresses, near expiry) keeps the public key and its fingerprint; a new
+// one otherwise. fresh: it must be written.
+func selfSignedKey(keyPath string) (key *ecdsa.PrivateKey, fresh bool, err error) {
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		if b, _ := pem.Decode(raw); b != nil && b.Type == "EC PRIVATE KEY" {
+			if k, err := x509.ParseECPrivateKey(b.Bytes); err == nil && k.Curve == elliptic.P256() {
+				return k, false, nil
+			}
+		}
+		// Damaged: kept aside, a new key is made, and the operator is told
+		// (browsers that accepted the old certificate warn again).
+		aside := fmt.Sprintf("%s.damaged-%s", keyPath, time.Now().Format("20060102-150405"))
+		if os.Rename(keyPath, aside) == nil {
+			os.Chmod(aside, 0o600)
+		}
+		what := fmt.Sprintf("The key of the self-signed dashboard certificate (%s) was damaged, so a new key and certificate were made at this start "+
+			"(the damaged file is kept as %s). Browsers that accepted the old certificate will warn again: compare the new fingerprint in the "+
+			"server log before accepting it. If you did not expect this, check who can write to %s.", absPath(keyPath), absPath(aside), absPath(filepath.Dir(keyPath)))
+		log.Printf("WARNING: TLS: %s", what)
+		selfSignedKeyReplaced.Store(what)
+	}
+	key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return key, true, err
 }
 
 func writeSelfSigned(certPath, keyPath string, hosts []string) error {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, fresh, err := selfSignedKey(keyPath)
 	if err != nil {
 		return err
 	}
@@ -142,15 +194,17 @@ func writeSelfSigned(certPath, keyPath string, hosts []string) error {
 	if err != nil {
 		return err
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return err
-	}
 	if err := os.MkdirAll(selfSignedDir, 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		return fmt.Errorf("writing TLS key: %w", err)
+	if fresh {
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})); err != nil { // 0600
+			return fmt.Errorf("writing TLS key: %w", err)
+		}
 	}
 	return os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
 }

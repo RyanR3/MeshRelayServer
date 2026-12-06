@@ -139,6 +139,13 @@ recipient, by:
   channel (unchanged rule);
 * the unit's agency admin, or the super admin, on the dashboard;
 * the server after 30 minutes without audio or a re-send;
+* the server, for an emergency whose phone is gone (the sign-in that raised
+  it has ended and its unit is offline): after 30 minutes without activity,
+  as any other (the app raises it again if the phone comes back), and at
+  once for the oldest of a
+  login's such emergencies past `max_orphan_emergencies_per_account`
+  (default 5). A raise is never refused for this, and the emergency of a
+  phone that is still signed in or online is never touched;
 * the server, at once, when the **account that raised it** is moved to
   another agency, deleted or disabled (also a guest cut off with the account
   that invited it). The account's phones are signed out of the old agency,
@@ -150,9 +157,82 @@ recipient, by:
 An emergency is always raised under the callsign record the phone is signed
 in as: an alert naming `callsign (anything)` counts as that callsign's own
 (it used to raise a separate emergency per label, tied to no account). One
-phone (one signed-in address) has at most one emergency at a time: an alert
-for a second callsign at the same address, while the first is active, is
-not raised.
+phone (one sign-in) has at most one emergency at a time: an alert for a
+second callsign at the same address, or from the sign-in that raised the
+first (a callsign it has since replaced by joining another), while the first
+is active, is not raised, and the phone is told why in a text. Nothing else
+counts: emergencies raised by other phones of the same login (a crew or a
+guest event sharing it), by sign-ins that have ended, or under callsigns
+another phone has taken over never hold a phone's own emergency back.
+
+**A phone with no place online.** A phone can be signed in without a unit
+online: its JOIN was refused because its login is at
+`max_sessions_per_account` or `max_units_per_account`, its agency has its
+share of a nearly full server, the server is full, or its unit was taken
+off while it was out of coverage. Its emergency is raised all the same: the
+server makes it a unit record for the emergency, outside every ceiling,
+under the callsign it sent (or, when that callsign belongs to another
+account or is not allowed, under its login name, and the phone is told
+which name). The unit is on the channel the alert names, so the phone hears
+it, and the agency is alerted and the phone confirmed as for any unit. It
+does not give the phone an ordinary place: when the emergency is cleared
+the record is taken off again (unless the phone got a place meanwhile) and
+the phone is told. Only when neither name can be used is the emergency not
+raised, and then the phone gets a text saying so and the log says why.
+
+These records are bounded per login: at most 3 at a time (1 for a guest
+invited from the app). A further phone of that login with no unit that
+raises an emergency is never refused: it is attached to the login's record
+with the fewest phones, the emergency is raised (or alerted again) under
+that record's name, and the phone gets its confirmation and a text saying
+under which name it went out (the log says so once a minute per login).
+Because the records sit outside `max_clients`, `max_units_per_account` and
+`max_sessions_per_account` (so a refused phone can always raise), one login
+can take the server past those limits by at most 3 units. A record goes
+when the sign-in that made it ends, as before, and its emergency is then
+one whose phone is gone (section 6); an attached phone that sends its
+emergency again then gets a record of its own or is attached again. A clear from an attached phone does not clear the record's
+emergency (it may be another person's); dispatch can.
+
+**Raise and clear limit.** Each sign-in may change its emergency (a new
+raise or a clear) 6 times at once, then once every 20 seconds; a real user
+raises, perhaps clears by accident and raises again, and clears. Past the
+limit a raise still goes through; a clear is refused: the emergency stays
+active, the phone is sent its emergency again and a text saying when it can
+clear, and dispatch or the dashboard can clear it at any time.
+
+**Charged to the phone that sends it.** On a shared login (a crew, a guest
+event) every phone may act as the login's callsigns: a phone after a
+network change sends from a new sign-in before its unit has moved. So a
+change is charged to the sign-in that sends it, never to the callsign it
+names. A raise naming a callsign that another live phone of the login holds
+(its unit is at that phone, not the same device key, and it has not missed
+a heartbeat) is raised, and the log and the activity log say it came from
+another phone; past the sending phone's limit such a raise is refused and
+that phone is told. The phone holding the callsign may always clear an
+emergency another phone raised in its name: that clear is never refused and
+costs it nothing. A phone that neither raised the emergency nor holds the
+callsign cannot clear it (it is told so); a supervisor account, dispatch
+and the dashboard still can. Toward other
+agencies, a unit's raises and clears go out at once 6 times, then once every
+10 seconds (counted per sign-in that raised the emergency, so another
+phone's cycles under the same callsign never use up a real unit's: a
+sign-in's first raise always goes out at once with full repeats); past
+that a raise reaches them at the next re-evaluation (within 2 seconds) and
+a clear is sent once, without its repeats.
+
+**Re-sends.** The apps repeat an active set every 2 s, then every 5 s, until
+they see the server's copy, and again after a reconnect. A re-send goes on to
+the agency's phones, its consoles, TAK and other agencies' recipients within
+a budget per emergency: 3 at once, then one a second, which no app's cadence
+reaches. Past it, the caller still gets its own copy (the confirmation its
+app waits for) and the position the re-send carried is kept and goes out with
+the next one. The first set and every clear always go out at once.
+The re-sends of all emergencies raised under one login (a crew or a guest
+event with many phones) also share one budget: 10 at once, then two a
+second, whatever number of phones sends them; the two extra copies of a
+clear (below) count against it too, and past it a clear goes out once. The
+first alert of each emergency is never held back by it.
 
 Every clear is a normal one: the agency's phones (with the repeats below),
 its consoles, its TAK 911 cancel, other agencies' recipients, the EMERGENCY

@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"log"
 	"math"
 	"net"
@@ -813,9 +814,13 @@ func (s *Server) broadcastFloorToChannel(key string, data []byte) {
 	channel := s.channels[key]
 	var addrs []*net.UDPAddr
 	if channel != nil {
+		// A private ad-hoc group: its members only (adhoc_access.go).
+		group := s.groupMgr.membersSnapshot(s.adhocKeyOnLocked(agencyFromKey(key), channelNumFromKey(key)))
 		channel.mu.RLock()
 		for _, c := range channel.Clients {
-			addrs = append(addrs, c.Addr)
+			if group.allows(c) {
+				addrs = append(addrs, c.Addr)
+			}
 		}
 		channel.mu.RUnlock()
 	}
@@ -928,28 +933,6 @@ func (s *Server) handleFloorRequest(req *FloorRequest, addr *net.UDPAddr) {
 	}
 }
 
-// otherEmergencyAtAddr returns another callsign of agencyID whose client
-// record is at addr and has an active emergency, or "".
-func (s *Server) otherEmergencyAtAddr(agencyID, user string, addr *net.UDPAddr) string {
-	var users []string
-	for _, e := range s.activeEmergencyCalls(agencyID) {
-		if e.User != user {
-			users = append(users, e.User)
-		}
-	}
-	if len(users) == 0 {
-		return ""
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, u := range users {
-		if c := s.clients[userKey(agencyID, u)]; c != nil && c.Addr != nil && c.Addr.String() == addr.String() {
-			return u
-		}
-	}
-	return ""
-}
-
 // SetUserPriority sets a user's provisioned floor priority (1-4) and persists it.
 // Priority 0 or out-of-range leaves the account's priority as default RESPONDER.
 func (s *Server) SetUserPriority(agencyID, username string, priority int) {
@@ -974,7 +957,7 @@ func (s *Server) handleEmergencyAlert(alert *EmergencyAlert, addr *net.UDPAddr) 
 	// Only the signed-in client itself can raise or cancel its emergency.
 	s.mu.RLock()
 	var client *Client
-	isSupervisor := false
+	isSupervisor, attached := false, false
 	if c := s.senderClient(alert.User, addr); c != nil {
 		cp := *c
 		client = &cp
@@ -986,41 +969,128 @@ func (s *Server) handleEmergencyAlert(alert *EmergencyAlert, addr *net.UDPAddr) 
 	}
 	s.mu.RUnlock()
 	if client == nil {
-		return
+		// A signed-in session without a unit online (its JOIN refused at
+		// a ceiling, or its unit taken off): its emergency is never
+		// dropped (emergency_overflow.go).
+		if !alert.Active {
+			s.emergencyClearWithoutUnit(alert, addr)
+			return
+		}
+		if client, isSupervisor, attached = s.emergencyUnitForSession(alert, addr); client == nil {
+			return
+		}
+		alert.User = client.Username
 	}
 	// The EMERGENCY channel (emergency_channel.go): the alert goes to the
 	// whole agency and dispatch, and the unit's audio moves to that channel
 	// until the emergency is cleared. The working channel is left alone.
 	key := channelKey(client.AgencyID, client.Channel)
+	skey, sid := s.emergencySessionKey(addr)
+	now := time.Now()
 	if alert.Active {
 		first := !s.emergencyActiveFor(client.AgencyID, alert.User)
-		// One emergency per phone: another callsign at this address that is
-		// already in emergency is the one the phone has.
+		// One emergency per session (emergency_session.go): another callsign
+		// this sign-in raised, or one whose record is at this address, is
+		// the emergency this phone already has. Nothing another session of
+		// the account does is counted.
 		if first {
-			if other := s.otherEmergencyAtAddr(client.AgencyID, alert.User, addr); other != "" {
-				if s.lmrTxNote.note("emerg#"+addr.String(), time.Now()) {
-					log.Printf("Emergency from %q [%s] at %s not raised: %q at the same address is already in emergency",
+			s.mu.RLock()
+			other := s.sessionEmergencyLocked(client.AgencyID, alert.User, addr, sid)
+			s.mu.RUnlock()
+			if other != "" {
+				if s.lmrTxNote.noteEvery("emerg#"+skey, now, time.Minute) {
+					log.Printf("Emergency from %q [%s] at %s not raised: %q from the same sign-in is already in emergency",
 						alert.User, client.AgencyID, addr, other)
 				}
+				s.tellEmergency(skey, alert.User, addr, "Your emergency is already active as \""+other+
+					"\" from this phone. Clear that one first to raise it under another callsign.")
 				return
+			}
+			// The raise spends one of the SENDING session's changes. A
+			// raise of a callsign this phone holds is never refused for
+			// it (a clear past it is refused instead); a raise naming a
+			// callsign another live phone of the login holds is refused
+			// past it, so raising in a colleague's name over and over
+			// stops (emergency_session.go).
+			s.mu.RLock()
+			holds := attached || s.sessionHoldsLocked(client, addr)
+			s.mu.RUnlock()
+			if !s.emergChanges.take(skey, now) && !holds {
+				s.emergencyRaiseRefused(skey, client, alert.User, addr)
+				return
+			}
+			if !holds {
+				s.noteRaisedForAnother(client, alert.User, addr)
 			}
 		}
 		var fix *emergencyFix
 		if alert.HasFix {
 			fix = &emergencyFix{Lat: alert.Lat, Lon: alert.Lon, At: time.Now()}
 		}
-		s.raiseEmergencyAt(client.AgencyID, alert.User, client.Channel, fix)
+		s.raiseEmergencyFrom(client.AgencyID, alert.User, client.Channel, fix, addr.String(), sid)
+		if attached {
+			// Attached to another session's record: the confirmation
+			// went to that record's phone, so this one gets its own.
+			s.sendPacket(s.emergencyAlertPacket(key, client.Channel, alert.User, true), addr)
+		}
+		if first {
+			s.noteEmergencySession(client.AgencyID, alert.User, addr.String(), sid)
+		}
 		// MCX Step 5: propagate an emergency set to the external MCX platform.
 		if first && s.sipGateway != nil {
 			s.sipGateway.OnEmergencyAlert(key, userMCXID(alert.User, client.AgencyID, s.config.McpttDomain))
 		}
 		return
 	}
-	if s.clearEmergency(client.AgencyID, alert.User, alert.User) {
-		return
+	if e := s.emergencyFor(client.AgencyID, alert.User); e != nil {
+		raiser := (sid != 0 && e.SessionID == sid) || (e.SessionID == 0 && e.Session == addr.String())
+		s.mu.RLock()
+		holds := s.sessionHoldsLocked(client, addr)
+		s.mu.RUnlock()
+		switch {
+		case raiser:
+			// The session's own raise and clear: a clear spends one of
+			// its changes; past the limit the emergency stays active and
+			// the phone is told.
+			if !s.emergChanges.take(skey, now) {
+				s.emergencyClearRefused(skey, client, alert.User, addr)
+				return
+			}
+		case holds:
+			// The unit's own phone clearing an emergency another phone of
+			// the login raised in its name: never refused, never charged
+			// to this phone (emergency_session.go).
+		case isSupervisor:
+			// A supervisor account is entitled to clear it, within its
+			// own phone's change limit.
+			if !s.emergChanges.take(skey, now) {
+				s.tellEmergency(skey, alert.User, addr, fmt.Sprintf("Emergencies cleared too often from this phone: "+
+					"try again in %d seconds, or clear them from the dashboard.", int(emergencyChangeEvery.Seconds())))
+				return
+			}
+			if s.clearEmergency(client.AgencyID, alert.User, "a supervisor's phone of the same login") {
+				return
+			}
+		default:
+			s.tellEmergency(skey, alert.User, addr, "This emergency was raised from another phone of this login: "+
+				"only that phone, the unit's own phone or dispatch can clear it.")
+			if s.lmrTxNote.noteEvery("emergnotown#"+skey, now, time.Minute) {
+				log.Printf("Emergency clear of %q [%s] from %s refused: this phone neither raised it nor holds the callsign",
+					alert.User, client.AgencyID, addr)
+			}
+			return
+		}
+		if (raiser || holds) && s.clearEmergency(client.AgencyID, alert.User, alert.User) {
+			return
+		}
 	}
-	if isSupervisor {
+	if isSupervisor && s.emergencyOnChannel(client.AgencyID, client.Channel) {
 		// A supervisor's cancel: the emergencies raised on their channel.
+		if !s.emergChanges.take(skey, now) {
+			s.tellEmergency(skey, alert.User, addr, fmt.Sprintf("Emergencies cleared too often from this phone: "+
+				"try again in %d seconds, or clear them from the dashboard.", int(emergencyChangeEvery.Seconds())))
+			return
+		}
 		s.clearEmergenciesOnChannel(client.AgencyID, client.Channel, alert.User)
 		return
 	}

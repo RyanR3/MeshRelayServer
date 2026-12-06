@@ -39,7 +39,10 @@ func (s *Server) identityTarget(r *http.Request, sess *WebSession) (agencyID, us
 }
 
 func identityError(w http.ResponseWriter, err error) {
+	var hr *httpRefusal
 	switch {
+	case errors.As(err, &hr):
+		writeJSONError(w, hr.code, hr.msg)
 	case errors.Is(err, errNotFound):
 		writeJSONError(w, http.StatusNotFound, "user not found")
 	case errors.Is(err, errDisableSelf), errors.Is(err, errDisableForbidden):
@@ -69,6 +72,7 @@ func (s *Server) handleSetUserDisabled(disable bool) http.HandlerFunc {
 			}
 		}
 		agencyID, username := s.identityTarget(r, sess)
+		self, targetAdmin := s.passwordTargetLocked(sess, agencyID, username)
 		req := disableRequest{agencyID: agencyID, username: username, callerKey: sess.adminKey,
 			callerName: sess.Username, callerAgency: sess.AgencyID, callerSuper: isSuperAdmin(sess)}
 		if !disable {
@@ -78,6 +82,9 @@ func (s *Server) handleSetUserDisabled(disable bool) http.HandlerFunc {
 		if err != nil {
 			identityError(w, err)
 			return
+		}
+		if disable && !res.Already && targetAdmin && !self {
+			s.peerAdminAction(sess, agencyID, username, "disabled", "") // web_name_hold.go
 		}
 		out := map[string]interface{}{"status": "ok", "disabled": disable, "unchanged": res.Already,
 			"guests": res.Guests}

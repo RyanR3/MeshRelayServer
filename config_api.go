@@ -74,6 +74,8 @@ var configEditable = map[string]configSetter{
 	"recording_retention_days":   setNonNegInt(func(c *Config) *int { return &c.RecordingRetentionDays }, 3650),
 	"dir_channels_per_agency":    setNonNegInt(func(c *Config) *int { return &c.DirChannelsPerAgency }, 100000),
 	"dir_map_markers_max":        setNonNegInt(func(c *Config) *int { return &c.DirMapMarkersMax }, 100000),
+	"guest_events_per_agency":    setNonNegInt(func(c *Config) *int { return &c.GuestEventsPerAgency }, 100000),
+	"lmr_bridges_per_agency":     setNonNegInt(func(c *Config) *int { return &c.LMRBridgesPerAgency }, 1000),
 	"adhoc_group_audio_tag":      setBool(func(c *Config) *bool { return &c.AdhocGroupAudioTag }),
 	"min_client_versions":        setMinClientVersions, // client_version.go
 	"refuse_unversioned_clients": setBool(func(c *Config) *bool { return &c.RefuseUnversionedClients }),
@@ -178,6 +180,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	for _, k := range changed {
 		configEditable[k](s.config, req[k])
 	}
+	s.selfEnrollConfigChangedLocked() // self_enroll.go: switched off ends the page's codes
 	s.mu.Unlock()
 
 	if err := s.saveConfig(); err != nil {

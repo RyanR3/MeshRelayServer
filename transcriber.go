@@ -528,7 +528,7 @@ func (r *Recorder) appendTranscript(info RecordingInfo, line transcriptLine) {
 	b, _ := json.Marshal(line)
 	r.indexMu.Lock()
 	defer r.indexMu.Unlock()
-	f, err := os.OpenFile(filepath.Join(r.dir, day, "transcripts.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	f, err := os.OpenFile(filepath.Join(r.dir, day, "transcripts.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		log.Printf("Transcripts: %v", err)
 		return
@@ -570,7 +570,7 @@ func (t *Transcriber) setInstall(stage string, progress int, msg, errMsg string)
 }
 
 func (t *Transcriber) saveSettings() error {
-	if err := os.MkdirAll(t.dir, 0o750); err != nil {
+	if err := os.MkdirAll(t.dir, 0o700); err != nil {
 		return err
 	}
 	return writeJSONFileAtomic(filepath.Join(t.dir, "settings.json"), t.settings)
@@ -589,7 +589,7 @@ func helperAssets() []string {
 
 func (t *Transcriber) runInstall(modelName string) {
 	m := findTranscribeModel(modelName)
-	if err := os.MkdirAll(t.dir, 0o750); err != nil {
+	if err := os.MkdirAll(t.dir, 0o700); err != nil {
 		t.setInstall("error", 0, "", "cannot create "+t.dir+": "+err.Error()+unwritableDirHint)
 		return
 	}
@@ -808,6 +808,12 @@ func (t *Transcriber) fetchHelpers() ([]string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
 		return nil, fmt.Errorf("bad GitHub response")
 	}
+	// The helper must come from this server's own release: an answer for
+	// another one (an older release offered for this version) is refused.
+	// The signature, when checked, is bound to the tag as well.
+	if Version != "dev" && Version != "" && rel.TagName != Version {
+		return nil, fmt.Errorf("GitHub answered the request for release %s with release %q; not installed", Version, printable(rel.TagName, 40))
+	}
 	urls := map[string]string{}
 	sums := ""
 	for _, a := range rel.Assets {
@@ -832,7 +838,7 @@ func (t *Transcriber) fetchHelpers() ([]string, error) {
 			lastErr = err
 			continue
 		}
-		ok, err := t.s.verifyBinaryChecksum(tmp, name, sums, urls["SHA256SUMS.sig"])
+		ok, err := t.s.verifyBinaryChecksum(tmp, name, sums, urls["SHA256SUMS.sig"], rel.TagName)
 		if err != nil || !ok {
 			os.Remove(tmp)
 			lastErr = fmt.Errorf("%s failed checksum verification", name)

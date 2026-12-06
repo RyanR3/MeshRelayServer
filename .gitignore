@@ -61,3 +61,6 @@ logs/
 # Shared channels and channel pictures (runtime data)
 dir_channels.json
 channel_images/
+
+# Release signature (build.sh writes it next to SHA256SUMS)
+SHA256SUMS.sig

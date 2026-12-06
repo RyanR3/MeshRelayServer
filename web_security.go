@@ -48,6 +48,7 @@ func (s *Server) createWebSession(adminKey string, admin *WebAdmin) string {
 			delete(s.webSessions, t)
 		}
 	}
+	s.makeRoomForWebSessionLocked(adminKey) // web_static.go
 	s.webSessions[token] = sess
 	s.mu.Unlock()
 	return token
@@ -105,6 +106,11 @@ func (s *Server) sessionFor(token string) *WebSession {
 // adminKey except the one whose token is keep (pass "" to end them all).
 // Caller holds s.mu for writing.
 func (s *Server) revokeWebSessionsLocked(adminKey, keep string) int {
+	if keep == "" {
+		// Every session ends: so do the account's known-device cookies and
+		// known addresses (web_login_known.go).
+		s.forgetKnownLocked(adminKey)
+	}
 	n := 0
 	for t, sess := range s.webSessions {
 		if sess.adminKey == adminKey && t != keep {
@@ -220,6 +226,10 @@ var apiRolePolicy = map[string]int{
 	"PUT /api/my-agency/recording":                   allowAdmins,
 	"GET /api/my-agency/guest-invites":               allowAdmins,
 	"PUT /api/my-agency/guest-invites":               allowAdmins,
+	"GET /api/my-agency/self-enroll":                 allowAdmins, // self_enroll.go: the agency's switch
+	"PUT /api/my-agency/self-enroll":                 allowAdmins,
+	"GET /api/self-enroll/notices":                   allowAdmins, // self_enroll.go: scoped to the agency
+	"POST /api/self-enroll/notices/dismiss":          allowAdmins,
 	"GET /api/agencies/discoverable":                 allowAdmins,
 	"GET /api/my-agency/mutual-aid":                  allowAdmins,
 	"GET /api/mutual-aid/requests":                   allowAdmins,
@@ -369,6 +379,9 @@ func validateNewAccountName(v string) error {
 	}
 	if i := strings.IndexAny(v, "|="); i >= 0 {
 		return fmt.Errorf("username must not contain %q", v[i])
+	}
+	if dirSyncActorName(v) {
+		return fmt.Errorf("username %q is reserved: the directory sync signs its changes with it", v)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"net"
 	"sync"
@@ -116,5 +117,50 @@ func TestDispatchStrangersGetNoQueues(t *testing.T) {
 	s.dispatch.mu.Unlock()
 	if queues != 1 {
 		t.Fatalf("%d queues for one signed-in address", queues)
+	}
+}
+
+// R-A3: 0x44 packets that name a live session number (sent in clear in every
+// packet) from thousands of ports used to get a queue and a worker each
+// before any of them was authenticated: about 6 kB per port, not given
+// back. They now go to the shared pool; the phone's real move still works.
+func TestRA3SprayNamingALiveSessionGetsNoQueues(t *testing.T) {
+	s, sink := newSecServer(t)
+	home := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 80), Port: 41080}
+	p := signedInPhone(t, s, sink, home)
+	junk := make([]byte, 60)
+	for port := 1; port <= 20000; port++ {
+		rand.Read(junk[9:])
+		pkt := append([]byte(nil), junk...)
+		pkt[0] = PacketTypeSecData
+		binary.BigEndian.PutUint32(pkt[1:5], p.sid)
+		binary.BigEndian.PutUint32(pkt[5:9], uint32(port))
+		s.dispatchPacket(pkt, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 2), Port: port})
+	}
+	s.dispatch.mu.Lock()
+	queues := len(s.dispatch.q)
+	s.dispatch.mu.Unlock()
+	if queues > 1 {
+		t.Fatalf("%d per-source queues for 20000 ports naming a live session", queues)
+	}
+	// The phone's genuine packet from a new address still moves the session
+	// (through the shared pool), and that address then gets its queue.
+	lte := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 80), Port: 43080}
+	p.send++
+	s.dispatchPacket(p.sealAt(p.send, heartbeatPacket("unit1")), lte)
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.isAuthenticated(lte) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !s.isAuthenticated(lte) {
+		t.Fatal("the phone's move through the dispatcher did not happen")
+	}
+	p.send++
+	s.dispatchPacket(p.sealAt(p.send, heartbeatPacket("unit1")), lte)
+	s.dispatch.mu.Lock()
+	_, own := s.dispatch.q[lte.String()]
+	s.dispatch.mu.Unlock()
+	if !own {
+		t.Fatal("the session's new address got no queue of its own")
 	}
 }

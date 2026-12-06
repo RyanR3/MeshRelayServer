@@ -215,6 +215,13 @@ func (s *Server) createInvitedGuest(req *GuestInviteRequest, addr *net.UDPAddr) 
 	for i := 2; ; i++ {
 		_, taken := s.users[userKey(inviter.AgencyID, username)]
 		taken = taken || s.formerLoginOwnerLocked(inviter.AgencyID, username, nil) != nil
+		// A login name held after an admin was deleted or renamed (or one
+		// that looks like it) counts as taken (web_name_hold.go).
+		if e, held := s.heldNameLike(inviter.AgencyID, username); !taken && held {
+			log.Printf("Guest invite: %q [%s] asked for %q, held (%q); using another name",
+				inviter.Username, inviter.AgencyID, username, e.Name)
+			taken = true
+		}
 		if !taken {
 			if c, _ := s.findClientByUsername(username); c == nil {
 				break

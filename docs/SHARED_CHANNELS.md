@@ -462,6 +462,15 @@ FLOOR_PREEMPTED "Transmit limit"; the dispatch console shows "Transmit limit:
 apps show their own wording for the same packet). The gateway app's own transmit timeout and
 unkey hold apply to whatever it is sent, so they hold through the link too.
 
+On top of it, per radio (radio_duty.go): each phone has 180 seconds of
+keying on one radio, refilled one second every two (`radio_airtime_per_phone_s`;
+per phone, so the phones of a shared crew login never spend each other's),
+so short pauses do not give it a fresh minute for ever; and a radio keyed
+without a break of more than a second for 120 seconds, whoever talks
+(`radio_max_continuous_s`), is held off for 2 seconds so it unkeys. Units
+answering each other leave the radio unkeyed between overs and never meet
+either rule.
+
 The server's limit and the gateway's own time-out are set separately and do
 not know of each other: the server's is fixed (60 s per talker, from its first
 frame after a second of silence), the Pi bridge's is `radio_tx_timeout_s` on

@@ -105,7 +105,7 @@ func TestAdhocGroupAudioReachesPartnerAgencyMember(t *testing.T) {
 	s.groupMgr = NewGroupManager(s)
 	key := channelKey("a1", 10)
 	s.groupMgr.CreateAdhoc(key, 10, "Task Force", GroupTypePreconfigured, "u1", 0)
-	s.groupMgr.addMember(key, "u2") // u2 is in a2, a linked agency
+	s.groupMgr.addMember(key, "a2", "u2") // u2 is in a2, a linked agency
 
 	got := s.groupMgr.adhocMembersOf(key)
 	found := false
@@ -171,7 +171,7 @@ func TestFindAdhocForSpeakerBothDirections(t *testing.T) {
 	s.groupMgr = NewGroupManager(s)
 	key := channelKey("a1", 10) // created by u1 in agency a1
 	s.groupMgr.CreateAdhoc(key, 10, "Task Force", GroupTypePreconfigured, "medic1", 0)
-	s.groupMgr.addMember(key, "engine7") // invited from partner agency a2
+	s.groupMgr.addMember(key, "a2", "engine7") // invited from partner agency a2
 
 	// Creator speaking, from its own agency.
 	if got := s.findAdhocForSpeaker("medic1", "a1", 10); got != key {

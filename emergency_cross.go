@@ -118,6 +118,12 @@ type crossCall struct {
 	// rename must not clear and re-ring every alert). Relabelled only when
 	// the label has become a name in that agency (crossStableLabelLocked).
 	labels map[string]string
+	// noRepeat: the unit is past its cross-agency change budget; its clear
+	// is sent once, without the two repeats.
+	noRepeat bool
+	// budget: the key of the change budget it was raised under (the
+	// raising sign-in's, crossBudgetKey).
+	budget string
 }
 
 // crossEmergencies is the server's cross-agency emergency state. Lock
@@ -130,9 +136,58 @@ type crossEmergencies struct {
 	doneGen   uint64
 	lastRun   time.Time
 	reconcile sync.Mutex // one evaluation at a time
+	// changes: per raising sign-in (crossBudgetKey), the raises and clears
+	// sent at once to other agencies (crossChangeBurst, then one every
+	// crossChangeEvery), kept across raise/clear cycles. Past it a raise
+	// reaches other agencies at the next re-evaluation (within
+	// crossRecheckEvery) and a clear is not repeated. It was kept per
+	// callsign, so another account cycling a free callsign spent the
+	// budget of the real unit that used it next (its raise reached partners
+	// late, its clear without repeats); a session's own first raise now
+	// always goes out at once with full repeats. Many sessions of one login
+	// share the login's repeat budget (emergency_session.go). Under mu.
+	changes map[string]*tokenBucket
+}
+
+// Per caller: raises and clears sent at once to other agencies.
+const (
+	crossChangeBurst = 6
+	crossChangeEvery = 10 * time.Second
+)
+
+// takeChangeLocked spends one of the caller's cross-agency changes. Caller
+// holds x.mu.
+func (x *crossEmergencies) takeChangeLocked(key string, now time.Time) bool {
+	if x.changes == nil {
+		x.changes = map[string]*tokenBucket{}
+	}
+	b := x.changes[key]
+	if b == nil {
+		if len(x.changes) >= 8192 {
+			full := monoNanos(now) - int64(crossChangeBurst)*crossChangeEvery.Nanoseconds()
+			for k, v := range x.changes {
+				if v.last < full {
+					delete(x.changes, k)
+				}
+			}
+		}
+		b = &tokenBucket{}
+		x.changes[key] = b
+	}
+	return b.take(monoNanos(now), 1/crossChangeEvery.Seconds(), crossChangeBurst)
 }
 
 func crossCallKey(agency, user string) string { return agency + "|" + user }
+
+// crossBudgetKey: whose cross-agency change budget agency's user's
+// emergency spends: the sign-in that raised it, else (a console, or a
+// raise the server made) the callsign. Caller must not hold emergMu.
+func (s *Server) crossBudgetKey(agency, user string) string {
+	if e := s.emergencyFor(agency, user); e != nil && e.SessionID != 0 {
+		return "sid:" + strconv.FormatUint(e.SessionID, 10)
+	}
+	return crossCallKey(agency, user)
+}
 
 func (s *Server) crossEmergencyEnabled() bool {
 	return s.config == nil || s.config.CrossAgencyEmergency == nil || *s.config.CrossAgencyEmergency
@@ -464,7 +519,7 @@ func (s *Server) crossAlertLocked(out []crossSend, r *crossRecip, cc *crossCall,
 	if active {
 		// A set: earlier clears of this label must not follow it.
 		s.clearRepeats.cancel(cc.agency, cc.user, r.label, r.key, true)
-	} else {
+	} else if !cc.noRepeat {
 		// A clear goes twice more (emergency_repeat.go).
 		s.clearRepeats.add(&clearRepeat{first: time.Now(), agency: cc.agency, unit: cc.user, user: r.label,
 			foreign: true, keys: []string{r.key}, pkt: pkt})
@@ -492,20 +547,28 @@ func (s *Server) deliverCross(sends []crossSend) {
 // gets the set again; new ones are found. Caller must not hold s.mu.
 func (s *Server) crossEmergencyRaised(agency, user string) {
 	lat, lon, ok := s.unitPosition(agency, user)
+	budget := s.crossBudgetKey(agency, user)
 	x := &s.xemerg
 	x.mu.Lock()
 	if x.calls == nil {
 		x.calls = map[string]*crossCall{}
 	}
 	cc := x.calls[crossCallKey(agency, user)]
+	now := time.Now()
+	later := false
 	if cc == nil {
-		cc = &crossCall{agency: agency, user: user, since: time.Now(), recips: map[string]*crossRecip{}}
+		cc = &crossCall{agency: agency, user: user, since: now, recips: map[string]*crossRecip{}, budget: budget}
 		x.calls[crossCallKey(agency, user)] = cc
+		// A new raise past the raising session's change budget: other
+		// agencies get it at the tick's next re-evaluation, not at once.
+		later = !x.takeChangeLocked(budget, now)
 	}
 	cc.resend = true
 	cc.hasFix, cc.lat, cc.lon = ok, lat, lon
 	x.mu.Unlock()
-	s.reconcileCrossEmergencies()
+	if !later {
+		s.reconcileCrossEmergencies()
+	}
 }
 
 // crossEmergencyCleared: the emergency ended (the caller, a supervisor of its
@@ -518,6 +581,9 @@ func (s *Server) crossEmergencyCleared(agency, user string) {
 	x.mu.Lock()
 	cc := x.calls[crossCallKey(agency, user)]
 	delete(x.calls, crossCallKey(agency, user))
+	if cc != nil && len(cc.recips) > 0 && !x.takeChangeLocked(nonEmpty(cc.budget, crossCallKey(agency, user)), time.Now()) {
+		cc.noRepeat = true
+	}
 	x.mu.Unlock()
 	if cc == nil {
 		return

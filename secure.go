@@ -331,6 +331,20 @@ func (s *Server) secDeriveHello(eC, cNonce []byte, addr string, slot int64) (*se
 	return k, nil
 }
 
+// secSlotBase anchors the hello time slots. A slot is counted on the
+// monotonic clock from the wall-clock time at start-up, so it never goes
+// back within a run: a wall clock set back (an NTP step, a board without a
+// real-time clock) used to bring an earlier slot back, and a recorded step 3
+// of that slot could then verify again after its memory entry was gone
+// (forgetHsLocked keeps it for secHsLife of monotonic time). Across a
+// restart the hello keys change anyway (serverSecretKey is made at start).
+var secSlotBase = time.Now()
+
+// secSlot is the hello time slot at now.
+func secSlot(now time.Time) int64 {
+	return (secSlotBase.UnixNano() + now.Sub(secSlotBase).Nanoseconds()) / int64(secHelloSlot)
+}
+
 func secCookie(addr string, slot int64) []byte {
 	mac := hmac.New(sha256.New, serverSecretKey())
 	mac.Write([]byte("MRS1-cookie"))
@@ -361,7 +375,23 @@ type secSession struct {
 	// Moves to a new address (secMoveAddr): a budget, and when a refused
 	// one was last logged. Under mu.
 	moves     tokenBucket
+	refunds   tokenBucket // moves given back by moves back (secMoveSessionLocked)
 	moveNoted time.Time
+	// home: the address the session signed in from, the only one the phone
+	// has PROVED it receives at (it answered the hello reply sent there).
+	// Set when the session is made, never changed. While the session is
+	// elsewhere ("away", session_away.go), large replies are limited and
+	// for a while copies also go home.
+	home       *net.UDPAddr
+	away       atomic.Bool  // addr != home (read without mu on every send)
+	awaySince  time.Time    // when it left home; under mu
+	credit     tokenBucket  // bytes of large replies allowed to the away address; under mu
+	own        tokenBucket  // bytes of everything else allowed to the away address; under mu
+	limitNote  time.Time    // when a limited reply was last logged; under mu
+	movesSeen  int          // moves not logged one by one (noteMove); under mu
+	moveLogged time.Time    // when a move was last logged; under mu
+	prev       *net.UDPAddr // the address before the last move; under mu
+	acct       string       // the login account it signed in as (session_away.go)
 }
 
 type secTable struct {
@@ -369,6 +399,11 @@ type secTable struct {
 	byID   map[uint32]*secSession
 	byAddr map[string]*secSession
 	byHs   map[[32]byte]*secSession
+	// spent: handshakes (step 3 hashes) whose session was replaced or has
+	// ended, until their step 3 could no longer verify (forgetHsLocked). A
+	// step 3 is never accepted twice: a replay made a second session with
+	// the same keys and the counter back at 1 (an AES-GCM nonce reused).
+	spent map[[32]byte]time.Time
 
 	count      int64 // sessions in the table (atomic)
 	helloCount int64 // hellos in the current second (atomic)
@@ -384,6 +419,7 @@ func (t *secTable) init() {
 		t.byID = map[uint32]*secSession{}
 		t.byAddr = map[string]*secSession{}
 		t.byHs = map[[32]byte]*secSession{}
+		t.spent = map[[32]byte]time.Time{}
 	}
 }
 
@@ -486,23 +522,66 @@ func (s *Server) secReap(now time.Time) {
 		signedIn[a] = true
 	}
 	s.mu.RUnlock()
+	var ips []net.IP
 	s.sec.mu.Lock()
 	for id, ss := range s.sec.byID {
 		ss.mu.Lock()
 		addr := ss.addr.String()
+		if ss.closing.IsZero() && signedIn[addr] {
+			ips = append(ips, ss.addr.IP)
+		}
 		gone := (!ss.closing.IsZero() && now.Sub(ss.closing) > secClosingLife) ||
 			(ss.closing.IsZero() && !signedIn[addr] && now.Sub(ss.created) > time.Minute)
 		ss.mu.Unlock()
 		if gone {
 			delete(s.sec.byID, id)
-			delete(s.sec.byHs, ss.hsHash)
+			s.sec.forgetHsLocked(ss, now)
 			if s.sec.byAddr[addr] == ss {
 				delete(s.sec.byAddr, addr)
 			}
 		}
 	}
+	for h, until := range s.sec.spent {
+		if now.After(until) {
+			delete(s.sec.spent, h)
+		}
+	}
 	atomic.StoreInt64(&s.sec.count, int64(len(s.sec.byID)))
 	s.sec.mu.Unlock()
+	s.awayAccts.prune(now)
+	// Addresses with phones signed in come first for new sign-ins
+	// (handshake_gate.go).
+	s.hsGate.live(ips)
+}
+
+// secHsLife: how long after a session was made its step 3 could still
+// verify: the hello's time slot and the next one (handleSecAuth), plus a
+// margin for clock steps between the two reads.
+const secHsLife = 2*secHelloSlot + 2*time.Second
+
+// forgetHsLocked takes a session's handshake out of the table and, while its
+// step 3 could still verify, remembers it as spent. Caller holds t.mu.
+func (t *secTable) forgetHsLocked(ss *secSession, now time.Time) {
+	if t.byHs[ss.hsHash] == ss {
+		delete(t.byHs, ss.hsHash)
+	}
+	if until := ss.created.Add(secHsLife); now.Before(until) {
+		if t.spent == nil {
+			t.spent = map[[32]byte]time.Time{}
+		}
+		t.spent[ss.hsHash] = until
+	}
+}
+
+// hsSeenLocked: the step 3 with this hash made a session already. The live
+// session is returned when there is one (its reply is sent again), nil when
+// it was replaced or has ended. Caller holds t.mu (read or write).
+func (t *secTable) hsSeenLocked(th3 [32]byte) (prev *secSession, seen bool) {
+	if prev = t.byHs[th3]; prev != nil {
+		return prev, true
+	}
+	_, seen = t.spent[th3]
+	return nil, seen
 }
 
 // --- packet entry points --------------------------------------------------------
@@ -545,26 +624,27 @@ func (s *Server) handleSecHello(data []byte, addr *net.UDPAddr) {
 	if len(data) < 2+32+16 || data[1] != secVersion {
 		return
 	}
-	if locked, _, _ := s.pttAuthLimit.blocked(addr.IP.String()); locked {
-		s.hsGate.drop(hsDropLocked)
-		return
-	}
+	// An address locked out for wrong passwords is still answered: phones
+	// behind it that sign in with a device key or a QR (credentials nobody
+	// can guess) are let in (handleSecAuth). Its hellos take from the same
+	// budgets as anyone's.
 	now := time.Now()
-	slot := now.UnixNano() / int64(secHelloSlot)
+	slot := secSlot(now)
 	// Under a flood, key agreement only for addresses that proved they can
 	// receive (returned the cookie).
 	sec := now.Unix()
 	if atomic.SwapInt64(&s.sec.helloSec, sec) != sec {
 		atomic.StoreInt64(&s.sec.helloCount, 0)
 	}
-	retry := func() {
+	retry := func(why int) {
+		s.hsGate.cookie(why)
 		// 18 bytes: smaller than any hello, so not an amplifier.
 		out := append([]byte{PacketTypeSecRetry, secVersion}, secCookie(addr.String(), slot)...)
 		s.sendRaw(out, addr)
 	}
 	cookieOK := helloCookieOK(data, addr, slot)
 	if atomic.AddInt64(&s.sec.helloCount, 1) > secHelloBurst && !cookieOK {
-		retry()
+		retry(hsCookieRate)
 		return
 	}
 	// The 115-byte reply is larger than an unpadded hello (50 bytes). Such
@@ -573,19 +653,25 @@ func (s *Server) handleSecHello(data []byte, addr *net.UDPAddr) {
 	// receives at this address (amplification.go). A returned cookie or a
 	// hello padded to the reply's size is always answered.
 	if !cookieOK && !s.unauthReplyAllowed(len(data), secHelloReplyLen, addr) {
-		retry()
+		retry(hsCookieReply)
 		return
 	}
-	// The key agreement's CPU budget (handshake_gate.go).
-	if !s.hsGate.allowHello(addr) {
-		retry()
+	// The key agreement's CPU budget (handshake_gate.go). A hello with a
+	// valid cookie is served from a pool that cookie-less (possibly forged)
+	// hellos cannot use up.
+	if !s.hsGate.allowHello(addr, cookieOK) {
+		if cookieOK {
+			retry(hsCookieProven)
+		} else {
+			retry(hsCookieBudget)
+		}
 		return
 	}
 	k, err := s.secDeriveHello(data[2:34], data[34:50], addr.String(), slot)
 	if err != nil {
 		return
 	}
-	s.hsGate.markHello(addr, slot)
+	s.hsGate.markHello(addr, slot, cookieOK)
 	// reply: 0x41 | ver | slot | eS[32] | S[32] | sNonce[16] | tag[32]
 	out := make([]byte, 0, 3+32+32+16+32)
 	out = append(out, PacketTypeSecHelloReply, secVersion, k.slot)
@@ -611,7 +697,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		return
 	}
 	now := time.Now()
-	cur := now.UnixNano() / int64(secHelloSlot)
+	cur := secSlot(now)
 	var slot int64 = -1
 	for _, c := range []int64{cur, cur - 1} {
 		if byte(c) == data[2] {
@@ -622,9 +708,10 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		return // hello too old: the phone starts again
 	}
 	// Before any key agreement: an address locked out of the encrypted
-	// sign-in, and the CPU budget (handshake_gate.go). A locked address is
-	// not answered (its hellos are not either).
-	if locked, _, _ := s.pttAuthLimit.blocked(addr.IP.String()); locked {
+	// sign-in, and the CPU budget (handshake_gate.go). From a locked address
+	// only an auth that follows a hello reply sent there is opened (junk
+	// costs nothing).
+	if locked, _, _ := s.pttAuthLimit.blocked(addr.IP.String()); locked && !s.hsGate.marked(addr, slot) {
 		s.hsGate.drop(hsDropLocked)
 		return
 	}
@@ -644,11 +731,16 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 	th3 := secHash([]byte("MRS1-th3"), k.th1[:], nonce, ctHash[:])
 
 	// The phone repeated its auth (our reply was lost): same answer again.
+	// The auth of a session that was replaced or has ended is not answered
+	// (a replay of it would make a session with the same keys).
 	s.sec.mu.RLock()
-	prev := s.sec.byHs[th3]
+	prev, seen := s.sec.hsSeenLocked(th3)
 	s.sec.mu.RUnlock()
 	if prev != nil {
 		s.sendRaw(prev.reply, addr)
+		return
+	}
+	if seen {
 		return
 	}
 
@@ -726,10 +818,31 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		accts = []string{"?:" + strings.ToLower(strings.TrimSpace(username))}
 	}
 	ip := addr.IP.String()
+	keysOnly := false
 	if locked, _, _ := s.pttAuthLimit.blocked(ip, accts...); locked {
-		s.preauthLog.lockedRefusal()
-		fail("Too many attempts — try again in a few minutes")
-		return
+		// Locked for wrong passwords: the address (ten from it), or the
+		// account (under guard, and this address has not signed in to it
+		// before). Before, one device typing a wrong password ten times shut
+		// every phone behind its address out for five minutes, and a guarded
+		// account shut out its own phones on a new network. A device key or
+		// a QR token cannot be guessed, so a phone signing in with one is
+		// still let in; passwords are not checked at all (right and wrong get
+		// the same answer, so the lock still stops guessing), and nothing is
+		// counted against the account.
+		var keys []candCred
+		for _, c := range creds {
+			if c.deviceID != "" || c.token != "" {
+				keys = append(keys, c)
+			}
+		}
+		creds = keys
+		if len(creds) == 0 {
+			scramCheck(dummyScram, authMessage[:], proof) // the same cost either way
+			s.preauthLog.lockedRefusal()
+			fail("Too many attempts — try again in a few minutes")
+			return
+		}
+		keysOnly = true
 	}
 
 	if len(creds) == 0 {
@@ -752,6 +865,18 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 			match, matchV = &creds[i], v
 			break
 		}
+	}
+	if match == nil && keysOnly {
+		// A wrong device key or QR token while passwords are locked out.
+		// They cannot be guessed, but each costs a check: counted against
+		// the address (it stays locked), never against the account, so a
+		// stranger's address cannot put someone else's account under guard.
+		s.preauthLog.lockedRefusal()
+		if s.pttAuthLimit.failedAddress(ip) {
+			s.preauthLog.printf(preauthAuthFail, addr.IP, "Auth lockout: too many failed device-key or QR sign-ins (user %q from %s)", username, addr)
+		}
+		fail("Too many attempts — try again in a few minutes")
+		return
 	}
 	if match == nil {
 		if len(candidates) == 0 {
@@ -778,6 +903,19 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		}
 	}
 	s.mu.Lock()
+	// The same step 3 may have been finished meanwhile by another worker (a
+	// duplicated packet): sessions are installed under s.mu, so this check
+	// and the install below cannot interleave with another.
+	s.sec.mu.RLock()
+	prev, seen = s.sec.hsSeenLocked(th3)
+	s.sec.mu.RUnlock()
+	if seen {
+		s.mu.Unlock()
+		if prev != nil {
+			s.sendRaw(prev.reply, addr)
+		}
+		return
+	}
 	// The account may have changed while the lock was released (deleted,
 	// renamed, disabled, its password reset or its phone signed out): the
 	// name must still lead to it, with this credential.
@@ -845,9 +983,15 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		c2s:     secAEAD(secExpand(k.prk, "MRS1 data c2s", th3[:])),
 		s2c:     secAEAD(secExpand(k.prk, "MRS1 data s2c", th3[:])),
 		addr:    addr,
+		home:    addr,
 		hsHash:  th3,
 		created: now,
 		authSeq: seq,
+		acct:    goodKey,
+		// The away allowance starts empty and fills at its rate from the
+		// sign-in (session_away.go): signing sessions out and in again
+		// brings no fresh burst.
+		own: tokenBucket{last: monoNanos(s.awayNow())},
 	}
 	s.sec.mu.Lock()
 	s.sec.init()
@@ -862,7 +1006,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 	ss.reply = reply(1, ss.id, computeHmacSha256(matchV.serverKey[:], authMessage[:]), msg)
 	if old := s.sec.byAddr[addr.String()]; old != nil {
 		delete(s.sec.byID, old.id)
-		delete(s.sec.byHs, old.hsHash)
+		s.sec.forgetHsLocked(old, now)
 	}
 	s.sec.byID[ss.id] = ss
 	s.sec.byAddr[addr.String()] = ss
@@ -871,6 +1015,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 	s.sec.mu.Unlock()
 	s.mu.Unlock()
 	s.pttAuthLimit.succeeded(ip, goodKey)
+	s.hsGate.signedInAs(addr, goodKey)
 	s.sendRaw(ss.reply, addr)
 }
 
@@ -910,9 +1055,23 @@ func (s *Server) handleSecData(data []byte, addr *net.UDPAddr) {
 	ss.mu.Lock()
 	old := ss.addr
 	moved := old.String() != addr.String()
+	if !moved && ss.away.Load() {
+		ss.earnCreditLocked(len(data), time.Now())
+	}
 	ss.mu.Unlock()
-	if moved && (!newest || !s.secMoveAddr(ss, old, addr, time.Now())) {
-		return
+	if moved {
+		if !newest {
+			return
+		}
+		if !s.secMoveAddr(ss, old, addr, len(data), time.Now()) {
+			// Not moved, but authentic and the newest the phone has sent:
+			// it is handled, and answered where the session is. Dropping
+			// it used to let someone replaying the phone's packets from
+			// other addresses use up the moves and then silence the phone.
+			ss.mu.Lock()
+			addr = ss.addr
+			ss.mu.Unlock()
+		}
 	}
 	if inner[0] >= PacketTypeSecHello && inner[0] <= PacketTypeSecRetry {
 		return // no nesting
@@ -945,31 +1104,60 @@ func (s *Server) endWornSession(ss *secSession) {
 // at most (Wi-Fi to mobile and back); more than that is someone replaying
 // the phone's packets from other addresses.
 const (
-	secMoveBurst = 6
-	secMoveEvery = 10 * time.Second // one more move allowed per this interval
+	secMoveBurst       = 6
+	secMoveEvery       = 10 * time.Second // one more move allowed per this interval
+	secMoveRefund      = time.Second      // moves back give one back at most this often ...
+	secMoveRefundBurst = 30               // ... after this many
 )
 
 // secMoveAddr carries a session's sign-in from one address to another, and
 // reports whether it did. It moves only what belongs to this session: the
 // address's sign-in and the client records of the session's own login
 // account at the old address. A record of another account that happened to
-// share the old address stays where it is. It refuses (and the packet is
-// dropped) when the new address is signed in by someone else, or when the
-// session has used up its moves.
+// share the old address stays where it is. It refuses (the packet is then
+// handled at the session's current address) when the new address is signed
+// in by someone else, or when the session has used up its moves. A move
+// back to the address the session signed in from, or to the one it was at
+// just before, is always free: it gives back the move spent on leaving it,
+// so packets replayed from elsewhere between the phone's own cannot use up
+// the phone's moves.
 //
 // What it cannot tell: whether the phone really receives at the new address
 // (a challenge sent there and echoed back would prove it). That needs a
-// client change; see docs/SECURE_PROTOCOL.md, "Session moves".
-func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr, now time.Time) bool {
-	f, t := from.String(), to.String()
+// client change; until then the new address is treated as unproven
+// (session_away.go). See docs/SECURE_PROTOCOL.md, "Session moves".
+// size is the length of the packet that moves it.
+func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr, size int, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	moved, acct := s.secMoveSessionLocked(ss, from, to, size, now)
+	if moved && acct != "" {
+		// The client records follow, once the secure-table locks are
+		// released (setClientAddrLocked takes channel locks). Only the
+		// agency signed in there is walked (its records are the only ones
+		// a session's callsigns can be), not every client on the server.
+		f := from.String()
+		s.eachClientAtLocked(to.String(), func(c *Client) {
+			if c.Addr != nil && c.Addr.String() == f && c.Account == acct {
+				s.setClientAddrLocked(c, to)
+			}
+		})
+	}
+	return moved
+}
+
+// secMoveSessionLocked is secMoveAddr's part under the secure-table locks:
+// the session and the address's sign-in. It returns whether the session
+// moved, and the login account whose records follow it ("" for none).
+// Caller holds s.mu (write).
+func (s *Server) secMoveSessionLocked(ss *secSession, from, to *net.UDPAddr, size int, now time.Time) (bool, string) {
+	f, t := from.String(), to.String()
 	s.sec.mu.Lock()
 	defer s.sec.mu.Unlock()
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if ss.addr.String() != f {
-		return ss.addr.String() == t // another packet moved it meanwhile
+		return ss.addr.String() == t, "" // another packet moved it meanwhile
 	}
 	if other := s.sec.byAddr[t]; other != nil && other != ss {
 		other.mu.Lock()
@@ -977,16 +1165,50 @@ func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr, now time.Tim
 		other.mu.Unlock()
 		if live {
 			s.noteMoveRefused(ss, f, t, "another secure session is signed in there", now)
-			return false
+			return false, ""
 		}
 	}
 	if _, signedIn := s.authenticatedAddrs[t]; signedIn {
 		s.noteMoveRefused(ss, f, t, "another sign-in is at that address", now)
-		return false
+		return false, ""
 	}
-	if !ss.moves.take(monoNanos(now), float64(time.Second)/float64(secMoveEvery), secMoveBurst) {
+	ns := monoNanos(now)
+	moveRate := float64(time.Second) / float64(secMoveEvery)
+	goingHome := t == ss.home.String()
+	back := ss.prev != nil && t == ss.prev.String()
+	if goingHome || back {
+		// Back where it was: always allowed, and the move away is given
+		// back (secMoveRefundBurst at once, then one per secMoveRefund):
+		// a phone that flaps between two networks never runs out, nor does
+		// one whose packets are replayed from elsewhere for a while, while
+		// whoever controls the session's packets can no longer move it
+		// thousands of times a second by returning between moves.
+		ss.moves.level(ns, moveRate, secMoveBurst)
+		if ss.refunds.take(ns, float64(time.Second)/float64(secMoveRefund), secMoveRefundBurst) {
+			if ss.moves.tokens++; ss.moves.tokens > secMoveBurst {
+				ss.moves.tokens = secMoveBurst
+			}
+		}
+	} else if !ss.moves.take(ns, moveRate, secMoveBurst) {
 		s.noteMoveRefused(ss, f, t, "too many moves", now)
-		return false
+		return false, ""
+	}
+	if goingHome {
+		ss.away.Store(false)
+		ss.awaySince = time.Time{}
+	} else {
+		if !ss.away.Load() {
+			ss.awaySince = now
+		}
+		ss.away.Store(true)
+		ss.startCreditLocked(size, now)
+	}
+	ss.prev = from
+	if back && !goingHome {
+		// The way back is used up: the address it came from is not free
+		// to return to again (else two addresses of one's own would make
+		// every move free).
+		ss.prev = nil
 	}
 	ss.addr = to
 	if s.sec.byAddr[f] == ss {
@@ -1009,13 +1231,26 @@ func (s *Server) secMoveAddr(ss *secSession, from, to *net.UDPAddr, now time.Tim
 		s.authSessions[t] = a
 		delete(s.authSessions, f)
 	}
-	for _, c := range s.clients {
-		if c.Addr != nil && c.Addr.String() == f && acct != "" && c.Account == acct {
-			c.Addr = to
-		}
+	s.noteMove(ss, f, t, now)
+	return true, acct
+}
+
+// noteMove logs a move, at most one line per 10 seconds per session with
+// the number of moves in between: moves back home are free, so someone
+// replaying a phone's packets could otherwise write two lines per packet.
+// Caller holds ss.mu.
+func (s *Server) noteMove(ss *secSession, from, to string, now time.Time) {
+	if !ss.moveLogged.IsZero() && now.Sub(ss.moveLogged) < 10*time.Second {
+		ss.movesSeen++
+		return
 	}
-	log.Printf("Secure session %08x moved %s -> %s", ss.id, f, t)
-	return true
+	ss.moveLogged = now
+	more := ""
+	if ss.movesSeen > 0 {
+		more = " (" + itoa(ss.movesSeen) + " more moves since the last such line: someone may be replaying its packets)"
+		ss.movesSeen = 0
+	}
+	log.Printf("Secure session %08x moved %s -> %s%s", ss.id, from, to, more)
 }
 
 // noteMoveRefused logs a refused move at most once a minute per session.

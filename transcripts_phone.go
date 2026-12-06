@@ -155,10 +155,10 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 	}
 	s.mu.RLock()
 	c, _ := s.findClientByAddr(addr)
-	var agency, user string
+	var agency, user, account string
 	enabled, recording := false, false
 	if c != nil {
-		agency, user = c.AgencyID, c.Username
+		agency, user, account = c.AgencyID, c.Username, c.Account
 		if a := s.agencies[agency]; a != nil {
 			enabled = a.Transcribe && !a.NoRecording
 			recording = !a.NoRecording && s.recorder != nil
@@ -176,8 +176,12 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 	}
 
 	key := userKey(agency, user)
+	// A private ad-hoc group's channel: members only (adhoc_access.go).
+	groupKey := channelKey(agency, int(req.Channel))
+	closed := s.groupMgr != nil && s.groupMgr.adhocInfo(groupKey) != nil &&
+		!s.groupMgr.isMember(groupKey, agency, user, account)
 	trSubsMu.Lock()
-	if req.Subscribe {
+	if req.Subscribe && !closed {
 		trSubs[key] = trSub{agency: agency, channel: req.Channel, addr: addr, until: time.Now().Add(trSubscription)}
 	} else {
 		delete(trSubs, key)
@@ -209,9 +213,12 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 		if info.Agency != agency || info.Start < created {
 			return false
 		}
+		if !s.adhocRecordingVisible(info, agency, user, account) {
+			return false
+		}
 		return !isDirChannel(info.Channel) || (info.Dir != "" && info.Dir == dirID)
 	}
-	if s.recorder != nil {
+	if s.recorder != nil && !closed {
 		now := time.Now()
 		for _, day := range []string{now.Format(recDayFmt), now.AddDate(0, 0, -1).Format(recDayFmt)} {
 			for _, r := range s.recorder.QueryAllowed(day, allow, "", int(req.Channel), "", 0) {
@@ -266,6 +273,12 @@ func (s *Server) pushTranscriptToPhones(info RecordingInfo, state byte, text str
 			continue
 		}
 		if sub.agency == info.Agency && sub.channel == int32(info.Channel) {
+			if info.Group != "" {
+				_, name := splitUserKey(k)
+				if !s.adhocRecordingVisible(&info, sub.agency, name, "") {
+					continue // a private group's recording: members only
+				}
+			}
 			addrs = append(addrs, sub.addr)
 		}
 	}
@@ -326,8 +339,10 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 	c, _ := s.findClientByAddr(addr)
 	agency := ""
 	account := s.authAccounts[addr.String()]
+	var caller Client
 	if c != nil {
 		agency = c.AgencyID
+		caller = *c
 	}
 	s.mu.RUnlock()
 	if c == nil || s.recorder == nil {
@@ -347,7 +362,8 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 	created := s.agencyCreatedMsLocked(agency)
 	s.mu.RUnlock()
 	var data []byte
-	if info != nil && info.Agency == agency && info.Start >= created {
+	if info != nil && info.Agency == agency && info.Start >= created &&
+		s.adhocRecordingVisible(info, agency, caller.Username, caller.Account) {
 		data, _ = os.ReadFile(filepath.Join(s.recorder.dir, filepath.Clean(info.File)))
 	}
 	total := (len(data) + trAudioChunk - 1) / trAudioChunk
@@ -368,7 +384,14 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 	if first+count == total {
 		nbytes = len(data) - first*trAudioChunk
 	}
-	if !s.recFetch.start(fetchKey, account, nbytes, req, time.Now()) {
+	if ok, over := s.recFetch.start(fetchKey, account, nbytes, req, time.Now()); !ok {
+		if over && s.bridgeTextNote.noteEvery("recbudget#"+fetchKey, time.Now(), time.Minute) {
+			s.logEvery("recbudget#"+account, "Recording %q for %q [%s] at %s not sent: the phone's or its account's download budget is spent",
+				req.ID, caller.Username, agency, addr)
+			s.sendPacket(SerializeTextPacket(&TextMessagePacket{Sender: "Server", Recipient: caller.Username,
+				Content:   "Recordings: this phone has downloaded a lot of audio in a short time. Try again in a minute.",
+				Timestamp: time.Now().UnixMilli()}), addr)
+		}
 		return
 	}
 	go func() {

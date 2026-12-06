@@ -106,6 +106,9 @@ func TestAdminPasswordResetRules(t *testing.T) {
 func TestMaxUsersEnforced(t *testing.T) {
 	s := newWebTestServer(t)
 	s.agencies["fire"].MaxUsers = 3
+	// Phone accounts only here: a dispatch login counts too
+	// (TestDispatchAccountsCountAgainstMaxUsers).
+	delete(s.webAdmins, userKey("fire", "desk1"))
 	h := s.webHandler()
 	for i := 0; i < 3; i++ {
 		rec := doReq(h, "POST", "/api/users", "fireadmin", fmt.Sprintf(`{"username":"u%d","password":"Long-Password-%d"}`, i, i))
@@ -164,5 +167,39 @@ func TestAccountGuardFoldsUnicodeCase(t *testing.T) {
 	rec := loginFrom(h, "198.51.100.40:1", `{"agency_id":"fire","username":"sam","password":"wrong-guess-123"}`)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("after 3 failures under case variants the account is not guarded: %d", rec.Code)
+	}
+}
+
+// U-C3: an agency admin cannot create or rename a login to a name the
+// server uses as a sender (one by one, in a CSV, or as a radio gateway
+// login) and is told why; a super admin can; ordinary names pass.
+func TestUC3ReservedLoginNamesForAgencyAdmins(t *testing.T) {
+	s := newWebTestServer(t)
+	h := s.webHandler()
+	for _, n := range []string{"Server", "Dispatch (desk)", "Ѕerver", "MeshRelay Server", "Server Notice"} {
+		rec := doReq(h, "POST", "/api/users", "fireadmin", `{"username":"`+n+`","password":"Phone-Pass-123"}`)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "reserved for the server") {
+			t.Fatalf("agency admin created %q: %d %s", n, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doReq(h, "POST", "/api/users", "fireadmin", `{"username":"Dispatch 1","password":"Phone-Pass-123"}`); rec.Code != http.StatusOK {
+		t.Fatalf("an ordinary name was refused: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := doReq(h, "POST", "/api/users/bulk", "fireadmin", "username,password\nSystem,Phone-Pass-123\nEngine 7,Phone-Pass-123\n")
+	if !strings.Contains(rec.Body.String(), "reserved for the server") || s.users[userKey("fire", "System")] != nil ||
+		s.users[userKey("fire", "Engine 7")] == nil {
+		t.Fatalf("bulk: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(h, "PUT", "/api/users/Engine%207", "fireadmin", `{"new_username":"[Dispatch]"}`); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "reserved for the server") {
+		t.Fatalf("agency admin renamed a login to a reserved name: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(h, "POST", "/api/my-agency/lmr-bridges", "fireadmin",
+		`{"username":"Server","password":"Gateway-Pass-123"}`); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "reserved for the server") {
+		t.Fatalf("agency admin made a gateway login with a reserved name: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(h, "POST", "/api/users", "super", `{"username":"Dispatch","password":"Phone-Pass-123","agency_id":"fire"}`); rec.Code != http.StatusOK {
+		t.Fatalf("a super admin could not create a reserved login: %d %s", rec.Code, rec.Body.String())
 	}
 }

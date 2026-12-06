@@ -90,6 +90,9 @@ type TakConfig struct {
 	// was looked at once (tak_trust.go).
 	AllowLocal   bool `json:"allow_local,omitempty"`
 	LocalChecked bool `json:"local_checked,omitempty"`
+	// PinEvent: the last acceptance that created or moved ServerPin, shown
+	// to super admins until reviewed (tak_trust.go).
+	PinEvent *TakPinEvent `json:"pin_event,omitempty"`
 }
 
 // TakUnit is a TAK user seen on the stream.
@@ -424,7 +427,7 @@ func takEnrollWith(cfg *TakConfig, password string, tlsCfg *tls.Config, control 
 	cfg.EnrolledAt = time.Now().Format(time.RFC3339)
 	// A new enrollment (a new server, new credentials): the next connect
 	// decides afresh how the server is recognised (tak_trust.go).
-	cfg.ServerPin, cfg.ServerPinAt, cfg.PinPending = "", "", ""
+	cfg.ServerPin, cfg.ServerPinAt, cfg.PinPending, cfg.PinEvent = "", "", "", nil
 	return nil
 }
 
@@ -577,6 +580,11 @@ func (t *takConn) session() error {
 		if errors.As(err, &pin) {
 			t.s.takPinRefused(t, pin)
 			return pin
+		}
+		var notServer *errTakNotServer
+		if errors.As(err, &notServer) {
+			t.s.takNotServerRefused(t, notServer)
+			return notServer
 		}
 		return fmt.Errorf("connect: %w", err)
 	}
