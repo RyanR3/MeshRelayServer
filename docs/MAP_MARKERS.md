@@ -21,6 +21,10 @@ its `kind` attribute says which:
 | `shared` | One shared channel (numbers 25000-29999). | `MeshRelay-SC-<srv>-<channel id>` |
 | `area` | An area (a county, say): every shared channel with that area. | `MeshRelay-Area-<srv>-<area hash>` |
 
+A fourth `kind`, `position`, is no marker: it is a MeshRelay unit's position
+relayed into TAK (docs/TAK_POSITIONS.md), type `a-f-G-U-C`, uid
+`MeshRelay-PLI-<hash>`. A plugin leaves it alone.
+
 `<srv>` is the first 16 hex characters of the server's identity key (the
 `server` attribute below), or `local` when the server has none. Putting the
 server in the uid means two MeshRelay servers on one TAK server never collide.

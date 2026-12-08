@@ -357,8 +357,81 @@ function fetchTak() {
             renderTakState(d);
             renderTakTrust(d, 'tak-trust', 'agency');
             renderTakShare(d);
+            renderTakPositions(d.positions);
         })
         .catch(err => showStatus('tak-status-msg', 'Failed to load: ' + err.message, 'error'));
+}
+
+// "Send MeshRelay positions to TAK" (tak_positions.go on the server): the
+// switch, what to include, the team colour, listing as TAK contacts, and the
+// real counters.
+function renderTakPositions(p) {
+    const box = document.getElementById('tak-pos-enabled');
+    if (!box || !p) return;
+    box.checked = !!p.enabled;
+    document.getElementById('tak-pos-guests').checked = p.include_guests !== false;
+    document.getElementById('tak-pos-app').checked = p.include_app !== false;
+    document.getElementById('tak-pos-contacts').checked = !!p.contacts;
+    const sel = document.getElementById('tak-pos-color');
+    sel.innerHTML = (p.colors || []).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+    sel.value = p.color || 'Cyan';
+    document.querySelectorAll('.tak-pos-options input, .tak-pos-options select').forEach(el => { el.disabled = !p.enabled; });
+    const el = document.getElementById('tak-pos-state');
+    const via = p.via || [];
+    let text = 'Off';
+    if (p.enabled) {
+        const where = via.length === 2 ? 'this agency\'s TAK connection and the master TAK server'
+            : via[0] === 'master' ? 'the master TAK server' : via[0] === 'own' ? 'this agency\'s TAK connection' : '';
+        if (!where) text = 'On, but no TAK connection carries them: set up a TAK connection or share with the master TAK server';
+        else if (p.last_sent) text = `Positions sent: ${p.units} unit${p.units === 1 ? '' : 's'}, last at ${new Date(p.last_sent).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (through ${where})`;
+        else text = `On: nothing sent yet (through ${where})`;
+    }
+    el.textContent = text;
+    el.style.color = p.enabled && p.last_sent ? '#3FB950' : '';
+}
+
+function saveTakPositions() {
+    const body = {
+        enabled: document.getElementById('tak-pos-enabled').checked,
+        include_guests: document.getElementById('tak-pos-guests').checked,
+        include_app: document.getElementById('tak-pos-app').checked,
+        color: document.getElementById('tak-pos-color').value,
+        contacts: document.getElementById('tak-pos-contacts').checked,
+    };
+    const agency = takAgencyId();
+    if (agency) body.agency_id = agency;
+    fetch('/api/my-agency/tak/positions', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(r => r.json())
+        .then(d => {
+            if (d.error) { showStatus('tak-status-msg', d.error, 'error'); fetchTak(); return; }
+            renderTakPositions(d.positions);
+            showStatus('tak-status-msg', body.enabled ? 'MeshRelay positions are sent to TAK' : 'MeshRelay positions are not sent to TAK', 'success');
+        })
+        .catch(err => { showStatus('tak-status-msg', 'Failed: ' + err.message, 'error'); fetchTak(); });
+}
+
+// TAK groups with a choice per direction. TAK lists each group once per
+// direction: "Send to" is its IN side (where what the connection sends
+// goes), "Listen to" its OUT side (what the connection receives).
+function renderTakGroupRows(list, groups) {
+    list.classList.add('tak-groups-dir');
+    list.innerHTML = groups.map(g => {
+        const send = g.active_in !== undefined ? g.active_in : g.active;
+        const listen = g.active_out !== undefined ? g.active_out : g.active;
+        return `<div class="tak-group-row" data-group="${escapeHtml(g.name)}">
+            <span class="tg-name">${escapeHtml(g.name)}${g.description ? `<small>${escapeHtml(g.description)}</small>` : ''}</span>
+            <label><input type="checkbox" class="tg-send" ${send ? 'checked' : ''}> Send to</label>
+            <label><input type="checkbox" class="tg-listen" ${listen ? 'checked' : ''}> Listen to</label>
+        </div>`;
+    }).join('');
+}
+
+function takGroupChoice(listId) {
+    const rows = [...document.querySelectorAll('#' + listId + ' .tak-group-row')];
+    return {
+        groups: rows.filter(r => r.querySelector('.tg-listen').checked).map(r => r.dataset.group),
+        send_groups: rows.filter(r => r.querySelector('.tg-send').checked).map(r => r.dataset.group),
+    };
 }
 
 // The agency's "Share with the master TAK server" switch, the master's
@@ -563,21 +636,20 @@ function loadTakMasterGroups() {
             if (d.error) { list.innerHTML = `<span style="color:#F85149;font-size:12px;">${escapeHtml(d.error)}</span>`; return; }
             const groups = d.groups || [];
             if (!groups.length) { list.innerHTML = '<span style="color:#8B949E;font-size:12px;">This TAK account is not in any groups.</span>'; return; }
-            list.innerHTML = groups.map(g => `<label><input type="checkbox" value="${escapeHtml(g.name)}" ${g.active ? 'checked' : ''}>
-                <span>${escapeHtml(g.name)}${g.description ? `<small>${escapeHtml(g.description)}</small>` : ''}</span></label>`).join('');
+            renderTakGroupRows(list, groups);
         })
         .catch(err => { if (latest()) list.innerHTML = `<span style="color:#F85149;font-size:12px;">${escapeHtml(err.message)}</span>`; });
 }
 
 function saveTakMasterGroups() {
-    const groups = [...document.querySelectorAll('#takm-groups-list input:checked')].map(i => i.value);
+    const body = takGroupChoice('takm-groups-list');
     const btn = document.getElementById('takm-groups-save');
     btn.disabled = true;
-    fetch('/api/tak-master/groups', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ groups }) })
+    fetch('/api/tak-master/groups', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         .then(r => r.json())
         .then(d => {
             if (d.error) { showStatus('takm-status-msg', d.error, 'error'); return; }
-            showStatus('takm-status-msg', `The master connection is now in: ${groups.join(', ')}`, 'success');
+            showStatus('takm-status-msg', `The master connection listens to ${body.groups.join(', ')} and sends to ${body.send_groups.join(', ')}`, 'success');
             loadTakMasterGroups();
         })
         .catch(err => showStatus('takm-status-msg', 'Failed: ' + err.message, 'error'))
@@ -639,15 +711,13 @@ function loadTakGroups() {
             if (d.error) { list.innerHTML = `<span style="color:#F85149;font-size:12px;">${escapeHtml(d.error)}</span>`; return; }
             const groups = d.groups || [];
             if (!groups.length) { list.innerHTML = '<span style="color:#8B949E;font-size:12px;">This TAK account is not in any groups.</span>'; return; }
-            list.innerHTML = groups.map(g => `<label><input type="checkbox" value="${escapeHtml(g.name)}" ${g.active ? 'checked' : ''}>
-                <span>${escapeHtml(g.name)}${g.description ? `<small>${escapeHtml(g.description)}</small>` : ''}</span></label>`).join('');
+            renderTakGroupRows(list, groups);
         })
         .catch(err => { if (latest()) list.innerHTML = `<span style="color:#F85149;font-size:12px;">${escapeHtml(err.message)}</span>`; });
 }
 
 function saveTakGroups() {
-    const groups = [...document.querySelectorAll('#tak-groups-list input:checked')].map(i => i.value);
-    const body = { groups };
+    const body = takGroupChoice('tak-groups-list');
     const agency = takAgencyId();
     if (agency) body.agency_id = agency;
     const btn = document.getElementById('tak-groups-save');
@@ -656,7 +726,7 @@ function saveTakGroups() {
         .then(r => r.json())
         .then(d => {
             if (d.error) { showStatus('tak-status-msg', d.error, 'error'); return; }
-            showStatus('tak-status-msg', `Dispatch is now in: ${groups.join(', ')}`, 'success');
+            showStatus('tak-status-msg', `Dispatch listens to ${body.groups.join(', ')} and sends to ${body.send_groups.join(', ')}`, 'success');
             loadTakGroups();
         })
         .catch(err => showStatus('tak-status-msg', 'Failed: ' + err.message, 'error'))
@@ -1630,19 +1700,36 @@ function renderUsersTable(items) {
             : user.disabled
             ? `<button class="btn-action edit" onclick="enableUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Enable</button>`
             : `<button class="btn-action delete" onclick="showDisableUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Disable</button>`;
+        // A super admin through single sign-on and this phone account are one
+        // person (sso_switch.go): the role comes from the provider's groups
+        // and is not set here.
+        const ssoSuper = user.sso_role === 'super_admin';
         const roleCell = isDispatch
             ? `<span class="link-status" style="background:rgba(31,111,235,0.15);color:#58A6FF;border-color:rgba(31,111,235,0.3);">Dispatch</span>`
+            : ssoSuper
+            ? `<span class="sso-badge sso-role" title="${escapeHtml('This person is a super admin through single sign-on. The role comes from the identity provider\'s groups and cannot be changed here: change the groups at the identity provider.')}">Super admin (single sign-on)</span>`
             : `<select class="role-select" ${dirOwned && currentRole !== 'super_admin' ? 'disabled title="Managed by the directory: only a super admin can change its role"' : ''} onchange="updateUserRole(${jsArg(user.username)}, this.value, ${jsArg(user.agency_id || 'default')})" data-current="${escapeHtml(role)}">
                     <option value="user" ${role === 'user' ? 'selected' : ''}>User</option>
                     <option value="admin" ${role === 'admin' ? 'selected' : ''}>Admin</option>
                     ${superAdminOpt}
                </select>`;
+        // How the person reaches the dashboard through single sign-on (the
+        // server works it out, sso_switch.go): that role, not this account's.
+        const ssoBadge = user.sso_role && !ssoSuper
+            ? `<div><span class="sso-badge" title="${escapeHtml('This person signs in to the dashboard through single sign-on. The role comes from the identity provider\'s groups, not from the role set here.')}">${escapeHtml(ssoRoleLabel(user.sso_role, user.sso_agency))} (single sign-on)</span></div>`
+            : '';
+        // Retire the password dashboard login so single sign-on lets the
+        // person in (super admins; the server says when it applies).
+        const switchBtn = user.can_switch_to_sso
+            ? `<button class="btn-action edit" title="Retire this person's password dashboard login so their single sign-on is let in" onclick="switchToSSO(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Switch to single sign-on</button>`
+            : '';
         const actionButtons = isDispatch
-            ? `${toggleBtn}<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`
+            ? `${toggleBtn}${switchBtn}<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`
             : `<button class="btn-action qr" onclick="showQRCode(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">QR Code</button>
                <button class="btn-action edit" onclick="showEditUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Edit</button>
                ${devs.length || online ? `<button class="btn-action edit" title="Remove this account's QR phone keys and disconnect every phone signed in to it" onclick="signOutPhones(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Sign out phones</button>` : ''}
                ${toggleBtn}
+               ${switchBtn}
                ${dirOwned ? `<button class="btn-action delete" disabled title="The directory owns this account: it is removed when TAK Portal removes the user">Delete</button>`
                    : `<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`}`;
         // Dashboard sign-in locked after wrong passwords from many places
@@ -1658,7 +1745,7 @@ function renderUsersTable(items) {
                 ${anyDir ? `<td class="nowrap">${dirCallsignCell}</td>` : ''}
                 <td style="text-align: center;">${statusDot}</td>
                 ${agencyCol}
-                <td>${roleCell}</td>
+                <td>${roleCell}${ssoBadge}</td>
                 <td class="nowrap">${lastLogin}</td>
                 <td class="nowrap">${created}</td>
                 <td>
@@ -2648,6 +2735,30 @@ function deleteUser(username, agency) {
     });
 }
 
+// --- Single sign-on (sso_switch.go) ---
+
+function ssoRoleLabel(role, agency) {
+    if (role === 'super_admin') return 'Super admin';
+    if (role === 'agency_admin') return `Agency admin of ${agency}`;
+    if (role === 'dispatch') return `Dispatch for ${agency}`;
+    return role;
+}
+
+function switchToSSO(username, agency) {
+    if (!confirm(`Switch "${username}" to single sign-on?\n\n`
+        + 'Their password dashboard login is removed and every dashboard session signed in with it ends now. '
+        + 'From their next single sign-on they reach the dashboard with the role their identity provider groups give. '
+        + 'The password no longer opens the dashboard (their phone account and phone password are not changed).\n\n'
+        + 'Do this only when you know the single sign-on account of that name is this person.')) return;
+    identityPost(`/api/users/${encodeURIComponent(username)}/switch-to-sso?agency=${encodeURIComponent(agency)}`, {})
+        .then(() => {
+            showStatus('user-status', `"${username}" now signs in to the dashboard through single sign-on`, 'success');
+            addLog(`Password dashboard login of "${username}" retired: single sign-on from now on`, 'success');
+            fetchUsers();
+        })
+        .catch(err => showStatus('user-status', `Failed to switch to single sign-on: ${err.message}`, 'error'));
+}
+
 // --- Update User Role ---
 
 function updateUserRole(username, newRole, agency, dashboardPassword) {
@@ -2671,6 +2782,13 @@ function updateUserRole(username, newRole, agency, dashboardPassword) {
         }
         if (!ok) throw new Error(data.error || 'Failed');
         const roleLabel = newRole === 'super_admin' ? 'Super Admin' : newRole === 'admin' ? 'Admin' : 'User';
+        if (data.sso) {
+            // Linked to the person's single sign-on login: no password.
+            showStatus('user-status', `Role updated to "${roleLabel}" for "${username}". They sign in to the dashboard through single sign-on, so no dashboard password was set.`, 'success');
+            addLog(`Role updated for "${username}" to ${roleLabel} (single sign-on)`, 'success');
+            fetchUsers();
+            return;
+        }
         showStatus('user-status', `Role updated to "${roleLabel}" for "${username}"`, 'success');
         addLog(`Role updated for "${username}" to ${roleLabel}`, 'success');
     })
@@ -3645,23 +3763,65 @@ function renderGuestEventsTable(events) {
     table.style.display = '';
     empty.style.display = 'none';
 
+    guestEventsById = {};
+    events.forEach(ev => { guestEventsById[ev.id] = ev; });
+    const hasApp = (ev) => ev.app !== false && ev.type !== 'incident';
+    const hasWeb = (ev) => ev.web === true || ev.type === 'incident';
     tbody.innerHTML = events.map(ev => {
         const created = new Date(ev.created_at).toLocaleDateString();
         const expiresText = ev.expires_at ? new Date(ev.expires_at).toLocaleString() : 'Never';
-        const connected = ev.connected || 0;
+        const app = hasApp(ev), web = hasWeb(ev);
+        const connected = app && web ? (ev.connected || 0) + (ev.web_connected || 0) : (ev.connected || 0);
+        const webText = 'Web: ' + escapeHtml((ev.channel_names || ev.channels || []).join(', '));
+        const channelText = app && web ? 'Ch ' + escapeHtml(ev.channel) + '<br>' + webText
+            : web ? webText : 'Ch ' + escapeHtml(ev.channel);
+        // An event with both kinds of access has a QR for each, labelled.
+        const qrButtons = app && web
+            ? `<button class="btn-action qr" onclick="showEventQR(${jsArg(ev.id)}, 'app')">App QR</button>
+                <button class="btn-action qr" onclick="showEventQR(${jsArg(ev.id)}, 'web')">Web QR</button>`
+            : `<button class="btn-action qr" onclick="showEventQR(${jsArg(ev.id)}, ${jsArg(web ? 'web' : 'app')})">QR Code</button>`;
         return `<tr>
             <td><strong>${escapeHtml(ev.name)}</strong></td>
             <td>${escapeHtml(ev.agency_name || ev.agency_id)} <span class="agency-badge">${escapeHtml(ev.agency_id)}</span></td>
-            <td>Ch ${escapeHtml(ev.channel)}</td>
+            <td>${channelText}</td>
             <td><span class="${connected > 0 ? 'status-active' : ''}">${escapeHtml(connected)} online</span></td>
             <td>${escapeHtml(expiresText)}</td>
             <td>${escapeHtml(created)}</td>
             <td class="actions-cell">
-                <button class="btn-action qr" onclick="showGuestEventQR(${jsArg(ev.id)}, ${jsArg(ev.name)}, ${jsArg(ev.username)}, ${jsArg(ev.token)}, ${jsArg(ev.expires_at || null)}, ${jsArg(ev.agency_id || '')})">QR Code</button>
+                ${qrButtons}
                 <button class="btn-action delete" onclick="deleteGuestEvent(${jsArg(ev.id)}, ${jsArg(ev.name)})">End Event</button>
             </td>
         </tr>`;
     }).join('');
+}
+
+// The events last listed, by id, for their QR buttons.
+let guestEventsById = {};
+
+// showEventQR shows one of an event's QR codes: kind 'app' (the app's
+// sign-in) or 'web' (the browser page link). With both, the modal offers
+// the other one.
+function showEventQR(id, kind) {
+    const ev = guestEventsById[id];
+    if (!ev) return;
+    const both = ev.app !== false && ev.type !== 'incident' && ev.web === true;
+    if (kind === 'web') {
+        showIncidentEventQR(ev.name, ev.web_token, ev.channel_names || [], ev.expires_at || null, both);
+    } else {
+        showGuestEventQR(ev.id, ev.name, ev.username, ev.token, ev.expires_at || null, ev.agency_id || '', both);
+    }
+    if (both) setGuestQRSwitch(kind === 'web' ? 'Show app QR' : 'Show web QR', () => showEventQR(id, kind === 'web' ? 'app' : 'web'));
+}
+
+let guestQRSwitchAction = null;
+function setGuestQRSwitch(label, action) {
+    const btn = document.getElementById('guestQRSwitch');
+    guestQRSwitchAction = action;
+    btn.textContent = label || '';
+    btn.style.display = action ? '' : 'none';
+}
+function switchGuestQR() {
+    if (guestQRSwitchAction) guestQRSwitchAction();
 }
 
 function showCreateGuestEventModal() {
@@ -3669,6 +3829,11 @@ function showCreateGuestEventModal() {
     document.getElementById('guestEventChannel').value = '0';
     document.getElementById('guestEventExpiry').value = '';
     document.getElementById('guestEventError').style.display = 'none';
+    document.getElementById('guestEventChannelList').dataset.loaded = '';
+    document.getElementById('guestEventEventCh').checked = true;
+    document.getElementById('guestEventApp').checked = true;
+    document.getElementById('guestEventWeb').checked = false;
+    guestEventTypeChanged();
     showModal('createGuestEventModal');
 
     // Load agencies for the "Include Agencies" multi-select.
@@ -3698,52 +3863,231 @@ function showCreateGuestEventModal() {
     }
 }
 
+// --- Incident (web browser) events: the agency's own channels, by name ---
+
+// The event channel's entry follows the name as it is typed.
+function guestEventNameChanged() {
+    const name = document.getElementById('guestEventName').value.trim();
+    document.getElementById('guestEventEventChName').textContent =
+        'Event channel: ' + (name || 'this event') + ' (created with this event)';
+}
+
+function guestEventTypeChanged() {
+    const app = document.getElementById('guestEventApp').checked;
+    const web = document.getElementById('guestEventWeb').checked;
+    document.getElementById('guestEventAppFields').style.display = app ? '' : 'none';
+    document.getElementById('guestEventIncidentFields').style.display = web ? '' : 'none';
+    // With app guests, the channel the event creates is offered first.
+    document.getElementById('guestEventEventChRow').style.display = app && web ? '' : 'none';
+    guestEventNameChanged();
+    if (!web) return;
+    // Loaded once per opening of the window: ticking app guests on and off
+    // keeps the channels already ticked.
+    const list = document.getElementById('guestEventChannelList');
+    if (list.dataset.loaded === '1') return;
+    list.dataset.loaded = '1';
+    const row = document.getElementById('guestEventIncidentAgencyRow');
+    if (currentRole !== 'super_admin') {
+        row.style.display = 'none';
+        loadIncidentChannels();
+        return;
+    }
+    // A server admin names the agency whose channels the event uses.
+    row.style.display = '';
+    const sel = document.getElementById('guestEventIncidentAgency');
+    sel.innerHTML = '<option value="">Loading…</option>';
+    fetch('/api/guest-events/agencies').then(r => r.json()).then(agencies => {
+        const list = (Array.isArray(agencies) ? agencies : [])
+            .filter(a => !String(a.id).startsWith('event-'))
+            .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+        sel.innerHTML = '<option value="">Choose an agency</option>' + list.map(a =>
+            `<option value="${escapeAttr(a.id)}">${escapeHtml(a.name)}</option>`).join('');
+        loadIncidentChannels();
+    }).catch(() => { sel.innerHTML = '<option value="">Failed to load agencies</option>'; });
+}
+
+function loadIncidentChannels() {
+    const list = document.getElementById('guestEventChannelList');
+    let url = '/api/guest-events/channels';
+    if (currentRole === 'super_admin') {
+        const agency = document.getElementById('guestEventIncidentAgency').value;
+        if (!agency) {
+            list.innerHTML = '<div style="color:#6E7681;padding:8px 0;font-size:13px;">Choose an agency to offer its channels.</div>';
+            return;
+        }
+        url += '?agency_id=' + encodeURIComponent(agency);
+    }
+    list.innerHTML = '<div style="color:#6E7681;padding:8px 0;font-size:13px;">Loading channels…</div>';
+    fetch(url).then(r => r.json()).then(chans => {
+        if (!Array.isArray(chans) || !chans.length) {
+            list.innerHTML = '<div style="color:#6E7681;padding:8px 0;font-size:13px;">No channels to offer.</div>';
+            return;
+        }
+        list.innerHTML = chans.map(c => `
+            <label class="ge-agency-item">
+                <input type="checkbox" value="${escapeAttr(String(c.channel))}">
+                <span class="ge-agency-name">${escapeHtml(c.name)}</span>
+            </label>`).join('');
+    }).catch(() => {
+        list.innerHTML = '<div style="color:#F87171;padding:8px 0;font-size:13px;">Failed to load channels</div>';
+    });
+}
+
+// tickedWebChannels: the web guests' channels ticked in the create window,
+// numbers and names.
+function tickedWebChannels() {
+    const boxes = Array.from(document.querySelectorAll('#guestEventChannelList input[type="checkbox"]:checked'));
+    return {
+        channels: boxes.map(cb => parseInt(cb.value, 10)),
+        names: boxes.map(cb => cb.parentElement.querySelector('.ge-agency-name').textContent),
+    };
+}
+
+// The QR is the page link: /guest#<token>. The token is in the fragment,
+// which the browser never sends to the server.
+function incidentLink(token) {
+    return window.location.origin + '/guest#' + token;
+}
+
+function showIncidentEventQR(name, token, channelNames, expiresAt, both) {
+    const link = incidentLink(token);
+    setGuestQRSwitch(null, null);
+    document.getElementById('guestQRTitle').textContent = both ? `Web browser guests: ${name}` : `Incident: ${name}`;
+    document.getElementById('guestQRSubtitle').textContent = 'Guests scan this with the phone camera and open the page in the browser. Up to 50 at once.';
+    document.getElementById('guestQRAppDetails').style.display = 'none';
+    document.getElementById('guestQRWebDetails').style.display = '';
+    document.getElementById('guestQRLink').textContent = link;
+    document.getElementById('guestQRChannels').textContent = (channelNames || []).join(', ');
+    const expiryRow = document.getElementById('guestQRWebExpiryRow');
+    if (expiresAt) {
+        expiryRow.style.display = '';
+        document.getElementById('guestQRWebExpiry').textContent = new Date(expiresAt).toLocaleString();
+    } else {
+        expiryRow.style.display = 'none';
+    }
+    document.getElementById('guestQRFootnote').textContent = 'Anyone with this link can join until the event ends. End the event to revoke it.';
+    document.getElementById('guestQRCopy').textContent = 'Copy link';
+    const container = document.getElementById('guestQRCanvas');
+    container.innerHTML = '';
+    new QRCode(container, {
+        text: link,
+        width: 256,
+        height: 256,
+        colorDark: '#000000',
+        colorLight: '#ffffff',
+        correctLevel: QRCode.CorrectLevel.L
+    });
+    showModal('guestEventQRModal');
+}
+
+function copyGuestLink() {
+    const text = document.getElementById('guestQRLink').textContent;
+    const btn = document.getElementById('guestQRCopy');
+    const done = () => { btn.textContent = 'Copied'; };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => { window.prompt('Copy the link:', text); });
+    } else {
+        window.prompt('Copy the link:', text);
+    }
+}
+
 function createGuestEvent() {
     const name = document.getElementById('guestEventName').value.trim();
     const channel = parseInt(document.getElementById('guestEventChannel').value, 10);
     const expiresIn = document.getElementById('guestEventExpiry').value;
     const errorEl = document.getElementById('guestEventError');
+    const app = document.getElementById('guestEventApp').checked;
+    const web = document.getElementById('guestEventWeb').checked;
+    const fail = (msg) => { errorEl.textContent = msg; errorEl.style.display = 'block'; };
 
     if (!name) {
-        errorEl.textContent = 'Event name is required';
-        errorEl.style.display = 'block';
+        fail('Event name is required');
+        return;
+    }
+    if (!app && !web) {
+        fail('Tick app guests, web browser guests, or both');
         return;
     }
 
-    // Collect selected agencies to bridge into the event channel.
-    const agencies = Array.from(
-        document.querySelectorAll('#guestEventAgencyList input[type="checkbox"]:checked')
-    ).map(cb => cb.value);
+    let body;
+    if (app) {
+        // Collect selected agencies to bridge into the event channel.
+        const agencies = Array.from(
+            document.querySelectorAll('#guestEventAgencyList input[type="checkbox"]:checked')
+        ).map(cb => cb.value);
+        body = { name, channel, expires_in: expiresIn, agencies };
+    } else {
+        body = { name, expires_in: expiresIn };
+    }
+    const ticked = tickedWebChannels();
+    // With app guests, the web guests may have the channel the event creates.
+    const eventCh = app && web && document.getElementById('guestEventEventCh').checked;
+    if (web) {
+        if (!eventCh && !ticked.channels.length) {
+            fail('Choose at least one channel');
+            return;
+        }
+        body.app = app;
+        body.web = true;
+        body.channels = ticked.channels;
+        if (app) body.event_channel = eventCh;
+        // An agency's channels need the agency: a server admin names it.
+        if (currentRole === 'super_admin' && ticked.channels.length) {
+            body.agency_id = document.getElementById('guestEventIncidentAgency').value;
+            if (!body.agency_id) {
+                fail('Choose the agency whose channels web guests get');
+                return;
+            }
+        }
+    }
 
     errorEl.style.display = 'none';
 
     fetch('/api/guest-events', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, channel, expires_in: expiresIn, agencies })
+        body: JSON.stringify(body)
     })
     .then(r => r.json())
     .then(data => {
         if (data.error) {
-            errorEl.textContent = data.error;
-            errorEl.style.display = 'block';
+            fail(data.error);
             return;
         }
         closeModal('createGuestEventModal');
         showStatus('guest-events-status', `Guest event "${data.name}" created`, 'success');
         fetchGuestEvents();
-        // Show QR code immediately
-        showGuestEventQR(data.id, data.name, data.username, data.token, data.expires_at || null, data.agency_id);
+        // Show the QR code at once: the app one first when there are both.
+        const webNames = eventCh ? [data.name].concat(ticked.names) : ticked.names;
+        if (!app) {
+            showIncidentEventQR(data.name, data.web_token, webNames, data.expires_at || null, false);
+            return;
+        }
+        showGuestEventQR(data.id, data.name, data.username, data.token, data.expires_at || null, data.agency_id, web);
+        if (web) {
+            const showWeb = () => {
+                showIncidentEventQR(data.name, data.web_token, webNames, data.expires_at || null, true);
+                setGuestQRSwitch('Show app QR', showApp);
+            };
+            const showApp = () => {
+                showGuestEventQR(data.id, data.name, data.username, data.token, data.expires_at || null, data.agency_id, true);
+                setGuestQRSwitch('Show web QR', showWeb);
+            };
+            setGuestQRSwitch('Show web QR', showWeb);
+        }
     })
-    .catch(err => {
-        errorEl.textContent = 'Failed to create event: ' + err.message;
-        errorEl.style.display = 'block';
-    });
+    .catch(err => fail('Failed to create event: ' + err.message));
 }
 
-function showGuestEventQR(id, name, username, token, expiresAt, agencyId) {
+function showGuestEventQR(id, name, username, token, expiresAt, agencyId, both) {
     const serverUrl = window.location.hostname;
-    document.getElementById('guestQRTitle').textContent = `Guest: ${name}`;
+    setGuestQRSwitch(null, null);
+    // The same modal shows incident events (showIncidentEventQR): back to the app layout.
+    document.getElementById('guestQRSubtitle').textContent = 'Share this QR code — unlimited clients can scan it simultaneously';
+    document.getElementById('guestQRAppDetails').style.display = '';
+    document.getElementById('guestQRWebDetails').style.display = 'none';
+    document.getElementById('guestQRFootnote').textContent = 'This QR code does not expire — delete the event to revoke access';
+    document.getElementById('guestQRTitle').textContent = both ? `App guests: ${name}` : `Guest: ${name}`;
     document.getElementById('guestQRServer').textContent = serverUrl;
     document.getElementById('guestQRUsername').textContent = username;
     document.getElementById('guestQRToken').textContent = token;

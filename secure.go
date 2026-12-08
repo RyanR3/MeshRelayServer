@@ -596,7 +596,7 @@ func (s *Server) handleSecurePacket(data []byte, addr *net.UDPAddr) {
 // handleHandshakeAt is handlePacket for a handshake packet read as number
 // seq (ordered_dispatch.go).
 func (s *Server) handleHandshakeAt(data []byte, addr *net.UDPAddr, seq uint64) {
-	if len(data) == 0 || addr == nil || isConsoleAddr(addr) {
+	if len(data) == 0 || addr == nil || isConsoleAddr(addr) || isWebGuestAddr(addr) {
 		return
 	}
 	defer s.recoverPacket(data[0], addr)

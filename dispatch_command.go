@@ -85,6 +85,9 @@ func (s *Server) handleLocationReport(p *LocationReport, addr *net.UDPAddr) {
 		c.LastHeartbeat = time.Now()
 	}
 	s.mu.Unlock()
+	if c != nil {
+		s.takPositionsChanged() // into TAK when the agency sends positions (tak_positions.go)
+	}
 }
 
 // UnitLocation is a unit's last reported position (memory only).

@@ -1,6 +1,6 @@
 # MeshRelay Server container image (used by the infra-TAK MeshRelay module).
 #
-#   docker build --build-arg VERSION=v4.16.0 -t meshrelay-server .
+#   docker build --build-arg VERSION=v4.17.0 -t meshrelay-server .
 #
 # Multi-arch (linux/amd64 + linux/arm64) is built by CI with buildx; a plain
 # `docker build` produces the image for the machine it runs on.
@@ -73,7 +73,13 @@ USER meshrelay
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 5000/udp 8770/tcp
+# Plain HTTP first: behind a proxy the dashboard is HTTP, and an https try
+# there starts a TLS helper process on every check. Only IP mode (self-signed
+# HTTPS) reaches the second try. The server is PID 1 and does not reap
+# children, so run the container with an init (`init: true` in
+# docker-compose.yml, `docker run --init`): without one, each helper stays
+# behind as a defunct process.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -q --no-check-certificate -O /dev/null "https://127.0.0.1:${MESHRELAY_WEB_PORT}/health" 2>/dev/null \
-   || wget -q -O /dev/null "http://127.0.0.1:${MESHRELAY_WEB_PORT}/health" || exit 1
+  CMD wget -q -O /dev/null "http://127.0.0.1:${MESHRELAY_WEB_PORT}/health" 2>/dev/null \
+   || wget -q --no-check-certificate -O /dev/null "https://127.0.0.1:${MESHRELAY_WEB_PORT}/health" || exit 1
 ENTRYPOINT ["/app/ptt-server", "-config", "/data/config.json"]

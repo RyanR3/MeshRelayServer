@@ -1,0 +1,144 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+   Copyright (C) 2026 R3 Systems
+
+   Incident-event guest page (guest.html). Phone first, portrait. Same
+   colours as the enrolment page and the console; blue is the only accent. */
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+    background: #0A0E14;
+    color: #E6EDF3;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    min-height: 100%;
+}
+
+body { padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom); }
+
+[hidden] { display: none !important; }
+
+.g-wrap { max-width: 480px; margin: 0 auto; padding: 16px 0 24px; }
+
+.g-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.g-logo { width: 44px; height: 44px; border-radius: 50%; }
+.g-title { font-size: 18px; font-weight: 700; word-break: break-word; }
+.g-sub { font-size: 13px; color: #8B949E; }
+.g-sub.ok { color: #3FB950; }
+.g-sub.bad { color: #F87171; }
+
+.g-card {
+    background: #0D1117;
+    border: 1px solid #1E2733;
+    border-radius: 14px;
+    padding: 16px;
+    margin-bottom: 14px;
+}
+
+.g-card h1 { font-size: 20px; margin-bottom: 8px; }
+.g-card p { color: #8B949E; font-size: 14px; margin-bottom: 14px; }
+
+.g-label { display: block; color: #8B949E; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; }
+
+.g-input {
+    width: 100%;
+    padding: 14px 12px;
+    font-size: 17px; /* 16px or more: no zoom on focus in iOS */
+    background: #151B23;
+    color: #E6EDF3;
+    border: 1px solid #2A3441;
+    border-radius: 10px;
+    margin-bottom: 12px;
+}
+.g-input:focus { outline: none; border-color: #1F6FEB; }
+
+.g-btn {
+    display: block;
+    width: 100%;
+    padding: 14px;
+    background: #1F6FEB;
+    color: #FFF;
+    border: none;
+    border-radius: 10px;
+    font-size: 17px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.g-btn:disabled { background: #2A3441; cursor: not-allowed; }
+
+.g-msg { margin-top: 10px; font-size: 14px; color: #8B949E; min-height: 1.2em; }
+.g-msg.error { color: #F87171; }
+
+.g-notice {
+    background: #151B23;
+    border: 1px solid #F87171;
+    color: #F0B4B4;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 14px;
+    margin-bottom: 14px;
+}
+
+.g-chan-list { display: flex; flex-direction: column; gap: 8px; }
+.g-chan {
+    width: 100%;
+    text-align: left;
+    padding: 14px 12px;
+    font-size: 16px;
+    background: #151B23;
+    color: #C9D1D9;
+    border: 1px solid #2A3441;
+    border-radius: 10px;
+    cursor: pointer;
+}
+.g-chan.on { border-color: #1F6FEB; background: #102A4C; color: #FFF; font-weight: 600; }
+
+.g-talker {
+    text-align: center;
+    font-size: 15px;
+    color: #8B949E;
+    min-height: 1.4em;
+    margin: 6px 0 12px;
+}
+.g-talker.live { color: #58A6FF; font-weight: 600; }
+
+/* The push-to-talk button: big, and nothing a long press would bring up. */
+.g-ptt {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: min(46vh, 340px);
+    min-height: 200px;
+    margin-bottom: 14px;
+    border-radius: 24px;
+    border: 2px solid #1F6FEB;
+    background: #0F1E33;
+    color: #E6EDF3;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none;
+}
+.g-ptt-main { font-size: 26px; font-weight: 700; pointer-events: none; }
+.g-ptt-sub { font-size: 14px; color: #8B949E; margin-top: 8px; pointer-events: none; min-height: 1.2em; padding: 0 12px; text-align: center; }
+.g-ptt.requested { background: #13294A; }
+.g-ptt.talking { background: #1F6FEB; border-color: #58A6FF; }
+.g-ptt.talking .g-ptt-sub { color: #E6EDF3; }
+.g-ptt.denied { border-color: #F87171; background: #2A1416; }
+.g-ptt:disabled { border-color: #2A3441; background: #151B23; color: #6E7681; cursor: not-allowed; }
+
+.g-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.g-row-title { font-size: 16px; }
+.g-row-sub { font-size: 13px; color: #8B949E; }
+
+.g-switch { position: relative; width: 52px; height: 30px; flex: none; }
+.g-switch input { opacity: 0; width: 0; height: 0; }
+.g-slider { position: absolute; inset: 0; background: #2A3441; border-radius: 30px; transition: background 0.15s; }
+.g-slider::before { content: ""; position: absolute; width: 24px; height: 24px; left: 3px; top: 3px; background: #E6EDF3; border-radius: 50%; transition: transform 0.15s; }
+.g-switch input:checked + .g-slider { background: #1F6FEB; }
+.g-switch input:checked + .g-slider::before { transform: translateX(22px); }
+
+.g-foot { text-align: center; font-size: 12px; color: #6E7681; margin-top: 8px; }

@@ -128,6 +128,26 @@ window.fetch = async (url, opts) => {
     if (!/^application\/json/.test(ct)) window.__ctViolations.push(method + ' ' + url + ' (' + (ct || 'no Content-Type') + ')');
   }
   if (url === '/api/adhoc-groups' && method === 'GET') return json(snap(window.__adhoc));
+  // Guest events: an app event and an incident (web browser) event.
+  if (url === '/api/guest-events' && method === 'GET') return json([
+    { id: 'e1', name: 'Parade', agency_id: 'event-1', agency_name: 'Parade', channel: 3, username: 'guest-1', token: 'apptok', connected: 0, created_at: '2026-11-01T00:00:00Z' },
+    { id: 'e2', name: 'Flood <b>2</b>', type: 'incident', agency_id: 'fire', agency_name: 'Fire Dept', channel: 0, channels: [0, 1],
+      channel_names: ['Main', 'Ops <i>x</i>'], web_token: 'webtok', connected: 2, max_guests: 50, created_at: '2026-11-01T00:00:00Z' },
+    { id: 'e4', name: 'Fair', app: true, web: true, agency_id: 'event-4', agency_name: 'Fair', channel: 60, username: 'guest-4', token: 'bothapp',
+      web_token: 'bothweb', web_agency_id: 'fire', channels: [60, 1], channel_names: ['Fair', 'Ops'], connected: 1, web_connected: 2,
+      created_at: '2026-11-01T00:00:00Z' }]);
+  if (url === '/api/guest-events/agencies') return json([{ id: 'fire', name: 'Fire Dept' }, { id: 'ems', name: 'EMS' }]);
+  if (url.startsWith('/api/guest-events/channels')) {
+    window.__incidentChanURL = url;
+    return json([{ channel: 0, name: 'Main' }, { channel: 1, name: 'Ops' }, { channel: 100, name: 'County VHF' }]);
+  }
+  if (url === '/api/guest-events' && method === 'POST') {
+    const b = window.__guestEventBody = JSON.parse(opts.body);
+    window.__guestEventBodies = (window.__guestEventBodies || []).concat([b]);
+    if (b.web && b.app) return json({ status: 'ok', id: 'e5', name: b.name, username: 'guest-5', token: 'newapp', channel: 61,
+      agency_id: 'event-5', web_token: 'newweb', web_agency_id: 'fire', channels: [61].concat(b.channels) });
+    return json({ status: 'ok', id: 'e3', name: b.name, type: 'incident', web_token: 'newtok_-1', channels: b.channels, agency_id: 'fire' });
+  }
   const am = url.match(/^\/api\/adhoc-groups\/([^/]+)\/(\d+)$/);
   if (am && method === 'DELETE') {
     window.__adhocDeletes.push(decodeURIComponent(am[1]) + ':' + am[2]);
@@ -137,6 +157,16 @@ window.fetch = async (url, opts) => {
   if (url === '/api/config' && method === 'GET') return json({ max_clients: 100, min_client_versions: { android: '4.3.0' }, refuse_unversioned_clients: false });
   if (url === '/api/config' && method === 'POST') { window.__configBodies.push(JSON.parse(opts.body)); return json({ status: 'ok' }); }
   let m;
+  // Single sign-on (sso_switch.go): Switch to single sign-on, and a role
+  // change linked to the person's single sign-on login.
+  if (/^\/api\/users\/[^/?]+\/switch-to-sso/.test(url)) {
+    window.__idBodies.push(method + ' ' + url);
+    return json({ status: 'ok', retired_role: 'agency_admin', retired_agency: 'police' });
+  }
+  if (/^\/api\/users\/jdoe\/role/.test(url)) {
+    window.__idBodies.push(method + ' ' + url + ' ' + opts.body);
+    return json({ status: 'ok', role: 'super_admin', sso: true });
+  }
   // Identity (identity_api.go): disable / enable / release / external IDs.
   if (/^\/api\/users\/[^/?]+\/(disable|enable|former-logins\/release)/.test(url) || /\/external-id/.test(url)) {
     window.__idBodies.push(method + ' ' + url + ' ' + (opts && opts.body || ''));
@@ -272,14 +302,42 @@ window.fetch = async (url, opts) => {
     window.__shareBody = JSON.parse(opts.body);
     return json({ agency_id: 'fire', configured: true, share_master: window.__shareBody.share, master: { configured: true, status: 'connected', home_agency_name: 'EMS' }, same_server_as_master: true, master_home: false });
   }
-  if (url.startsWith('/api/my-agency/tak/groups')) return json({ groups: [], selected: [] });
+  if (url.startsWith('/api/my-agency/tak/groups')) {
+    if (method === 'PUT') { window.__takGroupsBody = JSON.parse(opts.body); return json({ groups: [], selected: window.__takGroupsBody.groups }); }
+    return json({ groups: [
+      { name: 'Fire <b>Ops</b>', active: true, active_in: true, active_out: true },
+      { name: 'County', description: 'Everyone', active: true, active_in: false, active_out: true }], selected: ['Fire <b>Ops</b>', 'County'] });
+  }
+  // "Send MeshRelay positions to TAK" (tak_positions.go).
+  window.__takPos = window.__takPos || { enabled: false, include_guests: true, include_app: true, color: 'Cyan', contacts: false,
+    colors: ['White', 'Cyan', 'Green', 'Blue'], units: 0, events: 0, last_sent: '', via: ['master', 'own'] };
+  if (url.startsWith('/api/my-agency/tak/positions')) {
+    const b = window.__takPosBody = JSON.parse(opts.body);
+    Object.assign(window.__takPos, { enabled: b.enabled, include_guests: b.include_guests, include_app: b.include_app, color: b.color, contacts: b.contacts });
+    if (b.enabled) Object.assign(window.__takPos, { units: 3, last_sent: '2026-12-01T14:05:00Z' });
+    return json({ agency_id: 'fire', configured: true, positions: snap(window.__takPos) });
+  }
   if (url.startsWith('/api/my-agency/tak')) {
     let pending = window.__takPinBodies.length ? '' : 'bb'.repeat(32);
     if (method === 'PUT') { const b = JSON.parse(opts.body); if (b.accept_server_pin) { window.__takPinBodies.push(b); pending = ''; } }
     return json({ agency_id: 'fire', configured: true, host: 'tak.example.org', stream_port: 8089, enrolled: false, status: pending ? 'error' : 'connected',
       error: pending ? 'the TAK server\'s certificate changed' : '', server_pin: pending ? 'aa'.repeat(32) : 'bb'.repeat(32), server_pin_pending: pending, server_trust: pending ? '' : 'pinned',
-      share_master: false, master: { configured: true, status: 'connected', home_agency_name: 'EMS' }, same_server_as_master: true, master_home: false });
+      share_master: false, master: { configured: true, status: 'connected', home_agency_name: 'EMS' }, same_server_as_master: true, master_home: false,
+      positions: snap(window.__takPos) });
   }
+  // Single sign-on (sso_switch.go), a list of its own (a page holds ten):
+  // a super admin through single sign-on whose phone account is a User, a
+  // password admin who can be switched, a single sign-on role whose agency
+  // needs escaping, and an account with neither.
+  // What the server sends an agency admin: no super admin, merged or not.
+  if (url.startsWith('/api/users') && window.__ssoUsers === 'agency') return json([
+    { username: 'zoe', agency_id: 'police', role: 'user' },
+    { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'agency_admin', sso_agency: 'police' }]);
+  if (url.startsWith('/api/users') && window.__ssoUsers) return json([
+    { username: 'jdoe', agency_id: 'sar', role: 'user', sso_role: 'super_admin', sso_agency: '' },
+    { username: 'olga', agency_id: 'police', role: 'admin', can_switch_to_sso: true },
+    { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'dispatch', sso_agency: 'p<b>x</b>' },
+    { username: 'zoe', agency_id: 'police', role: 'user' }]);
   if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1, password_state: 'reset needed' },
     // Guests bob invited from the app (identity.go): one cut off only through
     // its inviter, one also disabled directly. They are in police: bob has

@@ -46,6 +46,7 @@ Pages that say why there is no code:
 | Turned off for your agency | the account's agency switched it off |
 | You already have a phone set up | the agency set **First phone only** and the account already has an enrolled phone ("ask your administrator for a new code") |
 | Start from this page | a sign-in was started from another site, not with the page's own button |
+| Sign-in unavailable ("Sign-in is not available right now. Contact your administrator.", HTTP 503) | the server cannot use the sign-in (OIDC issuer) address: its certificate is not trusted, not issued for that name or expired, or the address cannot be reached. The page never says which (see "When the sign-in address cannot be used") |
 
 Every refusal is also a line in the server log (at most one per reason and
 address every 10 seconds).
@@ -55,6 +56,9 @@ address every 10 seconds).
 1. Single sign-on must be working for the dashboard (`MESHRELAY_OIDC_*`,
    see `oidc.go`). The page uses the same client and the same redirect
    address (`/api/oidc/callback`); nothing new is registered at the provider.
+   The identity provider's address must have a certificate this server
+   trusts (a public CA, or a private CA added to the server's system trust
+   store). There is no setting to skip the certificate check.
 2. Link people to their phone accounts. The page finds a person's account
    only through a link to their single sign-on identity, so every account
    that should use the page must be linked in one of two ways:
@@ -176,6 +180,35 @@ When a code from the page sets up a phone:
   `POST /api/self-enroll/notices/dismiss`). The activity log has the same
   entry. To stop the page adding phones at all, turn on **First phone
   only** for the agency.
+
+## When the sign-in address cannot be used
+
+The server checks the identity provider's address (the OIDC issuer) at
+start-up and at every sign-in. When it cannot use it, the person on `/enroll`
+or on the dashboard login page is told only that sign-in is not available
+right now (and, on the login page, to use their MeshRelay password or contact
+their administrator): no address, certificate detail or error text. The
+cause, with the address and what fixes it, is in:
+
+- the server log, a line starting `SSO:` (at most one per cause and address
+  every 10 seconds);
+- the dashboard, for super admins: a banner "Single sign-on is not working"
+  at the top of every page while the problem lasts, and the same text under
+  Settings > Self-Service Phone Setup (agency admins see there only that single
+  sign-on is not working and that a server admin sees the cause).
+
+| Cause | What it says to do |
+|---|---|
+| The certificate is not trusted (self-signed, or from a private CA): `x509: certificate signed by unknown authority` | give the identity provider a certificate this server trusts, or add the CA that issued it to this server's system trust store (inside the container when MeshRelay runs in Docker), then restart MeshRelay |
+| The certificate is not issued for that host name | set `MESHRELAY_OIDC_ISSUER` to a name the certificate is issued for, or use a certificate that includes this name |
+| The certificate has expired or is not valid yet | renew it, and check the server's clock |
+| The address cannot be reached (the name does not resolve, connection refused, timed out) | check the address, DNS, and the network or firewall between the two |
+| Anything else (an HTTP error, a discovery document for another issuer) | the error text is shown |
+
+The banner goes away once the provider answers again. A CA added to the
+system trust store is read when MeshRelay starts, so restart it after adding
+one. The answer stays HTTP 503 on `/enroll` (and a redirect to the login page
+with the message on the dashboard), as before.
 
 ## Security notes
 

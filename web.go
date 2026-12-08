@@ -179,6 +179,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/users/{username}/enable", s.requireAdmin(s.handleSetUserDisabled(false))).Methods("POST")
 	api.HandleFunc("/users/{username}/former-logins/release", s.requireAdmin(s.handleReleaseFormerLogin)).Methods("POST")
 	api.HandleFunc("/users/{username}/external-id", s.requireSuperAdmin(s.handleUserExternalID)).Methods("PUT")
+	api.HandleFunc("/users/{username}/switch-to-sso", s.requireSuperAdmin(s.handleSwitchToSSO)).Methods("POST") // sso_switch.go
 	api.HandleFunc("/server-identity", s.handleServerIdentity).Methods("GET")
 	// Moving users to another server (migration.go). Super admin only: not
 	// in apiRolePolicy, and checked again in the handlers.
@@ -227,6 +228,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/tak", s.requireAdmin(s.handleUpdateTak)).Methods("PUT")
 	// Sharing with the master TAK server: the agency's admin or a super admin.
 	api.HandleFunc("/my-agency/tak/share-master", s.requireAdmin(s.handleUpdateTakShareMaster)).Methods("PUT")
+	api.HandleFunc("/my-agency/tak/positions", s.requireAdmin(s.handleUpdateTakPositions)).Methods("PUT")
 	// The master TAK server (tak_master.go): super admin only (not in
 	// apiRolePolicy, and checked again here).
 	api.HandleFunc("/tak-master", s.requireSuperAdmin(s.handleGetTakMaster)).Methods("GET")
@@ -327,6 +329,7 @@ func (s *Server) webRouter() *mux.Router {
 	// Guest Event management (super_admin sees all; agency_admin scoped to own agency)
 	api.HandleFunc("/guest-events", s.requireAdmin(s.handleGetGuestEvents)).Methods("GET")
 	api.HandleFunc("/guest-events/agencies", s.requireAdmin(s.handleGetGuestEventAgencies)).Methods("GET")
+	api.HandleFunc("/guest-events/channels", s.requireAdmin(s.handleGetGuestEventChannels)).Methods("GET")
 	api.HandleFunc("/guest-events", s.requireAdmin(s.handleCreateGuestEvent)).Methods("POST")
 	api.HandleFunc("/guest-events/{id}", s.requireAdmin(s.handleDeleteGuestEvent)).Methods("DELETE")
 
@@ -352,6 +355,9 @@ func (s *Server) webRouter() *mux.Router {
 
 	// WebSocket for dispatch console (bidirectional audio + client list)
 	r.HandleFunc("/ws/dispatch", s.handleDispatchWebSocket)
+
+	// Incident-event web guests: the page and its socket (web_guest.go).
+	s.registerWebGuestRoutes(r)
 
 	// Serve static files (web GUI)
 	// The dispatch console lives at /command; older addresses forward there
@@ -385,6 +391,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			path == "/api/oidc/config" || path == "/api/oidc/login" || path == "/api/oidc/callback" ||
 			path == "/api/managed/tak" ||
 			selfEnrollPublicPath(path) || // self_enroll.go: its own session, never this one
+			webGuestPublicPath(path) || // web_guest.go: the event token, never this session
 			path == "/login.html" || path == "/dispatch.html" || path == "/dispatch" || path == "/command" ||
 			path == "/dispatch.js" || path == "/dispatch.css" ||
 			path == "/style.css" ||
@@ -1347,6 +1354,14 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "a user with that name (in any letter case) already exists in this agency")
 		return
 	}
+	s.mu.RLock()
+	ssoWhy := s.ssoNameRefusalLocked(session, req.Username) // sso_switch.go
+	s.mu.RUnlock()
+	if ssoWhy != "" {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONError(w, http.StatusConflict, ssoWhy)
+		return
+	}
 	if why := s.nameHoldRefusal(session, req.AgencyID, req.Username); why != "" { // web_name_hold.go
 		w.Header().Set("Content-Type", "application/json")
 		writeJSONError(w, http.StatusConflict, why)
@@ -1593,6 +1608,14 @@ func (s *Server) handleBulkCreateUsers(w http.ResponseWriter, r *http.Request) {
 			results = append(results, rowResult{line, username, "error", why, ""})
 			continue
 		}
+		s.mu.RLock()
+		ssoWhy := s.ssoNameRefusalLocked(session, username) // sso_switch.go
+		s.mu.RUnlock()
+		if ssoWhy != "" {
+			failed++
+			results = append(results, rowResult{line, username, "error", ssoWhy, ""})
+			continue
+		}
 
 		if role == "dispatch" {
 			if err := s.AddDispatchUser(username, name, password, agencyID, session.Username); err != nil {
@@ -1663,7 +1686,7 @@ func (s *Server) handleGenerateEnrollToken(w http.ResponseWriter, r *http.Reques
 	// token for another agency's account of the same name.
 	s.mu.Lock()
 	user, exists := s.users[userKey(agencyID, username)]
-	if exists && !isSuperAdmin(session) && (user.AgencyID != session.AgencyID || user.Role == "super_admin") {
+	if exists && !isSuperAdmin(session) && (user.AgencyID != session.AgencyID || s.isSuperAdminAccountLocked(user)) { // sso_switch.go
 		exists = false
 	}
 	if !exists {
@@ -1843,7 +1866,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	// Agency admins can only edit users in their agency (not super_admin)
 	if !isSuperAdmin(session) {
-		if user.AgencyID != session.AgencyID || user.Role == "super_admin" {
+		if user.AgencyID != session.AgencyID || s.isSuperAdminAccountLocked(user) { // sso_switch.go
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			w.Write([]byte(`{"error":"cannot edit this user"}`))
@@ -1896,6 +1919,11 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if newKey != oldKey {
 		if why := ""; !strings.EqualFold(newUsername, username) {
 			if why = s.nameHoldRefusal(session, newAgency, newUsername); why != "" { // web_name_hold.go
+				w.Header().Set("Content-Type", "application/json")
+				writeJSONError(w, http.StatusConflict, why)
+				return
+			}
+			if why = s.ssoNameRefusalLocked(session, newUsername); why != "" { // sso_switch.go
 				w.Header().Set("Content-Type", "application/json")
 				writeJSONError(w, http.StatusConflict, why)
 				return
@@ -2128,7 +2156,9 @@ func (s *Server) agencyAdminMayManage(agency, username string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if user, ok := s.users[key]; ok {
-		return user.AgencyID == agency && user.Role != "super_admin"
+		// Never a super admin's, by its own role or as a single sign-on
+		// super admin's account (sso_switch.go).
+		return user.AgencyID == agency && !s.isSuperAdminAccountLocked(user)
 	}
 	if admin, ok := s.webAdmins[key]; ok {
 		return admin.Role == "dispatch" && admin.AgencyID == agency
@@ -2242,6 +2272,11 @@ func (s *Server) passwordTargetLocked(session *WebSession, agencyID, username st
 			if a.Role == "agency_admin" || a.Role == "super_admin" {
 				admin = true
 			}
+		}
+		// The person may be an admin through single sign-on only
+		// (sso_switch.go): that is an admin's account too.
+		if _, a := s.ssoLoginOfUserLocked(u); a != nil && (a.Role == "agency_admin" || a.Role == "super_admin") {
+			admin = true
 		}
 	}
 	if k := findKeyFold(s.webAdmins, key); k != "" {
@@ -2404,8 +2439,9 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 		agencyID = session.AgencyID
 		s.mu.RLock()
 		user, exists := s.users[userKey(agencyID, username)]
+		superAcct := exists && s.isSuperAdminAccountLocked(user) // sso_switch.go
 		s.mu.RUnlock()
-		if !exists || user.AgencyID != session.AgencyID || user.Role == "super_admin" {
+		if !exists || user.AgencyID != session.AgencyID || superAcct {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			w.Write([]byte(`{"error":"cannot edit this user"}`))
@@ -2473,9 +2509,15 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.UpdateUserRole(agencyID, username, req.Role, req.Password); err != nil {
+	ssoLinked, err := s.updateUserRole(agencyID, username, req.Role, req.Password)
+	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		var hr *httpRefusal
 		switch {
+		case errors.As(err, &hr):
+			// The person's dashboard role comes from single sign-on
+			// (sso_switch.go): the reason says where.
+			writeJSONError(w, hr.code, hr.msg)
 		case errors.Is(err, ErrNeedsDashboardPassword):
 			writeJSONError(w, http.StatusBadRequest, "needs_dashboard_password")
 		case strings.HasPrefix(err.Error(), "password must"):
@@ -2491,12 +2533,27 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 	// the same role does not.
 	if oldRole != req.Role {
 		s.revokeWebSessions(userKey(agencyID, username), "")
-		s.activityLog.Add("user_role_changed", username, fmt.Sprintf("Role changed from %s to %s by %s", oldRole, req.Role, session.Username), agencyID)
+		how, logAgency := "", agencyID
+		if ssoLinked {
+			how = " (dashboard through single sign-on, no password login)"
+		}
+		if oldRole == "super_admin" || req.Role == "super_admin" {
+			// A change to or from super admin is a server-level entry: an
+			// agency admin never sees who the super admins are.
+			logAgency = ""
+		}
+		s.activityLog.Add("user_role_changed", username, fmt.Sprintf("Role changed from %s to %s by %s%s", oldRole, req.Role, session.Username, how), logAgency)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "role": req.Role})
+	out := map[string]interface{}{"status": "ok", "role": req.Role}
+	if ssoLinked {
+		// No password was asked for or set: the person signs in to the
+		// dashboard through single sign-on.
+		out["sso"] = true
+	}
+	json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -3180,11 +3237,13 @@ func (s *Server) handleGetGuestEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	events := make([]map[string]interface{}, 0, len(s.guestEvents))
 	for _, ev := range s.guestEvents {
 		if ownerFilter != "" && ev.OwnerAgencyID != ownerFilter {
+			continue
+		}
+		if ev.Token == "" {
+			events = append(events, s.incidentEventJSONLocked(ev)) // web access only
 			continue
 		}
 		agencyName := ev.AgencyID
@@ -3214,8 +3273,12 @@ func (s *Server) handleGetGuestEvents(w http.ResponseWriter, r *http.Request) {
 		if ev.ExpiresAt != nil {
 			e["expires_at"] = ev.ExpiresAt.Format(time.RFC3339)
 		}
+		e["app"] = true
+		s.addWebAccessJSONLocked(e, ev) // web_guest.go
 		events = append(events, e)
 	}
+	s.mu.RUnlock()
+	s.nameIncidentChannels(events) // web_guest.go
 	json.NewEncoder(w).Encode(events)
 }
 
@@ -3227,6 +3290,19 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 		Channel   int      `json:"channel"`
 		ExpiresIn string   `json:"expires_in"` // e.g. "2h", "24h", "72h", "" = never
 		Agencies  []string `json:"agencies"`   // existing agencies to bridge into the event channel
+		// The access the event gives (web_guest.go): app guests (the
+		// QR for the app, as above), web browser guests, or both. Unset
+		// = app only; type "incident" = web only.
+		App  *bool  `json:"app"`
+		Web  *bool  `json:"web"`
+		Type string `json:"type"`
+		// Web access: the agency's channels it offers, and (super admin
+		// only) which agency.
+		Channels []int  `json:"channels"`
+		AgencyID string `json:"agency_id"`
+		// With app guests too: do web guests get the event channel?
+		// Unset = yes.
+		EventChannel *bool `json:"event_channel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -3237,6 +3313,19 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 	if req.Name == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write([]byte(`{"error":"event name is required"}`))
+		return
+	}
+	if req.Type != "" && req.Type != GuestEventTypeIncident {
+		writeJSONError(w, http.StatusBadRequest, "unknown event type")
+		return
+	}
+	wantApp, wantWeb := req.Type == "", req.Type == GuestEventTypeIncident
+	if req.App != nil || req.Web != nil {
+		wantApp = req.App != nil && *req.App
+		wantWeb = req.Web != nil && *req.Web
+	}
+	if !wantApp && !wantWeb {
+		writeJSONError(w, http.StatusBadRequest, "choose app guests, web browser guests, or both")
 		return
 	}
 	if err := validateDisplayName("event name", req.Name); err != nil {
@@ -3266,6 +3355,10 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	createdBy := session.Username
+	if !wantApp {
+		s.createIncidentEventHTTP(w, session, req.Name, req.AgencyID, req.Channels, expiresAt)
+		return
+	}
 	ownerAgencyID := ""
 	// Agency admins own the events they create; super_admin events are unscoped.
 	if !isSuperAdmin(session) {
@@ -3288,7 +3381,20 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	ev, err := s.CreateGuestEvent(req.Name, ownerAgencyID, req.Channel, expiresAt, createdBy, req.Agencies)
+	var ev *GuestEvent
+	var err error
+	if wantWeb {
+		// Both: an agency admin's web guests are its own agency's; a
+		// server admin names the agency (web_guest.go).
+		webAgency := ownerAgencyID
+		if isSuperAdmin(session) {
+			webAgency = req.AgencyID
+		}
+		eventChannel := req.EventChannel == nil || *req.EventChannel
+		ev, err = s.CreateCombinedEvent(req.Name, ownerAgencyID, webAgency, req.Channel, req.Channels, eventChannel, expiresAt, createdBy, req.Agencies)
+	} else {
+		ev, err = s.CreateGuestEvent(req.Name, ownerAgencyID, req.Channel, expiresAt, createdBy, req.Agencies)
+	}
 	if errors.Is(err, errAgencyLimit) {
 		writeJSONError(w, http.StatusConflict, strings.TrimPrefix(err.Error(), errAgencyLimit.Error()+": "))
 		return
@@ -3307,6 +3413,11 @@ func (s *Server) handleCreateGuestEvent(w http.ResponseWriter, r *http.Request) 
 		"token":     ev.Token,
 		"channel":   ev.Channel,
 		"agency_id": ev.AgencyID,
+	}
+	if ev.hasWebAccess() {
+		resp["web_token"] = ev.WebToken
+		resp["channels"] = ev.Channels
+		resp["web_agency_id"] = ev.WebAgencyID
 	}
 	if ev.ExpiresAt != nil {
 		resp["expires_at"] = ev.ExpiresAt.Format(time.RFC3339)

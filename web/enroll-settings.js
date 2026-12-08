@@ -41,7 +41,10 @@ function fetchSelfEnroll() {
             const first = document.getElementById('self-enroll-first-toggle');
             if (first) first.checked = !!data.first_phone_only;
             const sso = document.getElementById('self-enroll-sso');
-            if (sso) sso.textContent = data.sso_configured ? '' : 'Single sign-on is not configured, so the page is not available.';
+            // sso_problem: why single sign-on cannot reach its provider (the
+            // cause for a super admin, a short line for an agency admin).
+            if (sso) sso.textContent = !data.sso_configured ? 'Single sign-on is not configured, so the page is not available.'
+                : (data.sso_problem || '');
             const desc = document.getElementById('self-enroll-description');
             if (desc) {
                 desc.textContent = (data.server_enabled ? '' : 'Off on this server for now. ') +

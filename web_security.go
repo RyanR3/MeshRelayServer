@@ -222,6 +222,7 @@ var apiRolePolicy = map[string]int{
 	"GET /api/my-agency/tak":                         allowAdmins,
 	"PUT /api/my-agency/tak":                         allowAdmins,
 	"PUT /api/my-agency/tak/share-master":            allowAdmins,
+	"PUT /api/my-agency/tak/positions":               allowAdmins, // tak_positions.go
 	"GET /api/my-agency/recording":                   allowAdmins,
 	"PUT /api/my-agency/recording":                   allowAdmins,
 	"GET /api/my-agency/guest-invites":               allowAdmins,
@@ -265,6 +266,7 @@ var apiRolePolicy = map[string]int{
 	"POST /api/my-agency/lmr-bridges/{id}/unshare":   allowAdmins,
 	"GET /api/guest-events":                          allowAdmins,
 	"GET /api/guest-events/agencies":                 allowAdmins,
+	"GET /api/guest-events/channels":                 allowAdmins,
 	"POST /api/guest-events":                         allowAdmins,
 	"DELETE /api/guest-events/{id}":                  allowAdmins,
 

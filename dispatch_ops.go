@@ -313,14 +313,14 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 			label = a.talkgroupName(chNum)
 		}
 		for k, c := range s.clients {
-			if c.AgencyID == agency && c.Channel == chNum && !isConsoleAddr(c.Addr) {
+			if c.AgencyID == agency && c.Channel == chNum && !isConsoleAddr(c.Addr) && !isWebGuestAddr(c.Addr) { // a web guest gets no texts (web_guest.go)
 				rcpts = append(rcpts, rcpt{k, c.Addr})
 			}
 		}
 	case allAgency != "" && allowed(allAgency):
 		agency, label = allAgency, "All units"
 		for k, c := range s.clients {
-			if c.AgencyID == allAgency && !isConsoleAddr(c.Addr) {
+			if c.AgencyID == allAgency && !isConsoleAddr(c.Addr) && !isWebGuestAddr(c.Addr) { // a web guest gets no texts (web_guest.go)
 				rcpts = append(rcpts, rcpt{k, c.Addr})
 			}
 		}

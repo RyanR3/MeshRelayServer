@@ -4,8 +4,45 @@
   const $ = (id) => document.getElementById(id);
   const wait = (ms) => new Promise(r => setTimeout(r, ms));
   const status = () => ($('migration-status').textContent || '');
+  // The guest event create window keeps one size whatever is ticked, with
+  // long lists too; the title and buttons stay in view and the body scrolls.
+  async function guestWindowSize(label) {
+    navigateTo('guest-events'); await wait(300);
+    showCreateGuestEventModal(); await wait(300);
+    const content = document.querySelector('#createGuestEventModal .modal-content');
+    const box = () => { const r = content.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(','); };
+    const sizes = [box()];
+    $('guestEventWeb').checked = true; guestEventTypeChanged(); await wait(300);
+    sizes.push(box());
+    $('guestEventIncidentAgency').value = 'fire'; loadIncidentChannels(); await wait(300);
+    const many = (n) => Array.from({ length: n }, (_, i) => `<label class="ge-agency-item"><input type="checkbox"><span class="ge-agency-name">Item ${i}</span></label>`).join('');
+    $('guestEventChannelList').insertAdjacentHTML('beforeend', many(40));
+    $('guestEventAgencyList').insertAdjacentHTML('beforeend', many(40));
+    await wait(100);
+    sizes.push(box());
+    $('guestEventApp').checked = false; guestEventTypeChanged(); await wait(100);
+    sizes.push(box());
+    $('guestEventApp').checked = true; $('guestEventWeb').checked = false; guestEventTypeChanged(); await wait(100);
+    sizes.push(box());
+    ok(sizes.every(b => b === sizes[0]), label + ': create window one size at ' + innerWidth + 'x' + innerHeight + ': ' + sizes.join(' | '));
+    $('guestEventWeb').checked = true; guestEventTypeChanged(); await wait(100);
+    const m = content.getBoundingClientRect();
+    const h2 = content.querySelector('h2').getBoundingClientRect();
+    const btns = content.querySelector('.modal-actions').getBoundingClientRect();
+    ok(m.left >= 0 && m.right <= innerWidth && m.top >= 0 && m.bottom <= innerHeight && h2.top >= m.top && btns.bottom <= m.bottom && btns.top >= h2.bottom,
+       label + ': window, title and buttons in view: window ' + box() + ', title top ' + Math.round(h2.top) + ', buttons bottom ' + Math.round(btns.bottom));
+    const body = content.querySelector('.ge-create-body');
+    ok(body.scrollHeight > body.clientHeight && getComputedStyle(body).overflowY === 'auto', label + ': the long body scrolls inside the window');
+    closeModal('createGuestEventModal');
+  }
+
   async function run() {
     await wait(400);
+    if (location.hash === '#guest-window-size') {
+      // Run at a phone width by run-dashboard.sh: only the window size.
+      await guestWindowSize('phone');
+      return;
+    }
     // Every page opens without a script error.
     document.querySelectorAll('.nav-item[data-page]').forEach(n => { try { navigateTo(n.dataset.page); } catch (e) { window.__errors.push(n.dataset.page + ': ' + e.message); } });
     await wait(300);
@@ -69,6 +106,33 @@
     renderTakShare({ share_master: false, master_home: false, master: { configured: true, status: 'connected', home_agency_name: 'EMS' } });
     $('tak-share-master').checked = true; saveTakShareMaster(); await wait(200);
     ok(window.__shareBody && window.__shareBody.share === true && window.__shareBody.agency_id === 'fire', 'share switch PUT: ' + JSON.stringify(window.__shareBody));
+    // Send MeshRelay positions to TAK: off at first, options locked; switched
+    // on, the PUT carries the agency and the choices, the counters show.
+    ok(!$('tak-pos-enabled').checked && $('tak-pos-state').textContent === 'Off' && $('tak-pos-guests').checked && $('tak-pos-app').checked
+       && $('tak-pos-guests').disabled && $('tak-pos-color').value === 'Cyan' && !$('tak-pos-contacts').checked && $('tak-pos-contacts').disabled,
+       'positions off: ' + $('tak-pos-state').textContent);
+    $('tak-pos-enabled').checked = true; saveTakPositions(); await wait(200);
+    ok(window.__takPosBody && window.__takPosBody.enabled === true && window.__takPosBody.agency_id === 'fire'
+       && window.__takPosBody.include_guests === true && window.__takPosBody.color === 'Cyan', 'positions PUT: ' + JSON.stringify(window.__takPosBody));
+    ok(/^Positions sent: 3 units, last at .+ \(through this agency's TAK connection and the master TAK server\)$/.test($('tak-pos-state').textContent)
+       && !$('tak-pos-guests').disabled, 'positions counters: ' + $('tak-pos-state').textContent);
+    $('tak-pos-guests').checked = false; $('tak-pos-color').value = 'Green'; saveTakPositions(); await wait(200);
+    ok(window.__takPosBody.include_guests === false && window.__takPosBody.color === 'Green' && $('tak-pos-color').value === 'Green', 'positions options PUT: ' + JSON.stringify(window.__takPosBody));
+    // List as TAK contacts: off by default, sent with the rest, its note shown.
+    ok(window.__takPosBody.contacts === false && !$('tak-pos-contacts').disabled
+       && /cannot message them from TAK/.test(document.querySelector('.tak-pos-contacts').textContent), 'contacts tick off');
+    $('tak-pos-contacts').checked = true; saveTakPositions(); await wait(200);
+    ok(window.__takPosBody.contacts === true && window.__takPosBody.color === 'Green' && $('tak-pos-contacts').checked, 'contacts PUT: ' + JSON.stringify(window.__takPosBody));
+    // Groups per direction: send to / listen to, names escaped.
+    loadTakGroups(); await wait(200);
+    const tgRows = [...document.querySelectorAll('#tak-groups-list .tak-group-row')];
+    ok(tgRows.length === 2 && !document.querySelector('#tak-groups-list b') && tgRows[0].querySelector('.tg-send').checked
+       && !tgRows[1].querySelector('.tg-send').checked && tgRows[1].querySelector('.tg-listen').checked, 'group rows per direction');
+    tgRows[1].querySelector('.tg-send').checked = true; tgRows[0].querySelector('.tg-listen').checked = false;
+    saveTakGroups(); await wait(200);
+    ok(window.__takGroupsBody && JSON.stringify(window.__takGroupsBody.groups) === '["County"]'
+       && JSON.stringify(window.__takGroupsBody.send_groups) === '["Fire <b>Ops</b>","County"]' && window.__takGroupsBody.agency_id === 'fire',
+       'groups PUT per direction: ' + JSON.stringify(window.__takGroupsBody));
     ok($('takm-host').value === 'tak.example.org' && /Connected/.test($('takm-state').textContent), 'master panel filled');
     ok(/Fire <b>Dept<\/b>/.test($('takm-sharing').textContent) && !document.querySelector('#takm-sharing b') &&
        /same server/.test($('takm-sharing').textContent) && /EMS/.test($('takm-sharing').textContent), 'sharing list, escaped: ' + $('takm-sharing').textContent);
@@ -749,6 +813,52 @@
     const delMsg = deleteUserPrompt(allUsers.find(u => u.username === 'bob'), 'bob');
     ok(/2 guests it invited from the app are deleted too and signed out\. 1 guest invite nobody has used yet is cancelled\.$/.test(delMsg), 'Delete confirmation counts the guests: ' + delMsg);
     ok(!/guest/.test(deleteUserPrompt(allUsers.find(u => u.username === 'gw1'), 'gw1')), 'no guest line when it invited none');
+    // Single sign-on (sso_switch.go): the role the person has through
+    // single sign-on is shown on the row; Switch to single sign-on asks
+    // first and posts; a role change linked to single sign-on asks for no
+    // password.
+    window.__ssoUsers = true; fetchUsers(); await wait(300);
+    const jdoeRow = rowOf('jdoe');
+    const jdoeRole = jdoeRow && jdoeRow.querySelector('.sso-role');
+    ok(jdoeRole && jdoeRole.textContent === 'Super admin (single sign-on)' && !jdoeRow.querySelector('select.role-select')
+       && /identity provider/.test(jdoeRole.title) && jdoeRow.querySelectorAll('.sso-badge').length === 1,
+       'a single sign-on super admin\'s account reads as one: role shown, not editable: ' + (jdoeRole && jdoeRole.textContent));
+    const anaRow = rowOf('ana');
+    ok(anaRow && anaRow.querySelector('.sso-badge').textContent === 'Dispatch for p<b>x</b> (single sign-on)' && !anaRow.querySelector('.sso-badge b'),
+       'single sign-on agency escaped');
+    const swBtn = (r) => r && [...r.querySelectorAll('button')].find(b => b.textContent === 'Switch to single sign-on');
+    ok(!swBtn(rowOf('zoe')) && !swBtn(jdoeRow) && !rowOf('zoe').querySelector('.sso-badge'), 'Switch to single sign-on and the marker only where the server says');
+    const olgaRow = rowOf('olga');
+    ok(!!swBtn(olgaRow), 'Switch to single sign-on offered');
+    const realConfirm = window.confirm;
+    const confirms = [];
+    window.confirm = (m) => { confirms.push(String(m)); return false; };
+    window.__idBodies = [];
+    swBtn(olgaRow).click(); await wait(200);
+    ok(confirms.length === 1 && /password dashboard login is removed/.test(confirms[0]) && /every dashboard session/.test(confirms[0])
+       && /identity provider groups/.test(confirms[0]) && window.__idBodies.length === 0, 'Switch asks first; Cancel posts nothing: ' + confirms[0]);
+    window.confirm = (m) => { confirms.push(String(m)); return true; };
+    swBtn(rowOf('olga')).click(); await wait(200);
+    ok(window.__idBodies[0] === 'POST /api/users/olga/switch-to-sso?agency=police' && /now signs in to the dashboard through single sign-on/.test($('user-status').textContent),
+       'Switch posts and reports: ' + window.__idBodies[0] + ' | ' + $('user-status').textContent);
+    window.confirm = realConfirm;
+    const realPrompt = window.prompt;
+    let prompted = 0;
+    window.prompt = () => { prompted++; return null; };
+    window.__idBodies = [];
+    updateUserRole('jdoe', 'super_admin', 'sar'); await wait(200);
+    ok(prompted === 0 && /^PUT \/api\/users\/jdoe\/role\?agency=sar \{"role":"super_admin"\}$/.test(window.__idBodies[0] || '')
+       && /no dashboard password was set/.test($('user-status').textContent), 'role linked to single sign-on asks for no password: ' + $('user-status').textContent);
+    window.prompt = realPrompt;
+    // An agency admin's view: the server sends no super admin; the page
+    // shows nothing that says super admin.
+    const roleWas = currentRole;
+    currentRole = 'agency_admin'; window.__ssoUsers = 'agency'; fetchUsers(); await wait(300);
+    const agencyTable = $('users-table-body').textContent;
+    ok(!/super admin/i.test(agencyTable) && !/jdoe/.test(agencyTable) && /zoe/.test(agencyTable) && /Agency admin of police \(single sign-on\)/.test(agencyTable),
+       'agency admin\'s Users page: no super admin');
+    currentRole = roleWas;
+    window.__ssoUsers = false; fetchUsers(); await wait(300);
     // Edit: the identity panel, release, external ID.
     showEditUser('carol', 'police'); await wait(100);
     const panel = $('editIdentity');
@@ -826,6 +936,104 @@
     [...$('tak-trust').querySelectorAll('button')].find(b => /Trust new certificate/.test(b.textContent)).click(); await wait(300);
     ok(window.__takPinBodies.length === 1 && window.__takPinBodies[0].accept_server_pin === 'bb'.repeat(32), 'Trust sends accept_server_pin');
     ok(!/different certificate/.test($('tak-trust').textContent) && /pinned at the first connection/.test($('tak-trust').textContent), 'trusted key shown after accepting');
+
+    // Guest events: one window with two tick boxes (app guests, web browser
+    // guests); web only makes a link QR, both make an event with both QRs.
+    navigateTo('guest-events'); await wait(300);
+    const geRows = $('guest-events-table-body').textContent;
+    ok(/Ch 3/.test(geRows) && /Web: Main, Ops <i>x<\/i>/.test(geRows) && !$('guest-events-table-body').querySelector('i'),
+       'app and web events listed, names escaped: ' + geRows.replace(/\s+/g, ' ').slice(0, 120));
+    showCreateGuestEventModal(); await wait(100);
+    ok($('guestEventApp').checked && !$('guestEventWeb').checked && $('guestEventAppFields').style.display !== 'none'
+       && $('guestEventIncidentFields').style.display === 'none', 'app guests ticked by default, as before');
+    $('guestEventName').value = 'Flood';
+    $('guestEventApp').checked = false;
+    guestEventTypeChanged();
+    createGuestEvent(); await wait(100);
+    ok(!window.__guestEventBody && /Tick app guests, web browser guests, or both/.test($('guestEventError').textContent), 'nothing ticked: refused in the page');
+    $('guestEventWeb').checked = true; guestEventTypeChanged(); await wait(200);
+    ok($('guestEventAppFields').style.display === 'none' && $('guestEventIncidentFields').style.display !== 'none'
+       && $('guestEventIncidentAgencyRow').style.display !== 'none' && $('guestEventEventChRow').style.display === 'none',
+       'web only: channels and the agency choice for a super admin, no event channel');
+    createGuestEvent(); await wait(100);
+    ok(!window.__guestEventBody && /agency|channel/.test($('guestEventError').textContent), 'web only without a channel: refused in the page: ' + $('guestEventError').textContent);
+    $('guestEventIncidentAgency').value = 'fire'; loadIncidentChannels(); await wait(200);
+    ok(/agency_id=fire/.test(window.__incidentChanURL || ''), 'channels asked for the chosen agency');
+    const boxes = [...document.querySelectorAll('#guestEventChannelList input[type="checkbox"]')];
+    ok(boxes.length === 3, 'channels listed by name: ' + $('guestEventChannelList').textContent.replace(/\s+/g, ' '));
+    // Record what each QR code encodes (the page's QR library does the drawing).
+    const RealQR = window.QRCode;
+    window.QRCode = function (el, o) { window.__qrTexts.push(o && o.text); return new RealQR(el, o); };
+    window.QRCode.CorrectLevel = RealQR.CorrectLevel;
+    window.__qrTexts = [];
+    createGuestEvent(); await wait(100);
+    ok(!window.__guestEventBody && /at least one channel/.test($('guestEventError').textContent), 'no channel chosen: refused in the page');
+    boxes[0].checked = true; boxes[2].checked = true;
+    createGuestEvent(); await wait(300);
+    let geb = window.__guestEventBody || {};
+    ok(geb.web === true && geb.app === false && JSON.stringify(geb.channels) === '[0,100]' && geb.agency_id === 'fire' && geb.name === 'Flood',
+       'web-only request: ' + JSON.stringify(geb));
+    const link = location.origin + '/guest#newtok_-1';
+    ok(window.__qrTexts[0] === link && $('guestQRLink').textContent === link && $('guestQRWebDetails').style.display !== 'none'
+       && $('guestQRAppDetails').style.display === 'none' && /Main, County VHF/.test($('guestQRChannels').textContent)
+       && $('guestQRSwitch').style.display === 'none',
+       'QR of the page link shown with its channels: ' + window.__qrTexts[0] + ' | ' + $('guestQRLink').textContent + ' | ' + $('guestQRChannels').textContent);
+    closeModal('guestEventQRModal');
+
+    // Both ticked: the channel the event creates is offered first and
+    // ticked; one request; the app QR first, the web QR one click away.
+    window.__qrTexts = []; window.__guestEventBody = null;
+    showCreateGuestEventModal(); await wait(200);
+    $('guestEventName').value = 'Fa'; $('guestEventName').dispatchEvent(new Event('input'));
+    $('guestEventWeb').checked = true; guestEventTypeChanged(); await wait(200);
+    ok($('guestEventAppFields').style.display !== 'none' && $('guestEventIncidentFields').style.display !== 'none'
+       && $('guestEventEventChRow').style.display !== 'none' && $('guestEventEventCh').checked
+       && $('guestEventEventChName').textContent === 'Event channel: Fa (created with this event)',
+       'both: the event channel listed first and ticked: ' + $('guestEventEventChName').textContent);
+    $('guestEventName').value = 'Fair'; $('guestEventName').dispatchEvent(new Event('input'));
+    ok($('guestEventEventChName').textContent === 'Event channel: Fair (created with this event)', 'the entry follows the name as it is typed');
+    const agencyBoxes = [...document.querySelectorAll('#guestEventChannelList input[type="checkbox"]')];
+    ok(agencyBoxes.every(b => !b.checked), "the agency's own channels unticked");
+    $('guestEventEventCh').checked = false;
+    createGuestEvent(); await wait(100);
+    ok(!window.__guestEventBody && /at least one channel/.test($('guestEventError').textContent), 'event channel unticked and nothing else: refused in the page');
+    $('guestEventEventCh').checked = true;
+    document.querySelector('#guestEventAgencyList input[value="ems"]').checked = true;
+    createGuestEvent(); await wait(300);
+    geb = window.__guestEventBody || {};
+    ok(geb.app === true && geb.web === true && geb.event_channel === true && JSON.stringify(geb.channels) === '[]' && !('agency_id' in geb)
+       && JSON.stringify(geb.agencies) === '["ems"]' && 'channel' in geb && window.__guestEventBodies.length === 2,
+       'both, the event channel only: one request, no agency needed: ' + JSON.stringify(geb));
+    ok(/"password":"newapp"/.test(window.__qrTexts[0] || '') && $('guestQRAppDetails').style.display !== 'none'
+       && /App guests: Fair/.test($('guestQRTitle').textContent) && $('guestQRSwitch').textContent === 'Show web QR',
+       'both: the app QR first, labelled: ' + $('guestQRTitle').textContent + ' | ' + window.__qrTexts[0]);
+    $('guestQRSwitch').click(); await wait(100);
+    ok(window.__qrTexts[1] === location.origin + '/guest#newweb' && /Web browser guests: Fair/.test($('guestQRTitle').textContent)
+       && $('guestQRChannels').textContent === 'Fair' && $('guestQRSwitch').textContent === 'Show app QR',
+       'both: then the web QR, labelled: ' + $('guestQRTitle').textContent + ' | ' + window.__qrTexts[1] + ' | ' + $('guestQRChannels').textContent);
+    closeModal('guestEventQRModal');
+
+    // The list: an app event's QR as before; both QRs on an event with both.
+    window.__qrTexts = [];
+    const geRowOf = (name) => [...$('guest-events-table-body').querySelectorAll('tr')].find(r => r.textContent.includes(name));
+    [...geRowOf('Parade').querySelectorAll('button')].find(b => /QR/.test(b.textContent)).click(); await wait(100);
+    ok($('guestQRAppDetails').style.display !== 'none' && $('guestQRWebDetails').style.display === 'none'
+       && /Guest: Parade/.test($('guestQRTitle').textContent) && $('guestQRSwitch').style.display === 'none'
+       && /"password":"apptok"/.test(window.__qrTexts[0] || ''), 'app event QR as before: ' + window.__qrTexts[0]);
+    closeModal('guestEventQRModal');
+    const fair = geRowOf('Fair');
+    const fairButtons = [...fair.querySelectorAll('button')].map(b => b.textContent.trim());
+    ok(/Ch 60/.test(fair.textContent) && /Web: Fair, Ops/.test(fair.textContent) && /3 online/.test(fair.textContent)
+       && fairButtons.includes('App QR') && fairButtons.includes('Web QR'), 'both: listed with two labelled QR buttons: ' + fairButtons.join(','));
+    [...fair.querySelectorAll('button')].find(b => b.textContent.trim() === 'Web QR').click(); await wait(100);
+    ok(window.__qrTexts[1] === location.origin + '/guest#bothweb' && $('guestQRWebDetails').style.display !== 'none', 'both: Web QR button: ' + window.__qrTexts[1]);
+    [...fair.querySelectorAll('button')].find(b => b.textContent.trim() === 'App QR').click(); await wait(100);
+    ok(/"password":"bothapp"/.test(window.__qrTexts[2] || '') && $('guestQRAppDetails').style.display !== 'none', 'both: App QR button: ' + window.__qrTexts[2]);
+    closeModal('guestEventQRModal');
+    window.QRCode = RealQR;
+
+    // The create window at this (laptop) size.
+    await guestWindowSize('laptop');
 
     // Every JSON body the dashboard sent above was labelled application/json.
     ok(window.__ctViolations.length === 0, 'JSON bodies sent as application/json: ' + window.__ctViolations.join(' | '));

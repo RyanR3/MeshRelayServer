@@ -796,6 +796,20 @@ func (s *Server) checkDisableAllowedLocked(req disableRequest, disabling bool) (
 	if a != nil && a.Role == "super_admin" {
 		role = "super_admin"
 	}
+	// A disable covers every dashboard login of the account's person,
+	// single sign-on ones included (accountDisabledLocked): one of them a
+	// super admin's makes this a super admin's account, whatever the phone
+	// account's own role (sso_switch.go).
+	if u != nil && role != "super_admin" {
+		for _, k := range s.adminKeysForUserLocked(u) {
+			if s.webAdmins[k].Role == "super_admin" {
+				role = "super_admin"
+			}
+		}
+		if s.isSuperAdminAccountLocked(u) {
+			role = "super_admin"
+		}
+	}
 	if !req.callerSuper {
 		agency := req.agencyID
 		if u != nil {

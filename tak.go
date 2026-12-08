@@ -17,6 +17,11 @@ package main
 //     console can message any TAK user (GeoChat).
 //   - TAK emergencies (911, ring the bell, TIC…) appear in the console's
 //     Emergencies panel; MeshRelay emergencies are sent into TAK as 911 alerts.
+//   - With "Send MeshRelay positions to TAK" on, the agency's MeshRelay units
+//     appear in TAK as position dots (tak_positions.go).
+//   - TAK groups: the connection listens to its "Listen to" groups (TAK's OUT
+//     direction) and everything it sends goes to its "Send to" groups (IN);
+//     see takApplyGroups.
 //
 // Stored in tak_connections.json (0600): the client certificate and key the
 // enrollment returned — never the password. The server-wide master TAK
@@ -62,7 +67,11 @@ type TakConfig struct {
 	APIPort    int    `json:"api_port"`    // HTTPS API with client cert, usually 8443
 	// Groups: TAK groups ("channels" in ATAK) dispatch is active in. Empty =
 	// leave TAK's default (every group the account belongs to).
+	// SendGroups: when set, the groups active for sending (TAK's IN
+	// direction) and Groups only for listening (OUT); nil = Groups for both,
+	// as saved before the two were separate. Used only with Groups set.
 	Groups     []string `json:"groups,omitempty"`
+	SendGroups []string `json:"send_groups,omitempty"`
 	Username   string   `json:"username"`
 	Callsign   string   `json:"callsign"` // how dispatch appears in TAK
 	UID        string   `json:"uid"`
@@ -621,7 +630,7 @@ func (t *takConn) session() error {
 			if err := takApplyGroups(&cfg); err != nil {
 				log.Printf("TAK [%s]: could not set groups: %v", label, err)
 			} else {
-				log.Printf("TAK [%s]: active groups %q", label, cfg.Groups)
+				log.Printf("TAK [%s]: listening to groups %q, sending to %q", label, cfg.Groups, cfg.sendGroups())
 			}
 		}(current, t.label())
 	}
@@ -758,13 +767,15 @@ type cotEvent struct {
 	} `xml:"detail"`
 }
 
-// isMeshRelayMarker: the event is a MeshRelay server's map marker (an LMR
-// channel, lmr_atak.go; a shared channel or an area, dir_markers.go), ours
-// echoed back or another MeshRelay server's on the same TAK server, known by
-// its <__meshrelay> detail or, failing that, by its uid.
+// isMeshRelayMarker: the event is a MeshRelay server's map item (an LMR
+// channel, lmr_atak.go; a shared channel or an area, dir_markers.go; a
+// relayed unit position, tak_positions.go), ours echoed back or another
+// MeshRelay server's on the same TAK server, known by its <__meshrelay>
+// detail or, failing that, by its uid.
 func isMeshRelayMarker(ev *cotEvent) bool {
 	return ev.Detail.MeshRelay != nil || strings.HasPrefix(ev.UID, lmrMarkerUIDPrefix) ||
-		strings.HasPrefix(ev.UID, sharedMarkerUIDPrefix) || strings.HasPrefix(ev.UID, areaMarkerUIDPrefix)
+		strings.HasPrefix(ev.UID, sharedMarkerUIDPrefix) || strings.HasPrefix(ev.UID, areaMarkerUIDPrefix) ||
+		strings.HasPrefix(ev.UID, takPosUIDPrefix)
 }
 
 func parseCotTime(s string) time.Time {
@@ -792,7 +803,7 @@ func (t *takConn) handle(ev *cotEvent) {
 		}
 	case strings.HasPrefix(ev.Type, "a-") && ev.Detail.Contact != nil && ev.Detail.Contact.Callsign != "":
 		if isMeshRelayMarker(ev) {
-			return // a radio channel marker, not someone to message
+			return // a radio channel marker or a relayed MeshRelay unit, not someone to message
 		}
 		if !validFix(ev.Point.Lat, ev.Point.Lon) {
 			return
@@ -1614,6 +1625,7 @@ func (s *Server) takStatusJSON(agency string) map[string]interface{} {
 		takCfgStatus(out, cfg, tc)
 	}
 	s.takMasterShareStatus(agency, out)
+	out["positions"] = s.takPositionsStatus(agency)
 	return out
 }
 
@@ -1622,6 +1634,7 @@ func (s *Server) takStatusJSON(agency string) map[string]interface{} {
 func takCfgStatus(out map[string]interface{}, cfg TakConfig, tc *takConn) {
 	out["host"], out["stream_port"], out["enroll_port"] = cfg.Host, cfg.StreamPort, cfg.EnrollPort
 	out["api_port"], out["groups"] = cfg.APIPort, cfg.Groups
+	out["send_groups"] = cfg.sendGroups()
 	if cfg.APIPort <= 0 {
 		out["api_port"] = 8443
 	}
@@ -1857,7 +1870,19 @@ func takDashboardEnroll(w http.ResponseWriter, label string, cfg *TakConfig, pas
 type TakGroup struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	Active      bool   `json:"active"` // active for dispatch's connection
+	Active      bool   `json:"active"` // active for dispatch's connection (either direction)
+	// ActiveIn: what the connection sends goes to this group ("Send to");
+	// ActiveOut: the connection receives from it ("Listen to").
+	ActiveIn  bool `json:"active_in"`
+	ActiveOut bool `json:"active_out"`
+}
+
+// sendGroups: the groups the connection sends to (TAK's IN direction).
+func (c *TakConfig) sendGroups() []string {
+	if c.SendGroups != nil {
+		return c.SendGroups
+	}
+	return c.Groups
 }
 
 func (c *TakConfig) apiBase() string {
@@ -1927,6 +1952,14 @@ func takListGroups(c *TakConfig) ([]TakGroup, error) {
 		}
 		if a, _ := g["active"].(bool); a {
 			tg.Active = true
+			switch d, _ := g["direction"].(string); strings.ToUpper(d) {
+			case "IN":
+				tg.ActiveIn = true
+			case "OUT":
+				tg.ActiveOut = true
+			default: // no direction given: both, as before
+				tg.ActiveIn, tg.ActiveOut = true, true
+			}
 		}
 	}
 	sort.Strings(order)
@@ -1937,20 +1970,39 @@ func takListGroups(c *TakConfig) ([]TakGroup, error) {
 	return out, nil
 }
 
-// takApplyGroups makes exactly cfg.Groups active (both directions) for
-// dispatch's streaming connection.
+// takApplyGroups makes exactly the chosen groups active for dispatch's
+// streaming connection: c.sendGroups() for TAK's IN direction, c.Groups for
+// OUT.
+//
+// TAK Server (SubscriptionApi.setActiveGroups, ActiveGroupCacheHelper) keeps
+// the selection per (group name, direction) in its active-group cache: the
+// connection's IN groups tag everything it sends (who receives it), its OUT
+// groups decide what it receives. There is no choice per event. The cache is
+// kept per TAK username, not per connection (clientUid only says which
+// device not to notify), and is used only when the TAK server runs with its
+// X.509 group cache on; otherwise the account's groups apply as they are.
 func takApplyGroups(c *TakConfig) error {
 	raw, err := takAllGroups(c)
 	if err != nil {
 		return err
 	}
-	want := map[string]bool{}
+	in, out := map[string]bool{}, map[string]bool{}
+	for _, g := range c.sendGroups() {
+		in[g] = true
+	}
 	for _, g := range c.Groups {
-		want[g] = true
+		out[g] = true
 	}
 	for _, g := range raw {
 		name, _ := g["name"].(string)
-		g["active"] = want[name]
+		switch d, _ := g["direction"].(string); strings.ToUpper(d) {
+		case "IN":
+			g["active"] = in[name]
+		case "OUT":
+			g["active"] = out[name]
+		default:
+			g["active"] = in[name] || out[name]
+		}
 	}
 	body, _ := json.Marshal(raw)
 	cl, err := c.apiClient()
@@ -1991,32 +2043,42 @@ func (s *Server) handleGetTakGroups(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups})
+	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups, "send_selected": cfg.sendGroups()})
 }
 
 func (s *Server) handleUpdateTakGroups(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	agencyID, isSuper := s.callerAgency(r)
+	// groups: the groups to listen to (and to send to, when send_groups is
+	// left out, as before); send_groups: the groups to send to.
 	var req struct {
-		AgencyID string   `json:"agency_id"`
-		Groups   []string `json:"groups"`
+		AgencyID   string    `json:"agency_id"`
+		Groups     []string  `json:"groups"`
+		SendGroups *[]string `json:"send_groups"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	if isSuper && req.AgencyID != "" {
 		agencyID = req.AgencyID
 	}
+	if why := takGroupsRefusal(req.Groups, req.SendGroups); why != "" {
+		writeJSONError(w, http.StatusBadRequest, why)
+		return
+	}
 	m := s.tak()
 	m.mu.Lock()
 	cfg, ok := m.cfgs[agencyID]
-	if ok {
-		cfg.Groups = req.Groups
+	if ok && cfg.CertPEM != "" {
+		cfg.Groups, cfg.SendGroups = req.Groups, nil
+		if req.SendGroups != nil {
+			cfg.SendGroups = *req.SendGroups
+		}
 		m.cfgs[agencyID] = cfg
 		if tc := m.conns[agencyID]; tc != nil {
 			tc.mu.Lock()
-			tc.cfg.Groups = req.Groups
+			tc.cfg.Groups, tc.cfg.SendGroups = cfg.Groups, cfg.SendGroups
 			tc.mu.Unlock()
 		}
 	}
@@ -2025,19 +2087,39 @@ func (s *Server) handleUpdateTakGroups(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Connect to the TAK Server first")
 		return
 	}
-	if len(req.Groups) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "Pick at least one group")
-		return
-	}
 	if err := takApplyGroups(&cfg); err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.saveTakConnections()
-	log.Printf("TAK [%s]: active groups set to %v", agencyID, req.Groups)
+	log.Printf("TAK [%s]: listening to groups %q, sending to %q", agencyID, cfg.Groups, cfg.sendGroups())
 	groups, err := takListGroups(&cfg)
 	if err != nil {
 		groups = nil
 	}
-	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups})
+	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups, "send_selected": cfg.sendGroups()})
+}
+
+// takGroupsRefusal: why a group choice is refused ("" = it is fine): at
+// least one group each way, names TAK could have listed.
+func takGroupsRefusal(listen []string, send *[]string) string {
+	if len(listen) == 0 {
+		return "Pick at least one group"
+	}
+	if send != nil && len(*send) == 0 {
+		return "Pick at least one group to send to"
+	}
+	all := append([]string(nil), listen...)
+	if send != nil {
+		all = append(all, *send...)
+	}
+	if len(all) > 500 {
+		return "Too many groups"
+	}
+	for _, g := range all {
+		if g == "" || len(g) > 256 {
+			return "Invalid group name"
+		}
+	}
+	return ""
 }

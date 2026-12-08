@@ -194,6 +194,10 @@ type Agency struct {
 	// console messages reach the master's TAK users, and the master's TAK
 	// users and alerts show on its consoles. Off by default.
 	ShareMasterTAK bool `json:"share_master_tak,omitempty"`
+	// TakPositions: "Send MeshRelay positions to TAK" (tak_positions.go):
+	// this agency's units' positions go into TAK as position dots. Off (nil)
+	// by default. Replaced, never changed in place.
+	TakPositions *TakPositions `json:"tak_positions,omitempty"`
 	// Transcribe turns this agency's recordings into text (transcriber.go);
 	// TranscribeWords are names and terms given to the model as a hint.
 	Transcribe      bool   `json:"transcribe,omitempty"`
@@ -407,6 +411,23 @@ type GuestEvent struct {
 	OwnerAgencyID    string     `json:"owner_agency_id,omitempty"`    // the real agency that created this event; "" = created by super_admin
 	IncludedAgencies []string   `json:"included_agencies,omitempty"`  // agencies bridged into this event's channel
 	MutualAidLinkID  string     `json:"mutual_aid_link_id,omitempty"` // the auto-created mutual-aid link (removed with the event)
+	// An event gives app access, web access or both (web_guest.go):
+	//   - app access: Token, Username and the temporary agency above;
+	//   - web access: WebToken, good on /ws/guest only, for browser guests
+	//     on Channels of WebAgencyID. With both kinds and only the event
+	//     channel for web guests, WebAgencyID is the temporary agency: web
+	//     and app guests share that channel and its floor, and no agency is
+	//     patched in for them. Otherwise it is the owning agency, patched
+	//     into the event channel when web guests have it too.
+	// Type is GuestEventTypeIncident on a web-only event (AgencyID is then
+	// the owning agency and there is no Token or account), "" otherwise; it
+	// only marks such files for the builds that read it, the access an
+	// event gives is what it holds. All written only when set, so files of
+	// older servers load unchanged.
+	Type        string `json:"type,omitempty"`
+	Channels    []int  `json:"channels,omitempty"`
+	WebToken    string `json:"web_token,omitempty"`
+	WebAgencyID string `json:"web_agency_id,omitempty"`
 }
 
 type Server struct {
@@ -467,6 +488,10 @@ type Server struct {
 	webNameHolds loginNameHolds
 	// dsync: the directory sync's state (directory_sync.go).
 	dsync directorySync
+	// webGuests: browser guests of incident events, by client key
+	// (web_guest.go); under mu. wguest: their sign-in limits.
+	webGuests map[string]*webGuestConn
+	wguest    webGuestState
 
 	config                 *Config
 	configFile             string
@@ -492,6 +517,8 @@ type Server struct {
 	lmrPubOnce             sync.Once
 	dirPub                 *takMarkerPublisher // shared-channel and area markers on TAK (dir_markers.go)
 	dirPubOnce             sync.Once
+	takPos                 *takPosRelay // MeshRelay positions into TAK (tak_positions.go)
+	takPosOnce             sync.Once
 	lastChannel            map[string]int // userKey -> channel of the last JOIN, for re-registration
 	lastChannelSavePending bool
 	authSessions           map[string]authSession // addr string -> how it signed in (account_security.go)
@@ -1251,6 +1278,7 @@ func (s *Server) StartPTT() error {
 	s.loadTakMaster()
 	s.startLMRMarkers()
 	s.startDirMarkers()
+	s.startTakPositions()
 
 	// The sign-in rate once more after start-up, when start-up work no
 	// longer competes for the CPU: the higher figure is kept.
@@ -1315,7 +1343,7 @@ func (s *Server) handlePacket(data []byte, addr *net.UDPAddr) {
 	// socket. A datagram claiming one (any local process can send from
 	// 127.0.0.2) is dropped before anything, so it can neither sign in nor
 	// be taken for a console.
-	if isConsoleAddr(addr) {
+	if isConsoleAddr(addr) || isWebGuestAddr(addr) { // and a web guest's (web_guest.go)
 		return
 	}
 	if data[0] >= PacketTypeSecHello && data[0] <= PacketTypeSecRetry {
@@ -2860,7 +2888,7 @@ func (s *Server) sendPacket(data []byte, addr *net.UDPAddr) {
 			go s.endWornSession(ss) // counter used up: never sent in the clear
 			return
 		}
-	} else if !isConsoleAddr(addr) && s.testFloorSink == nil {
+	} else if !isConsoleAddr(addr) && !isWebGuestAddr(addr) && s.testFloorSink == nil {
 		// Nothing goes out in plaintext: a client record whose session has
 		// ended (or never existed) gets nothing until its phone signs in
 		// again. Consoles get theirs over the WebSocket (sendRaw); tests
@@ -2886,6 +2914,10 @@ func (s *Server) sendRaw(data []byte, addr *net.UDPAddr) {
 	}
 	// A dispatch console's loopback address: deliver over its WebSocket.
 	if deliverToDispatch(data, addr) {
+		return
+	}
+	// A web guest's: over its WebSocket (web_guest.go).
+	if deliverToWebGuest(data, addr) {
 		return
 	}
 	if s.conn == nil {
@@ -3121,6 +3153,8 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 		}
 		if client.Addr != nil && client.Addr.IP.Equal(net.IPv4(127, 0, 0, 2)) {
 			clients[len(clients)-1]["console"] = true // a dispatch console, not a unit
+		} else if isWebGuestAddr(client.Addr) {
+			clients[len(clients)-1]["guest"] = true // a browser guest of an incident event (web_guest.go)
 		} else if s.directUnitRefusalLocked(client) == "" {
 			// A phone or ATAK plugin a console may talk to directly
 			// (dispatch_direct.go); never a gateway or bridge login.
@@ -3821,19 +3855,30 @@ func (s *Server) updatePasswordLocked(agencyID, username string, v *Verifier, bh
 var ErrNeedsDashboardPassword = errors.New("needs_dashboard_password")
 
 func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPassword ...string) error {
+	_, err := s.updateUserRole(agencyID, username, newRole, dashboardPassword...)
+	return err
+}
+
+// updateUserRole is UpdateUserRole that also says when the account was
+// linked to its person's single sign-on login instead of getting a password
+// login (sso_switch.go).
+func (s *Server) updateUserRole(agencyID, username, newRole string, dashboardPassword ...string) (ssoLinked bool, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	key := userKey(agencyID, username)
 	user, exists := s.users[key]
 	if !exists {
-		return fmt.Errorf("user %s not found", username)
+		return false, fmt.Errorf("user %s not found", username)
 	}
 
 	oldRole := user.Role
 	// Its dashboard login, found before the role changes: at this key, or a
 	// super admin's with no agency (":name" once reloaded, identity.go).
 	loginKey, login := s.dashboardLoginLocked(user)
+	// Its person's single sign-on login, also before the role changes (a
+	// super admin's belongs to the account only once it is a super admin).
+	_, sso := s.ssoLoginOfUserLocked(user)
 	user.Role = newRole
 
 	// Handle web admin entry changes.
@@ -3854,15 +3899,52 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 			webAgency = ""
 			if s.superAdminLoginTakenLocked(username, user) {
 				user.Role = oldRole
-				return fmt.Errorf("a super admin dashboard login named %s already exists", username)
+				return false, fmt.Errorf("a super admin dashboard login named %s already exists", username)
 			}
 		}
 		// Where the login belongs: a super admin's has no agency (":name",
 		// as web_admins.json is loaded), an agency admin's is this key.
 		wantKey := userKey(webAgency, username)
+		// A password login is never written over a single sign-on login
+		// (sso_switch.go). While single sign-on is off its logins cannot be
+		// used, and the account gets a password login as before.
+		atWant := s.webAdmins[wantKey]
+		if atWant != nil && (!atWant.SSO || s.oidc == nil) {
+			atWant = nil
+		}
+		if atWant != nil {
+			if other := s.linkedUserLocked(atWant); other != nil && other != user {
+				user.Role = oldRole
+				return false, errSSOLoginOfAnother(username, other)
+			}
+			if login != nil && loginKey != wantKey {
+				user.Role = oldRole
+				return false, errSSOBesidePassword(username)
+			}
+			sso = atWant
+		}
+		if login == nil && sso != nil {
+			// The person reaches the dashboard through single sign-on: its
+			// role comes from the provider's groups. The phone account is
+			// linked to that login when the role asked for is the one it
+			// has; otherwise nothing changes.
+			if !ssoRoleFits(sso, newRole, user.AgencyID) {
+				user.Role = oldRole
+				return false, s.ssoRoleRefusal(username, sso, newRole, user.AgencyID)
+			}
+			if newRole == "super_admin" {
+				sso.PhoneAccount = key
+				s.saveWebAdmins()
+			}
+			if err := s.saveUsers(); err != nil {
+				return false, err
+			}
+			log.Printf("Updated role for user %q [%s]: %s -> %s (dashboard through single sign-on, no password login)", username, agencyID, oldRole, newRole)
+			return true, nil
+		}
 		ek, existing := loginKey, login
 		if existing == nil && s.webAdmins[key] != nil {
-			ek, existing = key, s.webAdmins[key] // a single sign-on login at this key, as before
+			ek, existing = key, s.webAdmins[key] // a single sign-on login at this key while single sign-on is off, as before
 		}
 		if existing != nil {
 			existing.Role = webRole
@@ -3886,16 +3968,16 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 			}
 			if pw == "" {
 				user.Role = oldRole
-				return ErrNeedsDashboardPassword
+				return false, ErrNeedsDashboardPassword
 			}
 			if err := validateNewPassword(pw); err != nil {
 				user.Role = oldRole
-				return err
+				return false, err
 			}
 			bh, err := hashPasswordSecure(pw)
 			if err != nil {
 				user.Role = oldRole
-				return err
+				return false, err
 			}
 			na := &WebAdmin{
 				Username:           username,
@@ -3924,11 +4006,11 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 	}
 
 	if err := s.saveUsers(); err != nil {
-		return err
+		return false, err
 	}
 
 	log.Printf("Updated role for user %q [%s]: %s -> %s", username, agencyID, oldRole, newRole)
-	return nil
+	return false, nil
 }
 
 func (s *Server) RemoveUser(agencyID, username string) error {
@@ -4049,6 +4131,10 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 	}
 
 	users := make([]map[string]interface{}, 0, len(s.users)+4)
+	// How each person reaches the dashboard through single sign-on
+	// (sso_switch.go), and whether the caller may retire a password login.
+	ssoOf := s.ssoLoginsByUserLocked()
+	canSwitch := callerRole == "super_admin" && s.oidc != nil
 
 	// Accounts signed in right now: by the account each connection logged in
 	// with, plus callsign matches for connections without that record.
@@ -4095,8 +4181,8 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 			if user.AgencyID != callerAgency {
 				continue
 			}
-			if role == "super_admin" {
-				continue
+			if r, ok := ssoOf[user]; role == "super_admin" || (ok && r.a.Role == "super_admin") {
+				continue // a super admin's account, also through single sign-on (sso_switch.go)
 			}
 		}
 
@@ -4145,6 +4231,17 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 		if b := s.lmrBridgeByUsername(user.AgencyID, user.Username); b != nil {
 			u["lmr_gateway"] = b.displayName()
 		}
+		// The role the person has on the dashboard through single sign-on
+		// (it comes from the provider's groups, not from this account's role).
+		if r, ok := ssoOf[user]; ok {
+			u["sso_role"] = r.a.Role
+			u["sso_agency"] = r.a.AgencyID
+		}
+		if canSwitch {
+			if lk, a := s.dashboardLoginLocked(user); a != nil && lk != callerKey {
+				u["can_switch_to_sso"] = true
+			}
+		}
 	}
 
 	// Also include dispatch users (web-admin only, no PTT account)
@@ -4168,6 +4265,14 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 		})
 		disabledSummary(users[len(users)-1], admin.Disabled)
 		users[len(users)-1]["self"] = userKey(admin.AgencyID, admin.Username) == callerKey
+		if admin.SSO {
+			if s.oidc != nil {
+				users[len(users)-1]["sso_role"] = "dispatch"
+				users[len(users)-1]["sso_agency"] = admin.AgencyID
+			}
+		} else if canSwitch && userKey(admin.AgencyID, admin.Username) != callerKey {
+			users[len(users)-1]["can_switch_to_sso"] = true
+		}
 	}
 
 	return users
@@ -4948,7 +5053,23 @@ func (s *Server) loadGuestEvents() {
 			log.Printf("Guest event %s (%q) expired, skipping on load", ev.ID, ev.Name)
 			continue
 		}
+		if ev.Type != "" && ev.Type != GuestEventTypeIncident {
+			log.Printf("Guest event %s (%q) has an unknown type %q, skipping on load", ev.ID, ev.Name, ev.Type)
+			continue
+		}
+		// A web-only event written before WebAgencyID: its agency is the
+		// owning one (web_guest.go).
+		if ev.WebToken != "" && ev.WebAgencyID == "" && !ev.OwnsAgency {
+			ev.WebAgencyID = ev.AgencyID
+		}
+		if ev.Token == "" && !ev.hasWebAccess() {
+			log.Printf("Guest event %s (%q) gives no access, skipping on load", ev.ID, ev.Name)
+			continue
+		}
 		s.guestEvents[ev.ID] = ev
+		if ev.Token == "" {
+			continue // web access only: its token is never an enrolment token or password
+		}
 		// Re-register multi-use enrollment token in memory
 		s.enrollmentTokens[ev.Token] = &EnrollmentToken{
 			Token:     ev.Token,
@@ -4987,10 +5108,28 @@ func (s *Server) saveGuestEvents() error {
 // which real agency created the event, for agency-scoped visibility; "" means it
 // was created by a super_admin and is visible to super_admins only.
 func (s *Server) CreateGuestEvent(name, ownerAgencyID string, channel int, expiresAt *time.Time, createdBy string, includeAgencies []string) (*GuestEvent, error) {
+	return s.createGuestEvent(name, ownerAgencyID, channel, expiresAt, createdBy, includeAgencies, nil)
+}
+
+// createGuestEvent is CreateGuestEvent; web, if set, gives the event web
+// access too (web_guest.go): its agency is patched into the event channel
+// with the included agencies, and that channel leads its channel list.
+// One event either way, counted once against the agency's limits.
+func (s *Server) createGuestEvent(name, ownerAgencyID string, channel int, expiresAt *time.Time, createdBy string, includeAgencies []string, web *webAccessPart) (*GuestEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.guestEventRoomLocked(ownerAgencyID, time.Now()); err != nil {
 		return nil, err // account_limits.go
+	}
+	if web != nil && web.agency != "" {
+		if a := s.agencies[web.agency]; a == nil || strings.HasPrefix(web.agency, "event-") {
+			return nil, fmt.Errorf("unknown agency")
+		}
+		// The web guests' agency shares the event channel with the app
+		// guests through the event's mutual-aid link.
+		if web.eventChannel {
+			includeAgencies = append([]string{web.agency}, includeAgencies...)
+		}
 	}
 
 	// The channel is the server's choice whenever other agencies are patched
@@ -5133,6 +5272,26 @@ func (s *Server) CreateGuestEvent(name, ownerAgencyID string, channel int, expir
 		}
 	}
 
+	if web != nil {
+		// Web guests of the event channel only are members of the
+		// event's own agency, beside the app guests; else of web.agency,
+		// patched into the event channel above when they get it.
+		ev.WebToken = web.token
+		ev.WebAgencyID = web.agency
+		if web.agency == "" {
+			ev.WebAgencyID = eventAgencyID
+		}
+		ev.Channels = nil
+		if web.eventChannel {
+			ev.Channels = []int{channel}
+		}
+		for _, ch := range web.channels {
+			if ch != channel || !web.eventChannel {
+				ev.Channels = append(ev.Channels, ch)
+			}
+		}
+	}
+
 	s.guestEvents[eventID] = ev
 
 	if err := s.saveGuestEvents(); err != nil {
@@ -5155,6 +5314,14 @@ func (s *Server) DeleteGuestEvent(eventID string) error {
 		s.mu.Unlock()
 		return fmt.Errorf("guest event not found")
 	}
+	if ev.Token == "" && ev.WebToken != "" {
+		// Web access only: no account, token or agency of its own, so
+		// only its web guests go, never the agency's other clients
+		// (web_guest.go).
+		return s.deleteIncidentEventLocked(ev)
+	}
+	// With web access too, its web guests go with the app guests.
+	webGone := s.dropWebGuestsLocked(ev.ID, "ended")
 
 	// Remove enrollment token
 	delete(s.enrollmentTokens, ev.Token)
@@ -5223,6 +5390,7 @@ func (s *Server) DeleteGuestEvent(eventID string) error {
 
 	// Kick connected clients (outside lock)
 	s.finishSessionKicks(kicks, "Guest event ended")
+	s.finishWebGuestDrops(ev.WebAgencyID, webGone)
 
 	// The savers iterate server maps: hold s.mu (read) while they run.
 	s.mu.RLock()

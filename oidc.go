@@ -31,7 +31,9 @@ package main
 // SSO accounts are separate from password accounts: they have no usable
 // password, and a sign-in never takes over a password account of the same
 // name. Password sign-in keeps working alongside (break-glass for when the
-// provider is down).
+// provider is down). A super admin who knows the provider's person is the
+// holder of a password login retires that login with Switch to single
+// sign-on (sso_switch.go).
 //
 // Environment:
 //
@@ -174,6 +176,10 @@ type oidcProvider struct {
 	refetchAt time.Time
 
 	pending map[string]oidcPending // state -> login in progress
+
+	// problem: why the provider could not be used at the last attempt, nil
+	// once it answers again (oidc_status.go).
+	problem *oidcProblem
 }
 
 type oidcMeta struct {
@@ -245,17 +251,22 @@ func (p *oidcProvider) metadata() (*oidcMeta, error) {
 		if p.meta != nil {
 			return p.meta, nil // keep working on the cached copy
 		}
+		p.noteFailureLocked(p.cfg.Issuer, err)
 		return nil, err
 	}
 	if strings.TrimRight(m.Issuer, "/") != strings.TrimRight(p.cfg.Issuer, "/") {
-		return nil, fmt.Errorf("provider says its issuer is %q, configured %q", m.Issuer, p.cfg.Issuer)
+		err := fmt.Errorf("provider says its issuer is %q, configured %q", m.Issuer, p.cfg.Issuer)
+		p.noteFailureLocked(p.cfg.Issuer, err)
+		return nil, err
 	}
 	for _, e := range []string{m.AuthEndpoint, m.TokenEndpoint, m.JWKSURI} {
 		if !strings.HasPrefix(e, "https://") {
-			return nil, fmt.Errorf("provider endpoint %q is not https", e)
+			err := fmt.Errorf("provider endpoint %q is not https", e)
+			p.noteFailureLocked(p.cfg.Issuer, err)
+			return nil, err
 		}
 	}
-	p.meta, p.metaAt = &m, p.now()
+	p.meta, p.metaAt, p.problem = &m, p.now(), nil
 	return p.meta, nil
 }
 
@@ -285,6 +296,7 @@ func (p *oidcProvider) key(kid string) (*rsa.PublicKey, error) {
 		if k != nil {
 			return k, nil
 		}
+		p.noteFailure(m.JWKSURI, err)
 		return nil, err
 	}
 	keys := map[string]*rsa.PublicKey{}
@@ -508,8 +520,10 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.oidcBegin(w, r, oidcPurposeDashboard, safeNext(r.URL.Query().Get("next"))); err != nil {
-		log.Printf("SSO: cannot reach the provider: %v", err)
-		http.Redirect(w, r, "/login.html?sso_error="+url.QueryEscape("The sign-in service cannot be reached. Use your MeshRelay password."), http.StatusFound)
+		// The visitor is not told the cause (an address, a certificate
+		// detail); the log and the super admin's dashboard are.
+		s.logOIDCProblem(err)
+		http.Redirect(w, r, "/login.html?sso_error="+url.QueryEscape(oidcUnavailableDashboardText), http.StatusFound)
 	}
 }
 
@@ -652,6 +666,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RUnlock()
 	if role == "" {
+		// The provider no longer gives this person a MeshRelay role: their
+		// single sign-on logins stop counting (open sessions end, and the
+		// phone account of a former super admin is an ordinary account
+		// again, sso_switch.go). A disabled login is kept, without a role,
+		// so the disabled state stays with the person.
+		s.dropSSORoles(claims.Sub)
 		s.oidcFail(w, r, "Your account is not allowed into MeshRelay. Ask an administrator to add you to a MeshRelay group.",
 			fmt.Sprintf("%s is in no %s-* group%s", username, s.oidc.cfg.GroupPrefix, oidcSuperGroupsNote(s.oidc.cfg.SuperAdminGroups)))
 		return
@@ -685,8 +705,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if admin != nil && !admin.SSO {
 		s.mu.Unlock()
-		s.oidcFail(w, r, "A MeshRelay password account with your name already exists. Sign in with its password, or ask an administrator.",
-			fmt.Sprintf("%s [%s] is a password account; SSO will not take it over", username, agency))
+		// The provider's username alone does not prove that this person holds
+		// that password; a super admin who knows they are the same person
+		// retires the password login (sso_switch.go).
+		s.oidcFail(w, r, "A MeshRelay password login with your name already exists, so single sign-on will not take it over. "+
+			"Sign in with its password, or ask a super admin to use Switch to single sign-on for your account on the Users page.",
+			fmt.Sprintf("%s [%s] is a password account; SSO will not take it over (a super admin can retire it with Switch to single sign-on on the Users page)", username, agency))
 		return
 	}
 	// One SSO identity, one account: drop this person's SSO account in another
@@ -712,6 +736,9 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if carried != "" && s.users[key] == nil {
 		admin.PhoneAccount = carried
 	}
+	// A super admin and the one phone account of their name are one person
+	// (sso_switch.go).
+	s.autoLinkSSOLocked(admin)
 	snap := *admin
 	s.mu.Unlock()
 	s.saveWebAdminsUnlocked()
@@ -747,9 +774,13 @@ func (s *Server) oidcExchange(r *http.Request, pend oidcPending) (claims *idClai
 	if code == "" {
 		return nil, "Sign-in failed. Try again.", "no code"
 	}
+	// A provider that cannot be used is the administrator's to fix: the
+	// person is told only that, the log and the dashboard say why
+	// (oidc_status.go).
 	m, err := s.oidc.metadata()
 	if err != nil {
-		return nil, "The sign-in service cannot be reached.", err.Error()
+		s.logOIDCProblem(err)
+		return nil, oidcUnavailableText, err.Error()
 	}
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
@@ -762,9 +793,12 @@ func (s *Server) oidcExchange(r *http.Request, pend oidcPending) (claims *idClai
 	req.SetBasicAuth(url.QueryEscape(s.oidc.cfg.ClientID), url.QueryEscape(s.oidc.cfg.ClientSecret))
 	resp, err := s.oidc.client.Do(req)
 	if err != nil {
-		return nil, "The sign-in service cannot be reached.", "token request: " + err.Error()
+		s.oidc.noteFailure(m.TokenEndpoint, err)
+		s.logOIDCProblem(err)
+		return nil, oidcUnavailableText, "token request: " + err.Error()
 	}
 	defer resp.Body.Close()
+	s.oidc.noteWorking()
 	var tok struct {
 		IDToken string `json:"id_token"`
 		Error   string `json:"error"`

@@ -202,7 +202,7 @@ func (s *Server) zelloSendAllowedLocked(b *ZelloBridge, m *ZelloMapping, src *Cl
 	if !zelloRule(b, m).allows(src.AgencyID, acct) {
 		return false, acct, "not allowed to transmit on this channel (" + txPolicyLabel(zelloPolicy(m)) + ")"
 	}
-	if !console && !b.AllowGuests && isGuestAccount(s.accountFor(src), src.AgencyID) {
+	if !console && !b.AllowGuests && s.isGuestClient(src) {
 		return false, acct, "guests may not transmit on this bridge"
 	}
 	return true, acct, ""

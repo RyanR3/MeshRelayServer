@@ -11,8 +11,10 @@ package main
 // which always takes part. For those agencies:
 //
 //   - out: their MeshRelay emergencies (raise and cancel, with the same
-//     one-alert-per-unit logic, kept per connection) and the markers of their
-//     LMR bridges with "Show in ATAK" on (lmr_atak.go);
+//     one-alert-per-unit logic, kept per connection), the markers of their
+//     LMR bridges with "Show in ATAK" on (lmr_atak.go), and their units'
+//     positions when "Send MeshRelay positions to TAK" is on
+//     (tak_positions.go; named "<callsign> (<agency name>)", as alerts are);
 //   - in: the master's TAK users and TAK alerts show on their consoles,
 //     labelled as coming from the master;
 //   - messages: the master announces one contact (its own UID and name; a
@@ -515,6 +517,7 @@ func (s *Server) withdrawFromMaster(mc *takConn) {
 		mc.send(lmrMarkerWithdrawCoT(mk, server, now))
 	}
 	s.withdrawDirFromMaster(mc)
+	s.takPositions().withdrawTarget(takMasterTarget, mc) // relayed unit positions (tak_positions.go)
 	agencies := map[string]bool{}
 	for _, tg := range s.takMasterTargets() {
 		agencies[tg.Agency] = true
@@ -828,7 +831,7 @@ func (s *Server) handleGetTakMasterGroups(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups})
+	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups, "send_selected": cfg.sendGroups()})
 }
 
 func (s *Server) handleUpdateTakMasterGroups(w http.ResponseWriter, r *http.Request) {
@@ -837,23 +840,32 @@ func (s *Server) handleUpdateTakMasterGroups(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusForbidden, "super admin access required")
 		return
 	}
+	// As for an agency connection (handleUpdateTakGroups): groups to listen
+	// to, and send_groups to send to (left out: the same).
 	var req struct {
-		Groups []string `json:"groups"`
+		Groups     []string  `json:"groups"`
+		SendGroups *[]string `json:"send_groups"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	why := takGroupsRefusal(req.Groups, req.SendGroups)
 	m := s.tak()
 	m.mu.Lock()
 	var cfg TakConfig
 	ok := m.masterCfg != nil && m.masterCfg.CertPEM != ""
-	if ok && len(req.Groups) > 0 {
-		m.masterCfg.Groups = req.Groups
-		cfg = *m.masterCfg
+	if ok && why == "" {
+		c := *m.masterCfg // replaced, not changed in place: readers hold the old copy
+		c.Groups, c.SendGroups = req.Groups, nil
+		if req.SendGroups != nil {
+			c.SendGroups = *req.SendGroups
+		}
+		m.masterCfg = &c
+		cfg = c
 		if tc := m.master; tc != nil {
 			tc.mu.Lock()
-			tc.cfg.Groups = req.Groups
+			tc.cfg.Groups, tc.cfg.SendGroups = c.Groups, c.SendGroups
 			tc.mu.Unlock()
 		}
 	}
@@ -862,8 +874,8 @@ func (s *Server) handleUpdateTakMasterGroups(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusBadRequest, "Connect to the TAK Server first")
 		return
 	}
-	if len(req.Groups) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "Pick at least one group")
+	if why != "" {
+		writeJSONError(w, http.StatusBadRequest, why)
 		return
 	}
 	if err := takApplyGroups(&cfg); err != nil {
@@ -871,12 +883,12 @@ func (s *Server) handleUpdateTakMasterGroups(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.saveTakMaster()
-	log.Printf("TAK [master]: active groups set to %q", req.Groups)
+	log.Printf("TAK [master]: listening to groups %q, sending to %q", cfg.Groups, cfg.sendGroups())
 	groups, err := takListGroups(&cfg)
 	if err != nil {
 		groups = nil
 	}
-	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups})
+	json.NewEncoder(w).Encode(map[string]interface{}{"groups": groups, "selected": cfg.Groups, "send_selected": cfg.sendGroups()})
 }
 
 // handleUpdateTakShareMaster sets an agency's "Share with the master TAK

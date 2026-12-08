@@ -180,7 +180,13 @@ func TestKnownSignInsSurviveRestart(t *testing.T) {
 		t.Fatalf("the owner's browser from a new address after a restart: %d %s", rec.Code, rec.Body.String())
 	}
 	forged := *cookie
-	forged.Value = cookie.Value[:len(cookie.Value)-2] + "AA"
+	// Changed for certain: now and then the value already ends in "AA", and
+	// the "forgery" was the owner's own cookie.
+	tail := "AA"
+	if strings.HasSuffix(cookie.Value, tail) {
+		tail = "BB"
+	}
+	forged.Value = cookie.Value[:len(cookie.Value)-2] + tail
 	if rec := loginCookie(h, "192.0.2.52:1", realLogin, &forged); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("a forged known-device cookie passed the guard: %d", rec.Code)
 	}

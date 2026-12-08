@@ -14,7 +14,8 @@ package main
 //     allows may transmit at all (tx_rule.go; a Zello channel is listen only
 //     until an admin allows it); the rules below apply on top.
 //
-//   - Guests (accounts invited from the app, and guest-event accounts) may not
+//   - Guests (accounts invited from the app, guest-event accounts and web
+//     guests of incident events) may not
 //     transmit there unless the bridge's owner allows guests on that bridge.
 //   - One transmission may last bridgeMaxTx. After that the unit's audio is
 //     dropped until it has been silent for bridgeTxGap, so a stuck microphone
@@ -155,6 +156,13 @@ func (s *Server) bridgeOnChannelLocked(agencyID string, channel int) (bridged, g
 	return false, false, ""
 }
 
+// isGuestClient: a guest sender: a web guest of an incident event
+// (web_guest.go), which has no account, or a guest account. Caller holds
+// s.mu (read is enough).
+func (s *Server) isGuestClient(c *Client) bool {
+	return c != nil && (isWebGuestAddr(c.Addr) || isGuestAccount(s.accountFor(c), c.AgencyID))
+}
+
 // isGuestAccount: invited from the app, or a guest-event account.
 func isGuestAccount(u *UserAccount, agencyID string) bool {
 	if strings.HasPrefix(agencyID, "event-") {
@@ -176,7 +184,7 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 		s.mu.RUnlock()
 		return true
 	}
-	guest := isGuestAccount(s.accountFor(client), client.AgencyID)
+	guest := s.isGuestClient(client)
 	// The LMR bridge's or Zello mapping's transmit policy: who may transmit
 	// at all (tx_rule.go). The guest rule and the time limit below still
 	// apply to those who may.

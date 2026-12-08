@@ -59,6 +59,12 @@ func main() {
 		if len(oc.SuperAdminGroups) > 0 {
 			log.Printf("SSO: members of these groups are also super admins: %q", oc.SuperAdminGroups)
 		}
+		// Says what is wrong (an untrusted certificate, say) before anyone
+		// tries to sign in; the dashboard shows it to super admins.
+		go server.oidcProbe()
+		// A single sign-on super admin and the one phone account of the
+		// same name are one person (sso_switch.go).
+		server.linkSSOSuperAdmins()
 	}
 
 	// Start PTT UDP server

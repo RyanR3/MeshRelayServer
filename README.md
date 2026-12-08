@@ -150,6 +150,28 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   an emergency of its agency is sent it once (at most once per 5 minutes per emergency); a
   phone of another agency on the common channel likewise. Moving, deleting or disabling the
   account that raised an emergency ends it (it used to stay up for 30 minutes).
+- **Web browser guests (docs/WEB_GUESTS.md)**: a guest event can give out a web link and QR
+  code next to, or instead of, the app QR. A guest opens it in a phone browser, types a name
+  and can listen, push to talk and share a position on the event's channels (the event's own
+  channel and the agency's channels the admin ticked), and nothing else: no texts, emergencies,
+  direct talk or other channels. Up to 50 guests and 20 channels per event; deleting or
+  expiring the event ends app and web guests together. Needs HTTPS; works in a current Chrome on
+  Android; an iPhone needs iOS 26 or later (not yet confirmed on an iPhone).
+- **MeshRelay positions in TAK (docs/TAK_POSITIONS.md)** (off by default, per agency, in
+  Settings > TAK Server): the positions of the agency's MeshRelay units (app users sharing
+  their location, web guests) go into TAK as friendly ground-unit dots named with their
+  MeshRelay callsign, through the agency's TAK connection and, for an agency sharing it, the
+  master TAK server. By default they are not TAK contacts; with **List these units in TAK
+  contacts** ATAK lists them, but messages sent to them from TAK are not delivered: the TAK
+  server routes a direct message only to the connection that announced that callsign, which no
+  relayed unit has, so it drops the message and reports a delivery failure. A new fix goes out
+  at most every 5 s, an unchanged one every 60 s while it is under 5 minutes old, stale after
+  150 s; a unit that leaves, is disabled, or a web guest whose event ends is withdrawn at once.
+  Only the agency's own units, never one whose own ATAK already reports to that TAK server
+  under the same callsign. TAK groups are chosen per direction: **Send to** (TAK's IN
+  direction) is where everything the connection sends goes, these dots included (TAK has no
+  choice per message); **Listen to** (OUT) is what dispatch sees. A connection saved with one
+  list keeps it for both.
 - **One console entry per person**: a user signed in to MeshRelay whose ATAK also reports
   to TAK is listed once. Texts to them go to the MeshRelay app, or as ATAK chat for users of
   the MeshRelay ATAK plugin.
@@ -904,6 +926,38 @@ them nothing they could not take anyway. That holds for Authentik's
 `authentik Admins` (they can add themselves to `meshrelay-super-admins`). Do
 not list a group whose members cannot change group membership at the
 provider.
+
+The provider's address must have a certificate this server trusts (a public
+CA, or a private CA added to the system trust store; there is no setting to
+skip the check). When the server cannot use it (untrusted, wrong name,
+expired, unreachable), people see only that sign-in is not available right
+now; the log (`SSO:`) and a banner for super admins on the dashboard say the
+cause and the fix (docs/SELF_ENROLL.md, "When the sign-in address cannot be
+used").
+
+Single sign-on and password logins (docs/IDENTITY.md has the details):
+
+- A single sign-on never takes over a password dashboard login of the same
+  agency and name: the provider's username alone does not prove that its
+  person holds that password. The person is told to sign in with the
+  password or ask a super admin to use **Switch to single sign-on**.
+- **Switch to single sign-on** (Users page, super admin only) retires a
+  person's password dashboard login and ends its sessions, so their next
+  single sign-on is let in with the role their groups give. It is refused
+  while single sign-on is not configured, for your own login, for a disabled
+  account and for the last super admin who can sign in with a password. It
+  is in the activity log. Their phone account is not changed.
+- A super admin through single sign-on and the one phone account of the
+  same name (any agency) are one person: linked at their sign-in and at
+  start-up (with two or more such accounts a super admin links one by hand).
+  That account is then managed by super admins only, agency admins do not
+  see it, the directory sync leaves it alone, and the phone gains nothing
+  (its own role is not changed). Leaving the super-admin group ends it at
+  the next sign-in.
+- The Users page shows the role a person has through single sign-on, e.g.
+  "Super admin (single sign-on)". Raising an account to the role its groups
+  give links it without asking for a password; asking for another role is
+  refused with the group to use at the provider.
 
 ### Self-service phone setup
 

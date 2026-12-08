@@ -358,8 +358,8 @@ func (s *Server) crossChannelsOfLocked(c *Client) []int {
 // crossPhoneMayHearLocked: may phone c get another agency's emergency at
 // all? Caller holds s.mu.
 func (s *Server) crossPhoneMayHearLocked(c *Client, now time.Time) bool {
-	if c == nil || c.Addr == nil || isConsoleAddr(c.Addr) {
-		return false
+	if c == nil || c.Addr == nil || isConsoleAddr(c.Addr) || isWebGuestAddr(c.Addr) {
+		return false // a web guest hears its event's channels only (web_guest.go)
 	}
 	if s.isGatewayLogin(c) || s.gatewayPaused(c) {
 		return false

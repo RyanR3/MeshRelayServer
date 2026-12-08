@@ -1612,6 +1612,11 @@ func (s *Server) hasDashboardRoleLocked(u *UserAccount) bool {
 	if u.Role != "" && u.Role != "user" {
 		return true
 	}
+	// A single sign-on super admin's own phone account (sso_switch.go):
+	// the sync never disables, deletes, renames or moves it either.
+	if s.ssoSuperAdminOfLocked(u) != nil {
+		return true
+	}
 	_, a := s.dashboardLoginLocked(u)
 	return a != nil
 }

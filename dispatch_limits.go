@@ -129,5 +129,6 @@ func (s *Server) consoleUnitKnownLocked(agency, user string) bool {
 		return true
 	}
 	c := s.clients[k]
-	return c != nil && !isConsoleAddr(c.Addr)
+	// A web guest is a unit on the air only: no status, no messages (web_guest.go).
+	return c != nil && !isConsoleAddr(c.Addr) && !isWebGuestAddr(c.Addr)
 }

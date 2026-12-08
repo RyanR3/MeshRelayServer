@@ -74,6 +74,7 @@ func (s *Server) securityNotices() []securityNotice {
 	out = append(out, s.damagedStoreNotices()...)  // store_guard.go
 	out = append(out, s.takPinNotices()...)        // tak_trust.go
 	out = append(out, selfSignedNotices()...)      // selfsigned.go
+	out = append(out, s.oidcProblemNotices()...)   // oidc_status.go
 	out = append(out, s.directorySyncNotices()...) // directory_sync_api.go
 	out = append(out, s.oldCredentialNotices()...) // old_credentials.go
 	if s.config.dashboardPlainHTTP() {

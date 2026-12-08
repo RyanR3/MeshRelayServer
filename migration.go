@@ -409,6 +409,7 @@ func checkImportAgency(a *Agency) (*Agency, error) {
 	// Sharing with the master TAK server is this server's setting, like the
 	// TAK connections (not moved): an imported agency starts with it off.
 	cp.ShareMasterTAK = false
+	cp.TakPositions = nil // sending positions to TAK too: switched on here, by this server's admins
 	cp.AutoAcceptFrom = nil
 	for _, id := range a.AutoAcceptFrom {
 		if validateAgencyID(id) == nil {

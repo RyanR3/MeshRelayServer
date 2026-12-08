@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later
+     Copyright (C) 2026 R3 Systems
+
+     Incident-event guest page: listen, push to talk and share a position
+     from a phone's browser (web_guest.go). The event link is /guest#<token>. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0A0E14">
+<title>MeshRelay Guest</title>
+<link rel="stylesheet" href="/guest/guest.css">
+<script src="/guest/guest.js" defer></script>
+</head>
+<body>
+<main class="g-wrap">
+    <header class="g-head">
+        <img src="/guest/logo.png" alt="" class="g-logo">
+        <div>
+            <div class="g-title" id="g-event">MeshRelay</div>
+            <div class="g-sub" id="g-state">Not connected</div>
+        </div>
+    </header>
+
+    <div class="g-notice" id="g-codec" hidden></div>
+
+    <section class="g-card" id="g-join">
+        <h1>Join the incident channel</h1>
+        <p>Type the name others will see. You can listen and talk on the channels of this event.</p>
+        <label for="g-name" class="g-label">Your name</label>
+        <input id="g-name" class="g-input" type="text" maxlength="32" autocomplete="nickname" autocapitalize="words" spellcheck="false" placeholder="e.g. J. Smith, Shelter Team">
+        <button id="g-join-btn" class="g-btn" type="button">Join</button>
+        <div class="g-msg" id="g-join-msg"></div>
+    </section>
+
+    <section id="g-main" hidden>
+        <div class="g-card g-channels">
+            <div class="g-label">Channel</div>
+            <div id="g-chan-list" class="g-chan-list"></div>
+        </div>
+
+        <div class="g-talker" id="g-talker">Channel is quiet</div>
+
+        <button id="g-ptt" class="g-ptt" type="button" aria-label="Hold to talk">
+            <span class="g-ptt-main" id="g-ptt-label">Hold to talk</span>
+            <span class="g-ptt-sub" id="g-ptt-sub"></span>
+        </button>
+
+        <div class="g-card g-row">
+            <div>
+                <div class="g-row-title">Share my location</div>
+                <div class="g-row-sub" id="g-gps-state">Off</div>
+            </div>
+            <label class="g-switch">
+                <input type="checkbox" id="g-gps">
+                <span class="g-slider"></span>
+            </label>
+        </div>
+
+        <div class="g-msg" id="g-main-msg"></div>
+        <div class="g-foot" id="g-me"></div>
+    </section>
+</main>
+</body>
+</html>

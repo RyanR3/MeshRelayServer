@@ -567,8 +567,8 @@ func (s *Server) forwardEmergencyToLMR(agencyID, user string, audioData []byte) 
 // gets it, via forwardEmergencyToLMR) and consoles (fanOutToDispatch).
 // Caller holds s.mu (read).
 func (s *Server) emergencyListener(mc *Client) bool {
-	if mc.Addr == nil || isConsoleAddr(mc.Addr) {
-		return false
+	if mc.Addr == nil || isConsoleAddr(mc.Addr) || isWebGuestAddr(mc.Addr) {
+		return false // a web guest hears its event's channels only (web_guest.go)
 	}
 	return !s.isGatewayLogin(mc)
 }

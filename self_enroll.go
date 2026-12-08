@@ -325,7 +325,7 @@ var enrollRefusalPages = map[string]enrollPage{
 	"too_many_starts": {Title: "Try again shortly",
 		Paras: []string{"Too many sign-ins were started from your network. Try again in a few minutes."}},
 	"unreachable": {Title: "Sign-in unavailable",
-		Paras: []string{"The sign-in service cannot be reached. Try again later."}},
+		Paras: []string{oidcUnavailableText}}, // the cause is for the administrator (oidc_status.go)
 }
 
 func (s *Server) renderEnrollRefusal(w http.ResponseWriter, kind string) {
@@ -395,7 +395,8 @@ func (s *Server) handleEnrollStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.oidcBegin(w, r, oidcPurposeEnroll, ""); err != nil {
-		s.logEnroll("unreachable", ip, "cannot reach the sign-in provider: %v", err)
+		s.logOIDCProblem(err)
+		s.logEnroll("unreachable", ip, "sign-in from %s not started: single sign-on is not available (the SSO: line says why)", ip)
 		s.renderEnrollRefusal(w, "unreachable")
 	}
 }
@@ -650,6 +651,9 @@ func (s *Server) selfEnrollRefusalLocked(u *UserAccount, key string) string {
 // holds s.mu.
 func (s *Server) superAdminLoginOfLocked(u *UserAccount) bool {
 	if _, a := s.dashboardLoginLocked(u); a != nil && a.Role == "super_admin" {
+		return true
+	}
+	if s.ssoSuperAdminOfLocked(u) != nil { // sso_switch.go
 		return true
 	}
 	for _, k := range s.adminKeysForUserLocked(u) {
@@ -1030,6 +1034,7 @@ func (s *Server) handleGetAgencySelfEnroll(w http.ResponseWriter, r *http.Reques
 		"first_phone_only":  firstOnly,
 		"server_enabled":    serverOn,
 		"sso_configured":    s.oidc != nil,
+		"sso_problem":       ssoProblemFor(s.oidc, isSuper),
 		"codes_per_hour":    selfEnrollPerHour,
 		"codes_per_day":     selfEnrollPerDay,
 		"session_minutes":   int(selfEnrollSessionTTL / time.Minute),

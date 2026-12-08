@@ -87,6 +87,9 @@ func (s *Server) directUnitRefusalLocked(u *Client) string {
 	if isConsoleAddr(u.Addr) {
 		return "a dispatch console, not a unit"
 	}
+	if isWebGuestAddr(u.Addr) {
+		return "a web guest, reached on its channel only"
+	}
 	if _, ok := s.authenticatedAddrs[u.Addr.String()]; !ok {
 		return "not signed in"
 	}

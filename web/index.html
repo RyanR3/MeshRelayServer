@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=31">
+    <link rel="stylesheet" href="style.css?v=35">
     <script src="vendor/qrcodejs/qrcode.min.js"></script>
     <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
@@ -1172,11 +1172,41 @@
                             <span class="toggle-slider"></span>
                         </label>
                     </div>
+                    <div id="tak-pos-section" style="margin-top:18px; border-top:1px solid #1E2733; padding-top:14px;">
+                        <div class="settings-row" style="margin:0;">
+                            <div class="settings-info">
+                                <div class="settings-label">Send MeshRelay positions to TAK</div>
+                                <div class="settings-description">
+                                    When on, this agency's units whose position its console map shows (app users sharing their
+                                    location, web guests) appear to TAK users as position dots named with their MeshRelay callsign:
+                                    through this agency's TAK connection and, when this agency shares with it, the master TAK server.
+                                    They go to the connection's "Send to" groups below. A unit whose own ATAK already reports to that
+                                    TAK server under the same callsign is not shown twice. Units of other agencies are never sent.
+                                </div>
+                                <div class="settings-description" id="tak-pos-state">Off</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="tak-pos-enabled" onchange="saveTakPositions()">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="tak-pos-options">
+                            <label><input type="checkbox" id="tak-pos-guests" onchange="saveTakPositions()"> Include web guests</label>
+                            <label><input type="checkbox" id="tak-pos-app" onchange="saveTakPositions()"> Include app users</label>
+                            <label>Team colour in TAK <select id="tak-pos-color" onchange="saveTakPositions()"></select></label>
+                        </div>
+                        <div class="tak-pos-options tak-pos-contacts">
+                            <label><input type="checkbox" id="tak-pos-contacts" onchange="saveTakPositions()"> List these units in TAK contacts</label>
+                            <div class="settings-description">TAK users will see these units in their contact list but cannot message them from TAK.</div>
+                        </div>
+                    </div>
                     <div id="tak-groups-section" style="display:none; margin-top:18px; border-top:1px solid #1E2733; padding-top:14px;">
                         <div class="settings-label">TAK channels (groups)</div>
                         <div class="settings-description" style="margin-bottom:8px;">
-                            Which TAK groups dispatch is part of — like the Channels list in ATAK. Dispatch sees and
-                            reaches the TAK users in the groups ticked here. Applied again every time the connection comes back.
+                            Which TAK groups dispatch is part of, like the Channels list in ATAK, set separately for each way.
+                            <b>Listen to</b>: dispatch sees and reaches the TAK users in these groups. <b>Send to</b>: everything this
+                            connection sends goes to these groups: its contact, chat, emergency alerts, map markers and MeshRelay
+                            positions (TAK offers no choice per message). Applied again every time the connection comes back.
                         </div>
                         <div id="tak-groups-list" class="tak-groups"></div>
                         <div style="display:flex; gap:8px; margin-top:10px;">
@@ -1239,7 +1269,10 @@
                     <div id="takm-groups-section" style="display:none; margin-top:18px; border-top:1px solid #1E2733; padding-top:14px;">
                         <div class="settings-label">TAK channels (groups)</div>
                         <div class="settings-description" style="margin-bottom:8px;">
-                            Which TAK groups the master connection is part of. Applied again every time the connection comes back.
+                            Which TAK groups the master connection is part of, set separately for each way. <b>Listen to</b>: the
+                            sharing agencies' consoles see the TAK users in these groups. <b>Send to</b>: everything the master
+                            sends goes to these groups, for every sharing agency: alerts, map markers, messages and MeshRelay
+                            positions (TAK offers no choice per message). Applied again every time the connection comes back.
                         </div>
                         <div id="takm-groups-list" class="tak-groups"></div>
                         <div style="display:flex; gap:8px; margin-top:10px;">
@@ -1586,20 +1619,51 @@
 
     <!-- Create Guest Event Modal -->
     <div id="createGuestEventModal" class="modal">
-        <div class="modal-content">
+        <!-- One fixed size whatever is ticked: the body scrolls, the title and buttons stay. -->
+        <div class="modal-content ge-create">
             <h2>Create Guest Event</h2>
+            <div class="ge-create-body">
             <p class="modal-subtitle">Generate a shared QR code for temporary participants</p>
             <div id="guestEventError" class="status-message error" style="display: none;"></div>
             <label class="modal-field-label">Event Name</label>
-            <input type="text" id="guestEventName" placeholder="e.g. Hurricane Relief, Parade 2026">
-            <p class="modal-subtitle">A temporary agency is created for this event and removed automatically when the event ends.</p>
-            <label class="modal-field-label">Channel</label>
-            <input type="number" id="guestEventChannel" placeholder="0" min="0" max="49" value="0">
+            <input type="text" id="guestEventName" placeholder="e.g. Hurricane Relief, Parade 2026" oninput="guestEventNameChanged()">
+            <label class="ge-agency-item" style="margin-top:12px;">
+                <input type="checkbox" id="guestEventApp" checked onchange="guestEventTypeChanged()">
+                <span class="ge-agency-name">App guests (QR for the MeshRelay app)</span>
+            </label>
+            <div id="guestEventAppFields">
+                <p class="modal-subtitle">A temporary agency is created for this event and removed automatically when the event ends.</p>
+                <!-- The event's channel is the server's choice: the first channel of the
+                     event's own agency, or a free shared one when agencies are included. -->
+                <input type="hidden" id="guestEventChannel" value="0">
 
-            <label class="modal-field-label">Include Agencies (optional)</label>
-            <p class="modal-subtitle" style="margin-top:0;">Every member of a selected agency is automatically patched into this event's channel.</p>
-            <div id="guestEventAgencyList" class="ge-agency-list">
-                <div style="color:#6E7681;padding:8px 0;font-size:13px;">Loading agencies…</div>
+                <label class="modal-field-label">Include Agencies (optional)</label>
+                <p class="modal-subtitle" style="margin-top:0;">Every member of a selected agency is automatically patched into this event's channel.</p>
+                <div id="guestEventAgencyList" class="ge-agency-list">
+                    <div style="color:#6E7681;padding:8px 0;font-size:13px;">Loading agencies…</div>
+                </div>
+            </div>
+            <label class="ge-agency-item" style="margin-top:12px;">
+                <input type="checkbox" id="guestEventWeb" onchange="guestEventTypeChanged()">
+                <span class="ge-agency-name">Web browser guests (no app)</span>
+            </label>
+            <div id="guestEventIncidentFields" style="display:none;">
+                <p class="modal-subtitle">Guests scan a QR code, open a page in their phone's browser and type a name. They can listen, push to talk and share their location on the channels you choose here, and nothing else. No app and no account.</p>
+                <label class="modal-field-label">Channels</label>
+                <!-- With app guests: the channel this event creates, first and ticked. -->
+                <div id="guestEventEventChRow" class="ge-agency-list" style="display:none;margin-bottom:6px;">
+                    <label class="ge-agency-item">
+                        <input type="checkbox" id="guestEventEventCh" checked>
+                        <span class="ge-agency-name" id="guestEventEventChName">Event channel (created with this event)</span>
+                    </label>
+                </div>
+                <div id="guestEventIncidentAgencyRow" style="display:none;">
+                    <label class="modal-field-label">Agency whose channels to offer</label>
+                    <select id="guestEventIncidentAgency" onchange="loadIncidentChannels()"></select>
+                </div>
+                <div id="guestEventChannelList" class="ge-agency-list">
+                    <div style="color:#6E7681;padding:8px 0;font-size:13px;">Loading channels…</div>
+                </div>
             </div>
 
             <label class="modal-field-label">Auto-expire (optional)</label>
@@ -1613,6 +1677,7 @@
                 <option value="72h">72 hours</option>
                 <option value="168h">1 week</option>
             </select>
+            </div>
             <div class="modal-actions">
                 <button class="btn-primary" onclick="createGuestEvent()">Create Event</button>
                 <button class="btn-secondary" onclick="closeModal('createGuestEventModal')">Cancel</button>
@@ -1624,16 +1689,23 @@
     <div id="guestEventQRModal" class="modal">
         <div class="modal-content">
             <h2 id="guestQRTitle">Guest Event QR Code</h2>
-            <p class="modal-subtitle">Share this QR code — unlimited clients can scan it simultaneously</p>
+            <p class="modal-subtitle" id="guestQRSubtitle">Share this QR code — unlimited clients can scan it simultaneously</p>
             <div id="guestQRCanvas" style="display:flex;justify-content:center;margin:20px 0;"></div>
-            <div class="qr-details">
+            <div class="qr-details" id="guestQRWebDetails" style="display:none;">
+                <div class="qr-detail-row"><span class="qr-detail-label">Page link</span><span class="qr-detail-value" id="guestQRLink" style="font-size:11px;word-break:break-all;"></span></div>
+                <div class="qr-detail-row"><span class="qr-detail-label">Channels</span><span class="qr-detail-value" id="guestQRChannels"></span></div>
+                <div class="qr-detail-row" id="guestQRWebExpiryRow" style="display:none;"><span class="qr-detail-label">Expires</span><span class="qr-detail-value" id="guestQRWebExpiry"></span></div>
+                <div style="text-align:center;margin-top:10px;"><button class="btn-secondary" id="guestQRCopy" onclick="copyGuestLink()">Copy link</button></div>
+            </div>
+            <div class="qr-details" id="guestQRAppDetails">
                 <div class="qr-detail-row"><span class="qr-detail-label">Server</span><span class="qr-detail-value" id="guestQRServer"></span></div>
                 <div class="qr-detail-row"><span class="qr-detail-label">Username</span><span class="qr-detail-value" id="guestQRUsername"></span></div>
                 <div class="qr-detail-row"><span class="qr-detail-label">Token</span><span class="qr-detail-value" id="guestQRToken" style="font-size:11px;word-break:break-all;"></span></div>
                 <div class="qr-detail-row" id="guestQRExpiryRow" style="display:none;"><span class="qr-detail-label">Expires</span><span class="qr-detail-value" id="guestQRExpiry"></span></div>
             </div>
-            <p style="font-size:12px;color:#888;margin-top:12px;text-align:center;">This QR code does not expire — delete the event to revoke access</p>
+            <p style="font-size:12px;color:#888;margin-top:12px;text-align:center;" id="guestQRFootnote">This QR code does not expire — delete the event to revoke access</p>
             <div class="modal-actions">
+                <button class="btn-secondary" id="guestQRSwitch" style="display:none;" onclick="switchGuestQR()"></button>
                 <button class="btn-secondary" onclick="closeModal('guestEventQRModal')">Close</button>
             </div>
         </div>
@@ -1816,9 +1888,9 @@
         </div>
     </div>
 
-    <script src="app.js?v=74"></script>
+    <script src="app.js?v=78"></script>
     <script src="notices.js?v=5"></script>
     <script src="directory_sync.js?v=6"></script>
-    <script src="enroll-settings.js?v=2"></script>
+    <script src="enroll-settings.js?v=3"></script>
 </body>
 </html>

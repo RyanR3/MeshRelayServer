@@ -1,6 +1,8 @@
 #!/bin/sh
 # Headless check of the dashboard (index.html + app.js) as a super admin:
-# every page opens, and the Settings "Move users" export/preview/import flow,
+# every page opens, the Settings "Move users" export/preview/import flow and
+# the guest event window (also at a phone size), the Users page's single sign-on
+# marker and Switch to single sign-on,
 # against a fake in-page server (no network, no real server). Needs Google Chrome.
 #   sh webtest/headless/run-dashboard.sh
 set -e
@@ -24,4 +26,10 @@ OUT=$("$CHROME" --headless=new --disable-gpu --no-first-run --window-size=1400,1
   --user-data-dir="$TMP/prof" --allow-file-access-from-files --virtual-time-budget=60000 \
   --dump-dom "file://$TMP/site/harness.html" 2>/dev/null | sed -n '/===RESULT===/,/===END===/p')
 echo "$OUT"
+# The guest event create window again at a phone size.
+PHONE=$("$CHROME" --headless=new --disable-gpu --no-first-run --window-size=390,844 \
+  --user-data-dir="$TMP/prof2" --allow-file-access-from-files --virtual-time-budget=20000 \
+  --dump-dom "file://$TMP/site/harness.html#guest-window-size" 2>/dev/null | sed -n '/===RESULT===/,/===END===/p')
+echo "$PHONE"
 echo "$OUT" | grep -q "ALL PASSED"
+echo "$PHONE" | grep -q "ALL PASSED"

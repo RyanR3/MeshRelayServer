@@ -61,6 +61,154 @@ person whose phone account an admin disables loses the SSO dashboard too.
 Deleting a phone account drops every link to it, so a new account later
 made under that key is someone else.
 
+### Single sign-on and password logins
+
+Code: `sso_switch.go`. A person can reach the dashboard with a password login
+(`web_admins.json`, bcrypt) or through single sign-on (a login the provider
+names, `sso: true`). The two never replace each other by themselves:
+
+- **A single sign-on never takes over a password login** at the same
+  `agency:name` key (`oidc.go`). The provider's username alone does not
+  prove that its person is the one who holds the password (another person
+  can have, or be given, that name at the provider), and the password login
+  is the break-glass way in while the provider is down. The sign-in is
+  refused with "A MeshRelay password login with your name already exists, so
+  single sign-on will not take it over. Sign in with its password, or ask a
+  super admin to use Switch to single sign-on for your account on the Users
+  page."
+- **A password login is never written over a single sign-on login**: a
+  role change on the Users page does not make one where the person's single
+  sign-on login is (below).
+
+**A single sign-on super admin and their phone account are one person.**
+When a super admin signs in through single sign-on, and at start-up, their
+login is linked (`phone_account`) to the phone account of the same name when
+exactly one phone account on the server has that name (any agency, any
+letter case). With two or more nothing is guessed: a super admin links one by
+hand by raising it to Super Admin (below). Guests and radio gateway logins
+are never linked. From then on:
+
+- **The phone account is a super admin's account.** This is derived from the
+  link and the login's role, not stored: the phone account's own `role`
+  stays what it was. So the phone gains nothing (a phone account's role
+  `admin`/`super_admin` makes the phone an emergency and floor supervisor;
+  that does not change), its password opens no dashboard, and nothing about
+  the person is sent to phones, consoles or TAK.
+- **Only a super admin manages it**: delete, disable and enable, rename,
+  move, display name, role, phone password, QR code, Sign out phones,
+  releasing a former login. An agency admin gets the answers it gets for
+  any super admin's phone account ("cannot edit this user" 403, or "user
+  not found" 404 for a QR code), which never say why.
+- **Agency admins do not see it**: the Users list leaves it out, as it leaves
+  out super admins' phone accounts. The person still talks on channels and
+  shows on the map as a unit of the agency, like any super admin with a
+  phone account there.
+- **The directory sync leaves it alone**: it never disables, deletes, renames
+  or moves it, and lists it as skipped ("has the dashboard role (a dashboard
+  login): the sync does not disable it; do it on the Users page").
+- **Self-service phone setup refuses it** (server admin accounts get their
+  QR code from the dashboard).
+- **The super admin's Users page** shows the row's role as "Super admin
+  (single sign-on)", not editable: the role comes from the provider's
+  groups.
+- **An agency admin cannot give out that name** (create, bulk create,
+  rename) while the single sign-on super admin of that name has no phone
+  account: the new account would become theirs. The answer is neutral
+  ("the login name is not available; a server admin can create it"). A
+  super admin can, and the new account is the person's at once.
+
+The merge follows the provider: at the next single sign-on with a lower role
+the login is re-keyed (the account is then the agency admin's or
+dispatcher's, and agency admins see and manage it as before); with no
+MeshRelay group at all the person's single sign-on logins are removed and
+their sessions end (a disabled one is kept without a role, so the person
+stays disabled). While single sign-on is not configured, nothing is merged.
+
+What the link means when the provider's person is **not** the phone
+account's holder (the provider creates a person with the name of an existing
+phone user and puts them in the super-admin group): the provider's person is
+a super admin by the provider's decision either way, and gains nothing over
+the account that a super admin does not already have. The phone user gains
+nothing either. The phone user loses: agency admins can no longer see or
+manage the account (only super admins can), the directory sync stops
+managing it, and self-service setup refuses it; disabling the phone account
+also refuses the provider's person at single sign-on. A
+super admin who sees such a link on the Users page should rename one of the
+two.
+
+**What the Users page shows.** `GET /api/users` adds `sso_role` and
+`sso_agency` to a phone account whose person has a single sign-on login,
+for super admins; an agency admin gets them only for agency admins and
+dispatchers through single sign-on (never a super admin's, see above). A
+super admin's reads "Super admin (single sign-on)" in place of the role
+control; another role is shown with a marker, e.g. "Agency admin of fire
+(single sign-on)", next to the account's own role. Nothing is shown while
+single sign-on is not configured.
+
+**Raising the role of such an account** (`PUT /api/users/{username}/role`):
+
+- to the role the provider's groups give (Admin for an agency admin of the
+  account's agency, Super Admin for a super admin): the account is linked to
+  that single sign-on login (a super admin's stores `phone_account`). No
+  password is asked for and no password login is made; the reply has
+  `"sso": true` and the activity log says "dashboard through single sign-on,
+  no password login";
+- to another role: refused (409) with where the role comes from, e.g.
+  "jdoe signs in to the dashboard through single sign-on as agency admin of
+  fire. That role comes from the identity provider's groups, ... To make
+  them super admin, add them to the group meshrelay-super-admins at the
+  identity provider". The role is not changed here because the next single
+  sign-on would set it back from the groups anyway; changing the groups is
+  the change that lasts.
+- A role change that would move an existing password login onto a single
+  sign-on login's key, or use a single sign-on login that belongs to another
+  phone account, is refused (409).
+- An account with a password login and no single sign-on login, and every
+  account while single sign-on is not configured, behaves as before
+  (a first dashboard role asks for a dashboard password).
+
+**Switch to single sign-on** (`POST /api/users/{username}/switch-to-sso?agency=ID`,
+the Users page's **Switch to single sign-on** button, super admin only).
+For a person who had a password login and now signs in through single
+sign-on. It is a super admin's decision that the provider's person of that
+name is the holder of the password login; afterwards their next single
+sign-on is let in with the role and agency their groups give, exactly as on
+a server where the password login never existed. It:
+
+- removes the password dashboard login of the account: the phone account's
+  (found as for a password reset), else a dispatch login at that key, else
+  a super admin login of that name that belongs to no phone account (API
+  only: such logins are not listed on the Users page);
+- ends every dashboard session of that login and its known-device cookies;
+- writes `dashboard_login_switched_to_sso` to the activity log and a server
+  log line;
+- does not change the phone account (role, password, phones) or any single
+  sign-on login.
+
+The page asks for confirmation first and says what happens. Refused:
+
+| When | Answer |
+|---|---|
+| the caller is not a super admin | 403 (route table and handler) |
+| single sign-on is not configured | 409: the password login is the person's only way in |
+| the account has no password dashboard login | 404 |
+| the caller's own login | 403: another super admin does it, once the caller's single sign-on works |
+| the account is disabled (a dispatch login keeps its disabled state on itself, so retiring it would let the person in) | 409 |
+| the last super admin who can sign in with a password (single sign-on super admins are not counted) | 409 |
+
+Agency admins cannot use it: it removes a dashboard login, and an agency
+admin may not take control of another admin's login (`accountControlRefusal`);
+a person cannot use it on their own login either, as a borrowed session must
+not be enough to remove its owner's password.
+
+A person who is an agency admin through single sign-on counts as an admin
+for the password, role and QR code rules, whatever their phone account's
+own role (only a server admin resets another admin's password).
+
+Activity log entries about a super admin made by these actions (a role
+linked to a single sign-on super admin, a super admin's password login
+retired) are server-level entries, which agency admins do not see.
+
 ## External IDs
 
 - Optional on accounts (`users.json`) and agencies (`agencies.json`):
@@ -334,6 +482,8 @@ it always means its own agency.
 | `PUT /api/agencies/{id}/external-id` | super admin | the same | the same |
 | `PUT /api/users/{username}?agency=ID` (existing) | as before | `{"new_username": "...", "new_agency_id": "..."}` | rename/move now keeps phones (above); `warning` on a move whose old name is another account's there |
 | `DELETE /api/users/{username}?agency=ID` (existing) | as before | none | `{"status":"ok","guests_removed":1}`; 409 for the last super admin who can sign in with a password |
+| `POST /api/users/{username}/switch-to-sso?agency=ID` | super admin | none | `{"status":"ok","retired_role":"agency_admin","retired_agency":"fire"}` (see "Single sign-on and password logins") |
+| `PUT /api/users/{username}/role?agency=ID` (existing) | as before | `{"role": "...", "password": "..."}` | adds `"sso": true` when linked to the person's single sign-on login; 409 with the reason when the role comes from single sign-on |
 
 Errors: 400 bad input, 403 not allowed (another agency's super admin, oneself),
 404 no such account (also for another agency's account), 409 conflict (a name
@@ -350,7 +500,10 @@ through its inviter); `inviter_missing` (a guest whose inviter no longer
 exists); `invited_guests` / `unused_guest_invites` (an
 inviter's unexpired guests, used and not used yet); `former_logins` (`name`, `agency_id`,
 `phones`, `changed_at`, `changed_by`); `external_id` / `external_source`;
-`lmr_gateway` (the bridge name, for a gateway login). `GET /api/agencies`
+`lmr_gateway` (the bridge name, for a gateway login); `sso_role` /
+`sso_agency` (the role the person has through single sign-on) and
+`can_switch_to_sso` (super admin callers: the account has a password
+dashboard login that Switch to single sign-on would retire). `GET /api/agencies`
 (super admin) adds `external_id` / `external_source`. The bridge lists add
 `gateway_disabled`.
 

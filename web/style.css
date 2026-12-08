@@ -3036,6 +3036,17 @@ body {
 .tak-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px 14px; }
 .tak-groups label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #E6EDF3; padding: 6px 8px; background: #151B23; border: 1px solid #1E2733; border-radius: 8px; cursor: pointer; }
 .tak-groups label small { color: #8B949E; display: block; font-size: 11px; }
+/* Groups with a choice per direction (send to / listen to): one row each. */
+.tak-groups.tak-groups-dir { grid-template-columns: 1fr; }
+.tak-group-row { display: flex; align-items: center; gap: 14px; font-size: 13px; color: #E6EDF3; padding: 6px 8px; background: #151B23; border: 1px solid #1E2733; border-radius: 8px; }
+.tak-group-row .tg-name { flex: 1; min-width: 0; }
+.tak-group-row .tg-name small { color: #8B949E; display: block; font-size: 11px; }
+.tak-groups .tak-group-row label { background: none; border: none; padding: 0; font-size: 12px; color: #8B949E; gap: 6px; }
+.tak-pos-options { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; margin-top: 8px; }
+.tak-pos-options label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #E6EDF3; cursor: pointer; }
+.tak-pos-contacts { flex-direction: column; align-items: flex-start; gap: 2px; }
+.tak-pos-contacts .settings-description { margin: 0 0 0 24px; }
+.tak-pos-options select { width: auto; margin: 0; padding: 4px 8px; background: #0B0E14; border: 1px solid #1E2733; border-radius: 6px; color: #E6EDF3; }
 .tak-grid input {
     width: 100%; padding: 9px 12px; background: #0B0E14; border: 1px solid #1E2733; border-radius: 8px;
     color: #E6EDF3; font-size: 14px; font-family: inherit; outline: none;
@@ -3441,6 +3452,19 @@ body.mp-noscroll { overflow: hidden; }
     color: #58A6FF;
     border: 1px solid rgba(31, 111, 235, 0.3);
 }
+/* The role a person has through single sign-on (Users page). */
+.sso-badge {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 1px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    background: rgba(31, 111, 235, 0.12);
+    color: #58A6FF;
+    border: 1px solid rgba(31, 111, 235, 0.3);
+}
 .users-table tr.user-disabled td:not(:last-child) { opacity: 0.6; }
 .modal-hint { color: #8B949E; font-size: 13px; line-height: 1.45; margin: 0 0 12px; }
 .btn-danger {
@@ -3500,3 +3524,28 @@ body.mp-noscroll { overflow: hidden; }
 .adhoc-row { grid-template-columns: minmax(0, 1fr) auto auto; cursor: default; }
 .adhoc-row:hover { background: none; }
 .adhoc-remove { padding: 6px 14px; font-size: 13px; }
+
+/* Guest event create window: one size whatever is ticked. The body scrolls;
+   the title and the Create / Cancel buttons stay in view. */
+#createGuestEventModal .modal-content.ge-create {
+    box-sizing: border-box;
+    width: min(560px, calc(100vw - 24px));
+    height: min(680px, calc(100vh - 24px));
+    min-width: 0;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.ge-create-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+.ge-create .modal-actions {
+    flex-shrink: 0;
+    padding-top: 12px;
+}
