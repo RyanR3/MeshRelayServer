@@ -3549,3 +3549,26 @@ body.mp-noscroll { overflow: hidden; }
     flex-shrink: 0;
     padding-top: 12px;
 }
+
+/* Directory sync: the Approve all window. The list scrolls; the title and
+   the buttons stay in view. */
+.modal-content.dsync-approve-all {
+    box-sizing: border-box;
+    width: min(760px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px);
+    min-width: 0;
+    max-width: none;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.dsync-approve-all-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin-bottom: 8px;
+}
+.dsync-approve-all .data-table input[type="text"] { margin: 0; padding: 6px 10px; width: 100%; min-width: 160px; }
+.dsync-approve-all .data-table input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #1F6FEB; }
+.dsync-approve-all tr.dsync-skip td { opacity: 0.5; }
+.dsync-row-error { color: #F85149; font-size: 13px; margin-top: 4px; }

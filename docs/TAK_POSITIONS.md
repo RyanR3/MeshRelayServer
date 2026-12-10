@@ -20,6 +20,8 @@ activity feed when it changes.
 - **List these units in TAK contacts** (off by default): the units also appear
   in ATAK's contact list. They still cannot be messaged from TAK; see
   [Listed as TAK contacts](#listed-as-tak-contacts).
+- **Name units with their directory callsign** (off by default): see
+  [The directory's radio callsign](#the-directorys-radio-callsign).
 - The status line shows the real counters: `Positions sent: N units, last at
   HH:MM`, and which connection carries them.
 
@@ -132,13 +134,49 @@ the account's group membership applies as it is.
 ## No duplicates
 
 A unit whose own ATAK (or other TAK client) already reports into that TAK
-server under the same callsign (any case) is not sent: dispatch's TAK
+server under the same callsign (any case), or under the account's radio
+callsign in the directory (below), is not sent: dispatch's TAK
 connection sees it there as a fresh TAK unit (the same rule that lists such a
 person once on the console). If it appears there later, the relayed dot is
-withdrawn. The check only sees TAK users in the connection's **Listen to**
+withdrawn. A TAK unit whose last report is stale does not count. The check only sees TAK users in the connection's **Listen to**
 groups: a unit whose ATAK is in a group dispatch does not listen to can show
 twice. A TAK user who happens to have the same callsign as a MeshRelay unit
 also stops that unit being relayed.
+
+## The directory's radio callsign
+
+On a server with the directory sync (docs/DIRECTORY_SYNC.md), the login name
+and the ATAK callsign of a person often differ on purpose (login `user1`,
+ATAK callsign `Unit-1`). For an account the directory manages, the radio
+callsign TAK Portal holds for the person (`radio_callsign`, the Users page's
+**Directory callsign**) is a second name of that account's units:
+
+- in the no-duplicates rule above: a fresh TAK unit called `Unit-1` (any
+  case) stops `user1`'s dot being relayed, or withdraws it;
+- on the console: that TAK unit is not listed a second time, the MeshRelay
+  entry carries it, and a console message to an ATAK plugin user and an
+  emergency position without a fix of its own find it.
+
+Only the directory's value counts, for accounts the directory manages, within
+the account's own agency. A callsign chosen in the app, a display name or an
+external ID set by hand is never used this way. A directory callsign that
+names someone else in the agency (another account's directory callsign or
+login name, or the callsign another account's phone is using) is used for
+nobody: those units are matched by their MeshRelay callsign only, as before,
+so one TAK unit never stops two different people's dots. Accounts without a
+directory callsign keep the old behaviour.
+
+**Name units with their directory callsign** (off by default) names such a
+unit's dot with its directory callsign instead of its MeshRelay callsign
+(`Unit-1`; `Unit-1 (Alpha)` on the master TAK server), under the same rules;
+other units keep their MeshRelay callsign. The uid stays the same (it comes
+from the MeshRelay callsign), so switching the option renames the dots in
+place, with nothing withdrawn or duplicated. Nothing is routed by a dot's
+name: messages to relayed dots are not delivered either way (see above), and
+our own dots coming back from TAK are ignored by their uid and
+`<__meshrelay>` detail, never mistaken for the person's ATAK. API:
+`"directory_callsign": true` in `PUT /api/my-agency/tak/positions`; the
+change is in the activity feed.
 
 ## What is never sent
 
@@ -155,7 +193,8 @@ TAK as before (docs/EMERGENCY.md), whether positions are sent or not.
 
 - At most 100 position events per connection per second; more wait for the
   next second, oldest first.
-- A unit is matched to its own TAK client by callsign only.
+- A unit is matched to its own TAK client by name only: its MeshRelay
+  callsign, and its directory callsign when it has one (above).
 - Turning off or removing an agency's own TAK connection leaves its dots to go
   stale (150 s); switching off or removing the master withdraws them at once.
   Contacts left that way stay listed (greyed) in ATAK until the connection is

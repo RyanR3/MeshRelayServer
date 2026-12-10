@@ -1088,8 +1088,9 @@ func (s *Server) agencyCentroid(agency string) (float64, float64) {
 // takUnitsFor lists TAK users for consoles of an agency ("" = every agency).
 // MeshRelay phones that also report into TAK are left out when they are on the
 // MeshRelay server already (a signed-in unit of the same agency, same
-// callsignKey) — the console shows them once. Only the listing: the unit's
-// GeoChat, alerts and position are handled as before (takUnitByCallsign).
+// callsignKey, or its directory callsign: tak_dir_callsign.go) — the console
+// shows them once. Only the listing: the unit's GeoChat, alerts and position
+// are handled as before (takUnitOfNames).
 func (s *Server) takUnitsFor(agencyFilter string) []map[string]interface{} {
 	m := s.tak()
 	m.mu.Lock()
@@ -1115,11 +1116,16 @@ func (s *Server) takUnitsFor(agencyFilter string) []map[string]interface{} {
 	// that agency a second time — the MeshRelay entry stands for both (it
 	// carries the TAK unit, see unitTakLink). A unit whose client is not
 	// known keeps its TAK entry: it may be the only way to reach or see it.
+	// A unit's directory callsign is a second name (tak_dir_callsign.go):
+	// GetClients pairs the TAK unit under it with the MeshRelay entry.
 	onMesh := map[string]bool{}
 	s.mu.RLock()
+	dirNames := s.takDirNamesLocked(func(a string) bool { return agencyFilter == "" || a == agencyFilter })
 	for _, c := range s.clients {
 		if s.clientKindLocked(c) != clientUnknown {
-			onMesh[c.AgencyID+"\x00"+callsignKey(c.Username)] = true
+			for _, n := range dirNames.names(c.AgencyID, c.Username) {
+				onMesh[c.AgencyID+"\x00"+n] = true
+			}
 		}
 	}
 	s.mu.RUnlock()

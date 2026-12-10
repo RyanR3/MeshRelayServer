@@ -347,7 +347,7 @@ func (s *Server) consoleSendMessage(console *Client, text string, unit *messageT
 		// An ATAK plugin user: the message goes as GeoChat to the person's
 		// TAK unit (same callsign), through the connection that sees it,
 		// like any console message to a TAK user (prefix, reply routing).
-		if u, source := s.takUnitOf(agency, unit.User, now, false); u != nil {
+		if u, source := s.takUnitOfNames(agency, s.takUnitNames(agency, unit.User), now, false); u != nil {
 			s.consoleSendTakMessage(console, agency, u.UID, text, source, u.Callsign)
 			return
 		}

@@ -313,7 +313,8 @@ window.fetch = async (url, opts) => {
     colors: ['White', 'Cyan', 'Green', 'Blue'], units: 0, events: 0, last_sent: '', via: ['master', 'own'] };
   if (url.startsWith('/api/my-agency/tak/positions')) {
     const b = window.__takPosBody = JSON.parse(opts.body);
-    Object.assign(window.__takPos, { enabled: b.enabled, include_guests: b.include_guests, include_app: b.include_app, color: b.color, contacts: b.contacts });
+    Object.assign(window.__takPos, { enabled: b.enabled, include_guests: b.include_guests, include_app: b.include_app, color: b.color, contacts: b.contacts,
+      directory_callsign: b.directory_callsign });
     if (b.enabled) Object.assign(window.__takPos, { units: 3, last_sent: '2026-12-01T14:05:00Z' });
     return json({ agency_id: 'fire', configured: true, positions: snap(window.__takPos) });
   }
@@ -356,8 +357,26 @@ window.fetch = async (url, opts) => {
     { username: 'root', agency_id: 'police', role: 'user' }, { username: 'root', agency_id: 'sar', role: 'super_admin', self: true },
     { username: 'desk', agency_id: 'fire', role: 'dispatch' }]);
   if (url.startsWith('/api/activity')) return json([]);
+  // Directory sync: agencies waiting (one with a hostile name), Approve all.
+  if (url === '/api/directory-sync' && method === 'GET') return json({
+    settings: { enabled: true }, synced_accounts: 0, meshrelay_agencies: [{ id: 'fire', name: 'Fire Dept' }],
+    agencies: [
+      { agency_id: 'dir-1', name: 'County <b>Fire</b>', users: 12, state: 'pending', proposed_id: 'county-fire' },
+      { agency_id: 'dir-2', name: '<img src=x onerror=window.__xssDir=1>', users: 3, state: 'pending', proposed_id: 'img-src-x' },
+      { agency_id: 'dir-3', name: 'Rescue', users: 0, state: 'pending', proposed_id: 'rescue' },
+      { agency_id: 'dir-4', name: 'Linked one', users: 5, state: 'linked', meshrelay_agency: 'fire' }]
+  });
+  if (url === '/api/directory-sync/skipped?page=1') return json({ items: [], page: 1, pages: 0, total: 0, by_kind: {} });
+  if (url === '/api/directory-sync/agencies/approve-all' && method === 'POST') {
+    const b = JSON.parse(opts.body);
+    window.__approveAll.push(b);
+    if (window.__approveAll.length === 1) return json({ error: '1 of 2 agencies cannot be approved; nothing was changed',
+      items: [{ index: 1, directory_id: b.agencies[1].directory_id, error: 'a MeshRelay agency <i>rescue</i> exists already' }] }, 409);
+    return json({ status: 'ok', approved: b.agencies.map(a => ({ directory_id: a.directory_id, agency: a.id, max_users: 100 })) });
+  }
   return json({});
 };
+window.__approveAll = [];
 class FakeWS { constructor() { this.readyState = 0; } send() {} close() {} }
 FakeWS.OPEN = 1;
 window.WebSocket = FakeWS;

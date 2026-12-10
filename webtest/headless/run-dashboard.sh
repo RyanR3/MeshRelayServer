@@ -2,7 +2,7 @@
 # Headless check of the dashboard (index.html + app.js) as a super admin:
 # every page opens, the Settings "Move users" export/preview/import flow and
 # the guest event window (also at a phone size), the Users page's single sign-on
-# marker and Switch to single sign-on,
+# marker and Switch to single sign-on, the Directory sync page's Approve all window,
 # against a fake in-page server (no network, no real server). Needs Google Chrome.
 #   sh webtest/headless/run-dashboard.sh
 set -e

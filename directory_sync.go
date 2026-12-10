@@ -492,6 +492,10 @@ type dirHandLink struct {
 // held when it is taken, never the other way round.
 type directorySync struct {
 	runMu sync.Mutex // one pass at a time (TryLock)
+	// approveMu: one agency approval at a time (Approve, Approve all), so
+	// that an ID checked as free is still free when it is created. Taken
+	// before mu and s.mu, never while either is held.
+	approveMu sync.Mutex
 
 	mu       sync.Mutex
 	loaded   bool

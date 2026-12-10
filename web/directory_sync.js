@@ -285,6 +285,13 @@
             p.appendChild(el('div', { class: 'settings-description', text: 'None seen yet.' }));
             return;
         }
+        const waiting = list.filter(a => a.state === 'pending');
+        if (waiting.length >= 2) {
+            p.appendChild(el('div', { class: 'modal-actions', style: 'justify-content:flex-start; margin: 0 0 12px;' }, [
+                el('button', { id: 'dsync-approve-all-btn', class: 'btn-primary', text: 'Approve all (' + waiting.length + ')',
+                    onclick: () => openApproveAll(waiting) }),
+            ]));
+        }
         const options = state.meshrelay_agencies || [];
         const tbody = el('tbody');
         list.forEach(a => {
@@ -327,6 +334,82 @@
         api('POST', '/api/directory-sync/agencies/' + encodeURIComponent(a.agency_id) + '/approve', { id: id.trim() })
             .then(d => { say('Agency ' + d.agency + ' created (max ' + d.max_users + ' users); its users are created on the next pass'); load(); })
             .catch(e => say(e.message, 'error'));
+    }
+
+    // --- Approve all ----------------------------------------------------------------
+    // One window for every waiting agency: name, users and an editable
+    // Agency ID (prefilled with the server's proposal), a tick to leave one
+    // out. One request; the server checks the whole list and changes nothing
+    // if a row is refused, and the refusals are shown by their rows.
+
+    let approveRows = [];
+
+    function approveAllMsg(text, type) {
+        const m = document.getElementById('dsync-approve-all-msg');
+        m.textContent = text || '';
+        m.className = 'status-message ' + (type || 'error');
+        m.style.display = text ? 'block' : 'none';
+    }
+
+    function openApproveAll(waiting) {
+        const tbody = document.getElementById('dsync-approve-all-rows');
+        tbody.textContent = '';
+        approveAllMsg('');
+        approveRows = waiting.map(a => {
+            const tick = el('input', { type: 'checkbox', checked: true, title: 'Untick to leave this agency waiting' });
+            const idInput = el('input', { type: 'text', value: a.proposed_id || '', maxlength: 64, autocomplete: 'off',
+                spellcheck: 'false', placeholder: 'chosen by the server' });
+            const err = el('div', { class: 'dsync-row-error', hidden: true });
+            const tr = el('tr', {}, [
+                el('td', {}, [tick]),
+                el('td', { text: a.name || a.agency_id, title: 'TAK Portal agency ' + a.agency_id }),
+                el('td', { text: String(a.users || 0) }),
+                el('td', {}, [idInput, err]),
+            ]);
+            tick.addEventListener('change', () => { tr.classList.toggle('dsync-skip', !tick.checked); idInput.disabled = !tick.checked; });
+            tbody.appendChild(tr);
+            return { a, tick, idInput, err };
+        });
+        const ok = document.getElementById('dsync-approve-all-ok');
+        ok.disabled = false;
+        ok.onclick = submitApproveAll;
+        showModal('dsyncApproveAllModal');
+    }
+
+    function submitApproveAll() {
+        approveRows.forEach(r => { r.err.hidden = true; r.err.textContent = ''; });
+        approveAllMsg('');
+        const sent = approveRows.filter(r => r.tick.checked);
+        if (!sent.length) { approveAllMsg('Tick at least one agency', 'warning'); return; }
+        const body = { agencies: sent.map(r => ({ directory_id: r.a.agency_id, id: r.idInput.value.trim() })) };
+        const ok = document.getElementById('dsync-approve-all-ok');
+        ok.disabled = true;
+        fetch('/api/directory-sync/agencies/approve-all', {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        }).then(r => r.text().then(t => {
+            let d = {};
+            try { d = t ? JSON.parse(t) : {}; } catch (e) { d = { error: 'unexpected answer (' + r.status + ')' }; }
+            return { okay: r.ok, d };
+        })).then(({ okay, d }) => {
+            ok.disabled = false;
+            if (okay) {
+                closeModal('dsyncApproveAllModal');
+                const n = (d.approved || []).length;
+                say(n + ' agenc' + (n === 1 ? 'y' : 'ies') + ' created; their users are created on the next pass');
+                load();
+                return;
+            }
+            (d.items || []).forEach(it => {
+                const r = Number.isInteger(it.index) && sent[it.index] && sent[it.index].a.agency_id === it.directory_id
+                    ? sent[it.index] : sent.find(x => x.a.agency_id === it.directory_id);
+                if (!r) return;
+                r.err.textContent = String(it.error || 'refused');
+                r.err.hidden = false;
+            });
+            approveAllMsg(d.error || 'Not approved');
+            // Some were created before a failure: the page shows them.
+            if ((d.approved || []).length) load();
+        }).catch(e => { ok.disabled = false; approveAllMsg(e.message); });
     }
 
     function linkAgency(a, target) {

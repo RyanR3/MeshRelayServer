@@ -64,6 +64,19 @@ is dropped. An
 - **Ignore**: its users are never synced (remembered; **Stop ignoring** puts it
   back to waiting).
 
+When two or more agencies wait, **Approve all** opens one window listing each
+of them with its user count and the Agency ID it will get (proposed as for
+**Approve**, never the same for two agencies in the list, and editable). Untick
+an agency to leave it waiting. The whole list is checked first with the rules
+of a single approval, and each agency must still be waiting and have an ID no
+other row has (letter case does not matter); if any row is refused nothing is
+created and each refusal is shown on its row. Otherwise every agency is
+created and linked, each with its own activity entry plus one summary entry,
+and one pass is asked for. At most 200 agencies at once (no more can wait).
+API: `POST /api/directory-sync/agencies/approve-all` with
+`{"agencies": [{"directory_id", "id", "name", "max_users"}]}`; an empty
+`id`, `name` or `max_users` takes the single approval's default.
+
 ### Which accounts are the sync's
 
 An account is the sync's when it carries the external ID source `authentik`
@@ -301,6 +314,7 @@ the next pass.
 | A synced user moved to an ignored agency is out of scope (disabled, deleted later); one moved to a waiting agency stays as it is for 7 days, with a notice, then is disabled | `TestRecheckIgnoredAgencyDisables`, `TestRecheckPendingAgencyNoticeThenDisable` |
 | The sync never creates a dashboard login and never grants or changes a role; an account with a dashboard role (agency admin, dispatcher, super admin, or a linked dashboard login) is never renamed, moved, disabled or deleted by the sync: it is listed as skipped and super admins see a notice | `TestDirSyncNeverGrantsRoles` |
 | Nothing is created for an agency until a super admin approves or links it | `TestDirSyncFirstSyncWaitsForApprovalThenCreates` |
+| Approve all checks the whole list first (single-approval rules, still waiting, each agency and each ID once); one refused row changes nothing; super admins only; at most 200 rows; one pass is asked for | `TestDirSyncApproveAllAppliesAllAndOnePass`, `TestDirSyncApproveAllOneInvalidChangesNothing`, `TestDirSyncApproveAllDuplicatesInList`, `TestDirSyncApproveAllNoLongerWaiting`, `TestDirSyncApproveAllSuperAdminOnly`, `TestDirSyncApproveAllLimits` |
 | Agency user limits and the server's account cap are respected (the rest is skipped and listed) | `TestDirSyncRespectsAgencyLimit` |
 | Service, integration, mutual-aid and agency-less users are not synced | `TestDirSyncOutOfScopeUsersSkipped` |
 | The sync re-enables only accounts it disabled itself; an admin's own disable is kept; an admin cannot enable an account the sync disabled | `TestDirSyncDisableEnableAndLocalDisableKept`, `TestDirSyncAgencyAdminCannotEnableSyncDisable` |
@@ -334,8 +348,11 @@ first to manage it here.
 
 The radio callsign TAK Portal holds for the person (`radio_callsign`) is
 shown in its own read-only **Directory callsign** column (and in Edit); a
-change of it is written to the activity log. It is shown only: the callsign a
-phone joins with is not set or checked from it.
+change of it is written to the activity log. The callsign a phone joins with
+is not set or checked from it. In TAK it is a second name of the account's
+units: a person whose ATAK reports under it is not shown twice, and an agency
+can name the relayed dots with it (docs/TAK_POSITIONS.md, "The directory's
+radio callsign").
 
 Only a super admin can change the role of such an account (an agency admin
 gets 403): an account with a dashboard role is out of the sync's reach (it

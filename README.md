@@ -168,12 +168,15 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   at most every 5 s, an unchanged one every 60 s while it is under 5 minutes old, stale after
   150 s; a unit that leaves, is disabled, or a web guest whose event ends is withdrawn at once.
   Only the agency's own units, never one whose own ATAK already reports to that TAK server
-  under the same callsign. TAK groups are chosen per direction: **Send to** (TAK's IN
+  under the same callsign, or, for an account the directory sync manages, under its radio
+  callsign in the directory (unless that callsign names someone else in the agency); **Name
+  units with their directory callsign** names those dots with it. TAK groups are chosen per direction: **Send to** (TAK's IN
   direction) is where everything the connection sends goes, these dots included (TAK has no
   choice per message); **Listen to** (OUT) is what dispatch sees. A connection saved with one
   list keeps it for both.
 - **One console entry per person**: a user signed in to MeshRelay whose ATAK also reports
-  to TAK is listed once. Texts to them go to the MeshRelay app, or as ATAK chat for users of
+  to TAK (under the same callsign, or under the directory's radio callsign as above) is
+  listed once. Texts to them go to the MeshRelay app, or as ATAK chat for users of
   the MeshRelay ATAK plugin.
 - **Self-service phone setup (docs/SELF_ENROLL.md)**: with single sign-on configured and
   `self_enroll` on, a person with a phone account opens `https://<host>/enroll`, signs in
@@ -1289,6 +1292,7 @@ otherwise unaffected.
 - `GET /api/directory-sync`, `PUT /api/directory-sync/settings`, `POST /api/directory-sync/test`,
   `POST /api/directory-sync/run`, `GET /api/directory-sync/skipped`,
   `POST /api/directory-sync/agencies/{id}/approve|link|ignore|restore`,
+  `POST /api/directory-sync/agencies/approve-all` (several waiting agencies, all or none),
   `PUT /api/directory-sync/agencies/{id}/follow-name`, `POST /api/directory-sync/paused/apply|keep`,
   `POST /api/directory-sync/moves/{ext}/approve|refuse` -
   the Authentik directory sync (super admin). Details: `docs/DIRECTORY_SYNC.md`.

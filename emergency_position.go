@@ -88,7 +88,7 @@ func (s *Server) unitPosition(agency, user string) (lat, lon float64, ok bool) {
 	case loc != nil:
 		return loc.Lat, loc.Lon, true
 	}
-	if u := s.takUnitByCallsign(agency, user, time.Now()); u != nil {
+	if u, _ := s.takUnitOfNames(agency, s.takUnitNames(agency, user), time.Now(), true); u != nil {
 		return u.Lat, u.Lon, true
 	}
 	return 0, 0, false
@@ -112,19 +112,19 @@ func (s *Server) agencyTakConns(agency string) []*takConn {
 	return out
 }
 
-// takUnitByCallsign: the most recent fresh (not stale) TAK unit called
-// callsign (any case) on agency's TAK connections, or nil.
-func (s *Server) takUnitByCallsign(agency, callsign string, now time.Time) *TakUnit {
-	u, _ := s.takUnitOf(agency, callsign, now, true)
-	return u
-}
-
-// takUnitOf: the most recent TAK unit called callsign (callsignKey) on
-// agency's TAK connections (fresh ones only when freshOnly), and where it
-// is: source "" = the agency's own connection, "master" = the master.
-func (s *Server) takUnitOf(agency, callsign string, now time.Time, freshOnly bool) (*TakUnit, string) {
-	want := callsignKey(callsign)
-	if want == "" {
+// takUnitOfNames: the most recent TAK unit called any of names
+// (callsignKey; a unit's names are its MeshRelay callsign and its directory
+// callsign: takUnitNames) on agency's TAK connections (fresh ones only when
+// freshOnly), and where it is: source "" = the agency's own connection,
+// "master" = the master.
+func (s *Server) takUnitOfNames(agency string, names []string, now time.Time, freshOnly bool) (*TakUnit, string) {
+	want := map[string]bool{}
+	for _, n := range names {
+		if k := callsignKey(n); k != "" {
+			want[k] = true
+		}
+	}
+	if len(want) == 0 {
 		return nil, ""
 	}
 	var best *TakUnit
@@ -132,7 +132,7 @@ func (s *Server) takUnitOf(agency, callsign string, now time.Time, freshOnly boo
 	for _, tc := range s.agencyTakConns(agency) {
 		tc.mu.Lock()
 		for _, u := range tc.units {
-			if callsignKey(u.Callsign) != want || (freshOnly && !now.Before(u.Stale)) ||
+			if !want[callsignKey(u.Callsign)] || (freshOnly && !now.Before(u.Stale)) ||
 				!validFix(u.Lat, u.Lon) {
 				continue
 			}

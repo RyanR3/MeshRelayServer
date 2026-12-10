@@ -1119,8 +1119,8 @@ func TestDirSyncRoutesSuperAdminOnly(t *testing.T) {
 			t.Errorf("%s %s anonymous: %d", method, path, rec.Code)
 		}
 	})
-	if n != 16 {
-		t.Fatalf("%d directory sync routes, want 16", n)
+	if n != 17 {
+		t.Fatalf("%d directory sync routes, want 17", n)
 	}
 	// An agency admin sees the badge, not the page.
 	approve(t, s, h, pFire, "a1x")

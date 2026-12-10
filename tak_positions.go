@@ -18,7 +18,12 @@ package main
 //
 // TAK users see a dot named with the unit's MeshRelay callsign ("medic",
 // "Sam (Guest)"; on the master "medic (Alpha)", as the master's alerts are
-// named), coloured with the agency's chosen team colour. By default it is not
+// named), coloured with the agency's chosen team colour. With "Name units
+// with their directory callsign" (TakPositions.DirCallsign) a unit with a
+// usable directory callsign (tak_dir_callsign.go) is named with that
+// instead; its uid does not change. Nothing is routed by the dot's name:
+// TAK chat to a relayed dot never reaches MeshRelay (below), and our dots
+// coming back are ignored by their uid prefix and detail. By default it is not
 // a contact: no endpoint, so ATAK neither lists it nor offers chat to it; its
 // remarks say it is relayed by MeshRelay.
 //
@@ -49,8 +54,11 @@ package main
 //     with a valid fix (validFix) no older than takPosFresh;
 //   - not a unit whose own TAK client already reports into that TAK server
 //     under its callsign (a fresh TAK unit of the same callsignKey on the
-//     agency's connections to that server, as takUnitOf finds it): no second
-//     dot. When it appears by itself later, ours is withdrawn;
+//     agency's connections to that server, as takUnitOfNames finds it): no second
+//     dot. When it appears by itself later, ours is withdrawn. A unit of an
+//     account the directory manages is also matched by its directory radio
+//     callsign, when that names nobody else in the agency
+//     (tak_dir_callsign.go has the exact rules);
 //   - a disabled account, a web guest whose event ended or who was taken off,
 //     a unit that left: withdrawn at once (stale-now copy plus t-x-d-d delete,
 //     as markers are withdrawn);
@@ -148,6 +156,10 @@ type TakPositions struct {
 	// Contacts: send the units in contact form (with an endpoint), so ATAK
 	// lists them in its contacts. Off: plain dots, not listed.
 	Contacts bool `json:"contacts,omitempty"`
+	// DirCallsign: name the dot of a unit with a usable directory callsign
+	// (tak_dir_callsign.go) with that callsign instead of its MeshRelay
+	// callsign. The uid stays the same, so TAK renames the dot in place.
+	DirCallsign bool `json:"dir_callsign,omitempty"`
 }
 
 func (p *TakPositions) color() string {
@@ -289,7 +301,11 @@ type takPosUnit struct {
 	agency, user, agencyName string
 	color                    string
 	contact                  bool
-	loc                      UnitLocation
+	// dirName: the unit's usable directory callsign ("" none);
+	// dirLabel: name the dot with it.
+	dirName  string
+	dirLabel bool
+	loc      UnitLocation
 	// aged: the fix is older than takPosFresh: nothing more is sent, but a
 	// dot already out is left to go stale rather than deleted.
 	aged bool
@@ -312,6 +328,7 @@ func (s *Server) takPosCandidates(now time.Time) map[string][]takPosUnit {
 		return nil
 	}
 	out := map[string][]takPosUnit{}
+	needDir := false // a candidate's account is the directory's
 	for key, c := range s.clients {
 		set := on[c.AgencyID]
 		if set == nil || c.Loc == nil || c.Addr == nil || isConsoleAddr(c.Addr) {
@@ -330,13 +347,24 @@ func (s *Server) takPosCandidates(now time.Time) map[string][]takPosUnit {
 			if set.NoApp {
 				continue
 			}
-			if u := s.users[s.authAccounts[c.Addr.String()]]; u != nil && s.userDisabledLocked(u) {
+			u := s.users[s.authAccounts[c.Addr.String()]]
+			if u != nil && s.userDisabledLocked(u) {
 				continue
 			}
+			needDir = needDir || dirManaged(u) || dirManaged(s.users[c.Account])
 		}
 		out[c.AgencyID] = append(out[c.AgencyID], takPosUnit{agency: c.AgencyID, user: c.Username,
 			agencyName: nonEmpty(s.agencies[c.AgencyID].Name, c.AgencyID), color: set.color(), contact: set.Contacts, loc: *c.Loc,
 			aged: now.Sub(c.Loc.At) > takPosFresh})
+	}
+	if needDir {
+		names := s.takDirNamesLocked(func(a string) bool { return on[a] != nil })
+		for agency, units := range out {
+			for i := range units {
+				units[i].dirName = names.of(agency, units[i].user)
+				units[i].dirLabel = on[agency].DirCallsign && units[i].dirName != ""
+			}
+		}
 	}
 	return out
 }
@@ -355,7 +383,7 @@ func (s *Server) takPosRoute(agency string) map[string]*takConn {
 }
 
 // takSelfReported: callsign keys of the fresh TAK units an agency's consoles
-// see (agencyTakConns, as takUnitOf) on the TAK server target goes to.
+// see (agencyTakConns, as takUnitOfNames) on the TAK server target goes to.
 func (s *Server) takSelfReported(agency string, target *takConn, now time.Time) map[string]bool {
 	seen := map[string]bool{}
 	for _, tc := range s.agencyTakConns(agency) {
@@ -402,12 +430,15 @@ func (p *takPosRelay) pass() {
 			conns[target] = tc
 			self := s.takSelfReported(agency, tc, now)
 			for _, u := range cands[agency] {
-				if self[callsignKey(u.user)] {
+				if self[callsignKey(u.user)] || (u.dirName != "" && self[callsignKey(u.dirName)]) {
 					continue // its own TAK client is there: no second dot
 				}
 				label := u.user
+				if u.dirLabel {
+					label = u.dirName
+				}
 				if target == takMasterTarget {
-					label = u.user + " (" + u.agencyName + ")"
+					label += " (" + u.agencyName + ")"
 				}
 				if want[target] == nil {
 					want[target] = map[string]wantUnit{}
@@ -670,7 +701,7 @@ func (s *Server) takPositionsStatus(agency string) map[string]interface{} {
 	units, lastAt, events := s.takPositions().status(agency)
 	out := map[string]interface{}{
 		"enabled": set.Enabled, "include_guests": !set.NoGuests, "include_app": !set.NoApp,
-		"color": (&set).color(), "colors": takTeamColors, "contacts": set.Contacts,
+		"color": (&set).color(), "colors": takTeamColors, "contacts": set.Contacts, "directory_callsign": set.DirCallsign,
 		"units": units, "events": events, "last_sent": "",
 	}
 	if !lastAt.IsZero() {
@@ -693,7 +724,8 @@ func (s *Server) takPositionsStatus(agency string) map[string]interface{} {
 // that agency's admin, or a super admin for any agency. Fields left out keep
 // their value.
 //
-//	PUT {"enabled": true, "include_guests": true, "include_app": true, "color": "Cyan", "contacts": false}
+//	PUT {"enabled": true, "include_guests": true, "include_app": true, "color": "Cyan", "contacts": false,
+//	     "directory_callsign": false}
 //	PUT {"agency_id": "alpha", "enabled": false}   (super admin)
 func (s *Server) handleUpdateTakPositions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -705,6 +737,7 @@ func (s *Server) handleUpdateTakPositions(w http.ResponseWriter, r *http.Request
 		IncludeApp    *bool   `json:"include_app"`
 		Color         *string `json:"color"`
 		Contacts      *bool   `json:"contacts"`
+		DirCallsign   *bool   `json:"directory_callsign"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
@@ -732,7 +765,7 @@ func (s *Server) handleUpdateTakPositions(w http.ResponseWriter, r *http.Request
 	if a.TakPositions != nil {
 		next = *a.TakPositions
 	}
-	was := next.Enabled
+	was, wasDir := next.Enabled, next.DirCallsign
 	if req.Enabled != nil {
 		next.Enabled = *req.Enabled
 	}
@@ -747,6 +780,9 @@ func (s *Server) handleUpdateTakPositions(w http.ResponseWriter, r *http.Request
 	}
 	if req.Contacts != nil {
 		next.Contacts = *req.Contacts
+	}
+	if req.DirCallsign != nil {
+		next.DirCallsign = *req.DirCallsign
 	}
 	a.TakPositions = &next
 	if next == (TakPositions{}) {
@@ -767,6 +803,11 @@ func (s *Server) handleUpdateTakPositions(w http.ResponseWriter, r *http.Request
 		state := map[bool]string{true: "on", false: "off"}[next.Enabled]
 		log.Printf("TAK positions: agency %q switched %s (by %q)", agencyID, state, nonEmpty(who, "admin"))
 		s.activityLog.Add("tak_positions", who, "Send MeshRelay positions to TAK switched "+state, agencyID)
+	}
+	if wasDir != next.DirCallsign {
+		state := map[bool]string{true: "on", false: "off"}[next.DirCallsign]
+		log.Printf("TAK positions: agency %q naming with the directory callsign switched %s (by %q)", agencyID, state, nonEmpty(who, "admin"))
+		s.activityLog.Add("tak_positions", who, "Name MeshRelay positions in TAK with the directory callsign switched "+state, agencyID)
 	}
 	json.NewEncoder(w).Encode(s.takStatusJSON(agencyID))
 }

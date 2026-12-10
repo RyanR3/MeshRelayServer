@@ -372,6 +372,7 @@ function renderTakPositions(p) {
     document.getElementById('tak-pos-guests').checked = p.include_guests !== false;
     document.getElementById('tak-pos-app').checked = p.include_app !== false;
     document.getElementById('tak-pos-contacts').checked = !!p.contacts;
+    document.getElementById('tak-pos-dircs').checked = !!p.directory_callsign;
     const sel = document.getElementById('tak-pos-color');
     sel.innerHTML = (p.colors || []).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
     sel.value = p.color || 'Cyan';
@@ -397,6 +398,7 @@ function saveTakPositions() {
         include_app: document.getElementById('tak-pos-app').checked,
         color: document.getElementById('tak-pos-color').value,
         contacts: document.getElementById('tak-pos-contacts').checked,
+        directory_callsign: document.getElementById('tak-pos-dircs').checked,
     };
     const agency = takAgencyId();
     if (agency) body.agency_id = agency;

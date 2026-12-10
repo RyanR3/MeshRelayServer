@@ -3167,13 +3167,17 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 			withTak = append(withTak, known{clients[len(clients)-1], client.AgencyID, client.Username, kind, client.Loc})
 		}
 	}
+	var dirNames takDirNames // a unit's directory callsign is a second name (tak_dir_callsign.go)
+	if len(withTak) > 0 {
+		dirNames = s.takDirNamesLocked(func(a string) bool { return agencyFilter == "" || a == agencyFilter })
+	}
 	s.mu.RUnlock()
 
 	// One entry per person: the TAK unit of the same callsign is not listed
 	// (takUnitsFor); its uid and, when fresher, its position go here.
 	now := time.Now()
 	for _, k := range withTak {
-		u, source := s.takUnitOf(k.agency, k.user, now, false)
+		u, source := s.takUnitOfNames(k.agency, dirNames.names(k.agency, k.user), now, false)
 		if u == nil {
 			continue
 		}

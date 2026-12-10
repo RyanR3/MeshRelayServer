@@ -14,6 +14,8 @@ package main
 //	POST /api/directory-sync/run                        a pass now ("Sync now")
 //	GET  /api/directory-sync/skipped?page=N&kind=K      users the last pass did not sync, and why
 //	POST /api/directory-sync/agencies/{id}/approve      {id, name, max_users}: a new MeshRelay agency for it
+//	POST /api/directory-sync/agencies/approve-all       {agencies: [{directory_id, id, name, max_users}]}: several
+//	                                                     waiting agencies at once, all or none (handleDirSyncApproveAll)
 //	POST /api/directory-sync/agencies/{id}/link         {agency}: link it to an existing MeshRelay agency
 //	POST /api/directory-sync/agencies/{id}/ignore       never sync it (remembered)
 //	POST /api/directory-sync/agencies/{id}/restore      back to pending
@@ -59,6 +61,7 @@ func (s *Server) registerDirectorySyncRoutes(api *mux.Router) {
 	api.HandleFunc("/directory-sync/test", su(s.handleDirSyncTest)).Methods("POST")
 	api.HandleFunc("/directory-sync/run", su(s.handleDirSyncRun)).Methods("POST")
 	api.HandleFunc("/directory-sync/skipped", su(s.handleDirSyncSkipped)).Methods("GET")
+	api.HandleFunc("/directory-sync/agencies/approve-all", su(s.handleDirSyncApproveAll)).Methods("POST")
 	api.HandleFunc("/directory-sync/agencies/{id}/approve", su(s.handleDirSyncApprove)).Methods("POST")
 	api.HandleFunc("/directory-sync/agencies/{id}/link", su(s.handleDirSyncLink)).Methods("POST")
 	api.HandleFunc("/directory-sync/agencies/{id}/ignore", su(s.handleDirSyncAgencyState("ignored"))).Methods("POST")
@@ -150,8 +153,10 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 			synced++
 		}
 	}
+	inUse := make(map[string]bool, len(s.agencies)) // agency IDs, lower case
 	linkedName := map[string]string{}
 	for _, a := range s.agencies {
+		inUse[strings.ToLower(a.ID)] = true
 		if a.ExternalSource == dirSyncAgencySource {
 			linkedName[a.ExternalID] = a.ID
 		}
@@ -167,6 +172,11 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 	type agencyOut struct {
 		*dirAgencyRec
 		MeshRelayAgency string `json:"meshrelay_agency,omitempty"`
+		// ProposedID: for an agency that waits, an ID for it as
+		// proposeAgencyID makes one, also distinct from the IDs proposed
+		// for the waiting agencies listed before it (the Approve all
+		// window starts from these).
+		ProposedID string `json:"proposed_id,omitempty"`
 	}
 	dirAgencies := make([]agencyOut, 0, len(d.state.Agencies))
 	for id, a := range d.state.Agencies {
@@ -178,6 +188,14 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		return strings.ToLower(dirAgencies[i].Name) < strings.ToLower(dirAgencies[j].Name)
 	})
+	for i := range dirAgencies {
+		if dirAgencies[i].State != "pending" {
+			continue
+		}
+		id := proposeAgencyIDIn(*dirAgencies[i].dirAgencyRec, func(id string) bool { return inUse[strings.ToLower(id)] })
+		inUse[strings.ToLower(id)] = true
+		dirAgencies[i].ProposedID = id
+	}
 	moves := make([]*dirPendingMove, 0, len(d.state.Moves))
 	for _, m := range d.state.Moves {
 		moves = append(moves, m)
@@ -602,6 +620,12 @@ var dirAgencySlugRe = regexp.MustCompile(`[^a-z0-9_.-]+`)
 // proposeAgencyID: a MeshRelay agency ID for a directory agency (its
 // TAK Portal token, else abbreviation, else name), not yet in use.
 func (s *Server) proposeAgencyID(a dirAgencyRec) string {
+	return proposeAgencyIDIn(a, s.LookupAgencyIDTaken)
+}
+
+// proposeAgencyIDIn is proposeAgencyID with taken deciding what is in use
+// (any letter case). taken must not need d.mu when the caller holds it.
+func proposeAgencyIDIn(a dirAgencyRec, taken func(id string) bool) string {
 	base := ""
 	for _, c := range []string{a.Token, a.Abbr, a.Name} {
 		c = strings.Trim(dirAgencySlugRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(c)), "-"), "-._")
@@ -619,25 +643,87 @@ func (s *Server) proposeAgencyID(a dirAgencyRec) string {
 	if len(base) > 56 {
 		base = base[:56]
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	id := base
-	for i := 2; s.agencies[id] != nil || findKeyFold(s.agencies, id) != ""; i++ {
+	for i := 2; taken(id); i++ {
 		id = fmt.Sprintf("%s-%d", base, i)
 	}
 	return id
 }
 
+// dirApproval is a checked approval: a new MeshRelay agency for a
+// directory agency.
+type dirApproval struct {
+	rec      dirAgencyRec
+	ID       string
+	Name     string
+	MaxUsers int
+}
+
+// dirApprovalMaxUsers: room for everyone the directory lists, and some to
+// spare.
+func dirApprovalMaxUsers(users int) int { return max(100, (users+users/5+49)/50*50) }
+
+// checkDirApproval holds the rules of an approval, for Approve and Approve
+// all alike. An empty id is proposed (proposeAgencyIDIn), an empty name is
+// the directory's, a max users of 0 or less is dirApprovalMaxUsers. The ID
+// must be a valid agency ID and not taken (any letter case), the name a
+// valid display name, and the directory agency not linked already. On a
+// refusal it returns the HTTP status and the reason.
+func checkDirApproval(a dirAgencyRec, id, name string, maxUsers int, taken func(id string) bool) (dirApproval, int, error) {
+	if a.State == "linked" {
+		return dirApproval{}, http.StatusConflict, errors.New("this agency is linked already")
+	}
+	if id = strings.TrimSpace(id); id == "" {
+		id = proposeAgencyIDIn(a, taken)
+	}
+	if err := validateAgencyID(id); err != nil {
+		return dirApproval{}, http.StatusBadRequest, err
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		if name = a.Name; name == "" {
+			name = id
+		}
+	}
+	if err := validateDisplayName("agency name", name); err != nil {
+		return dirApproval{}, http.StatusBadRequest, err
+	}
+	if maxUsers <= 0 {
+		maxUsers = dirApprovalMaxUsers(a.Users)
+	}
+	if taken(id) {
+		return dirApproval{}, http.StatusConflict, fmt.Errorf("a MeshRelay agency %s exists already: link to it instead, or choose another ID", id)
+	}
+	return dirApproval{rec: a, ID: id, Name: name, MaxUsers: maxUsers}, 0, nil
+}
+
+// applyDirApproval creates the agency of a checked approval, links it to
+// the directory agency, records the decision and logs it. It does not ask
+// for a pass. Caller holds s.dsync.approveMu.
+func (s *Server) applyDirApproval(r *http.Request, ap dirApproval, by string) (int, string) {
+	a := ap.rec
+	code, msg := s.dirSyncCall(r.Context(), s.handleCreateAgency, http.MethodPost, "/api/agencies", nil, nil,
+		map[string]interface{}{"id": ap.ID, "name": ap.Name, "max_users": ap.MaxUsers}, "")
+	if code != http.StatusOK {
+		return code, msg
+	}
+	if err := s.SetAgencyExternalID(ap.ID, dirSyncAgencySource, a.AgencyID, by); err != nil {
+		return http.StatusConflict, "agency " + ap.ID + " was created but could not be linked: " + err.Error()
+	}
+	now := s.dsync.clock().Format(time.RFC3339)
+	err := s.dirSyncUpdateAgency(a.AgencyID, func(x *dirAgencyRec) {
+		x.State, x.FollowName, x.DecidedBy, x.DecidedAt = "linked", true, by, now
+	})
+	log.Printf("Directory sync: agency %q (%q) approved by %q as new agency %s", a.Name, a.AgencyID, by, ap.ID)
+	s.activityLog.Add("agency_created", by, fmt.Sprintf("Agency %s (%s) created for the directory's agency %q by %s; max users %d",
+		ap.ID, ap.Name, a.Name, by, ap.MaxUsers), ap.ID)
+	if err != nil {
+		return http.StatusInternalServerError, "linked, but the sync's state could not be saved: " + err.Error()
+	}
+	return http.StatusOK, ""
+}
+
 func (s *Server) handleDirSyncApprove(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	a, ok := s.dirAgencyFor(w, r)
-	if !ok {
-		return
-	}
-	if a.State == "linked" {
-		writeJSONError(w, http.StatusConflict, "this agency is linked already")
-		return
-	}
 	var req struct {
 		ID       string `json:"id"`
 		Name     string `json:"name"`
@@ -647,47 +733,182 @@ func (s *Server) handleDirSyncApprove(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if req.ID = strings.TrimSpace(req.ID); req.ID == "" {
-		req.ID = s.proposeAgencyID(a)
-	}
-	if req.Name = strings.TrimSpace(req.Name); req.Name == "" {
-		req.Name = a.Name
-		if req.Name == "" {
-			req.Name = req.ID
-		}
-	}
-	if req.MaxUsers <= 0 {
-		// Room for everyone the directory lists, and some to spare.
-		req.MaxUsers = max(100, (a.Users+a.Users/5+49)/50*50)
-	}
-	if s.LookupAgencyIDTaken(req.ID) {
-		writeJSONError(w, http.StatusConflict, "a MeshRelay agency "+req.ID+" exists already: link to it instead, or choose another ID")
+	s.dsync.approveMu.Lock()
+	defer s.dsync.approveMu.Unlock()
+	a, ok := s.dirAgencyFor(w, r)
+	if !ok {
 		return
 	}
-	code, msg := s.dirSyncCall(r.Context(), s.handleCreateAgency, http.MethodPost, "/api/agencies", nil, nil,
-		map[string]interface{}{"id": req.ID, "name": req.Name, "max_users": req.MaxUsers}, "")
-	if code != http.StatusOK {
+	ap, code, err := checkDirApproval(a, req.ID, req.Name, req.MaxUsers, s.LookupAgencyIDTaken)
+	if err != nil {
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	if code, msg := s.applyDirApproval(r, ap, dirSessionName(r, s)); code != http.StatusOK {
 		writeJSONError(w, code, msg)
 		return
 	}
-	by := dirSessionName(r, s)
-	if err := s.SetAgencyExternalID(req.ID, dirSyncAgencySource, a.AgencyID, by); err != nil {
-		writeJSONError(w, http.StatusConflict, "agency "+req.ID+" was created but could not be linked: "+err.Error())
-		return
-	}
-	now := s.dsync.clock().Format(time.RFC3339)
-	err := s.dirSyncUpdateAgency(a.AgencyID, func(x *dirAgencyRec) {
-		x.State, x.FollowName, x.DecidedBy, x.DecidedAt = "linked", true, by, now
-	})
-	log.Printf("Directory sync: agency %q (%q) approved by %q as new agency %s", a.Name, a.AgencyID, by, req.ID)
-	s.activityLog.Add("agency_created", by, fmt.Sprintf("Agency %s (%s) created for the directory's agency %q by %s; max users %d",
-		req.ID, req.Name, a.Name, by, req.MaxUsers), req.ID)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "linked, but the sync's state could not be saved: "+err.Error())
-		return
-	}
 	s.kickDirectorySync()
-	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "agency": req.ID, "max_users": req.MaxUsers})
+	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "agency": ap.ID, "max_users": ap.MaxUsers})
+}
+
+// dirApproveAllMax caps one Approve all: no more agencies can wait for a
+// decision (dirSyncMaxPendingAgencies), so a longer list is refused.
+const dirApproveAllMax = dirSyncMaxPendingAgencies
+
+// handleDirSyncApproveAll approves several waiting agencies at once:
+//
+//	{"agencies": [{"directory_id", "id", "name", "max_users"}, ...]}
+//
+// Every item is checked first with the rules of a single approval
+// (checkDirApproval), and must also still wait for a decision ("pending":
+// not linked or ignored meanwhile), appear once, and have an ID no other
+// item has (any letter case). An empty ID is proposed as for a single
+// approval, never one the list gives another item. If any item is refused,
+// nothing is changed and the answer lists each refusal by its index and
+// directory_id. Then the agencies are created in the list's order, each
+// logged like a single approval, followed by one summary entry and one
+// request for a pass. A failure while creating (a save error, or the same
+// ID created on the Agencies page in between) stops at that item: the
+// answer says which ones were approved before it.
+func (s *Server) handleDirSyncApproveAll(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	type item struct {
+		DirectoryID string `json:"directory_id"`
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		MaxUsers    int    `json:"max_users"`
+	}
+	var req struct {
+		Agencies []item `json:"agencies"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if len(req.Agencies) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "agencies (the list to approve) is required")
+		return
+	}
+	if len(req.Agencies) > dirApproveAllMax {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("at most %d agencies can be approved at once", dirApproveAllMax))
+		return
+	}
+	s.dsync.approveMu.Lock()
+	defer s.dsync.approveMu.Unlock()
+
+	// The agencies in use, then the directory's records: s.mu is never
+	// taken while d.mu is held.
+	s.mu.RLock()
+	existing := make(map[string]bool, len(s.agencies))
+	for id := range s.agencies {
+		existing[strings.ToLower(id)] = true
+	}
+	s.mu.RUnlock()
+	recs := make([]*dirAgencyRec, len(req.Agencies))
+	d := &s.dsync
+	d.mu.Lock()
+	if err := s.dirSyncLoadLocked(); err != nil {
+		d.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	for i, it := range req.Agencies {
+		if a := d.state.Agencies[it.DirectoryID]; a != nil {
+			c := *a
+			recs[i] = &c
+		}
+	}
+	d.mu.Unlock()
+
+	type refusal struct {
+		Index       int    `json:"index"`
+		DirectoryID string `json:"directory_id"`
+		Error       string `json:"error"`
+	}
+	var refused []refusal
+	refuse := func(i int, msg string) {
+		refused = append(refused, refusal{Index: i, DirectoryID: req.Agencies[i].DirectoryID, Error: msg})
+	}
+	// IDs the list gives (any letter case), and how often.
+	given := map[string]int{}
+	for _, it := range req.Agencies {
+		if id := strings.ToLower(strings.TrimSpace(it.ID)); id != "" {
+			given[id]++
+		}
+	}
+	seen := map[string]bool{}
+	claimed := map[string]bool{} // IDs proposed for earlier items
+	aps := make([]dirApproval, 0, len(req.Agencies))
+	for i, it := range req.Agencies {
+		a := recs[i]
+		switch {
+		case a == nil:
+			refuse(i, "no such agency from the directory")
+			continue
+		case seen[it.DirectoryID]:
+			refuse(i, "this agency is in the list more than once")
+			continue
+		case a.State != "pending":
+			refuse(i, "this agency no longer waits for a decision (it is "+a.State+" now)")
+			continue
+		}
+		seen[it.DirectoryID] = true
+		own := strings.ToLower(strings.TrimSpace(it.ID))
+		if own != "" && given[own] > 1 {
+			refuse(i, "agency ID "+strings.TrimSpace(it.ID)+" is given to more than one agency in this list")
+			continue
+		}
+		taken := func(id string) bool {
+			l := strings.ToLower(id)
+			return existing[l] || claimed[l] || (l != own && given[l] > 0)
+		}
+		ap, _, err := checkDirApproval(*a, it.ID, it.Name, it.MaxUsers, taken)
+		if err != nil {
+			refuse(i, err.Error())
+			continue
+		}
+		claimed[strings.ToLower(ap.ID)] = true
+		aps = append(aps, ap)
+	}
+	if len(refused) > 0 {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": fmt.Sprintf("%d of %d agencies cannot be approved; nothing was changed", len(refused), len(req.Agencies)),
+			"items": refused,
+		})
+		return
+	}
+
+	by := dirSessionName(r, s)
+	type done struct {
+		DirectoryID string `json:"directory_id"`
+		Agency      string `json:"agency"`
+		MaxUsers    int    `json:"max_users"`
+	}
+	approved := make([]done, 0, len(aps))
+	for i, ap := range aps {
+		if code, msg := s.applyDirApproval(r, ap, by); code != http.StatusOK {
+			if len(approved) > 0 {
+				log.Printf("Directory sync: Approve all by %q stopped after %d of %d agencies: %q", by, len(approved), len(aps), msg)
+				s.activityLog.Add("directory_sync_agency", by, fmt.Sprintf("Approve all: %d of %d agencies from the directory approved by %s, then stopped: %s",
+					len(approved), len(aps), by, msg), "")
+				s.kickDirectorySync()
+			}
+			w.WriteHeader(code)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":    fmt.Sprintf("stopped at %q after %d of %d agencies were approved: %s", ap.rec.Name, len(approved), len(aps), msg),
+				"items":    []refusal{{Index: i, DirectoryID: ap.rec.AgencyID, Error: msg}},
+				"approved": approved,
+			})
+			return
+		}
+		approved = append(approved, done{DirectoryID: ap.rec.AgencyID, Agency: ap.ID, MaxUsers: ap.MaxUsers})
+	}
+	log.Printf("Directory sync: Approve all: %d agencies approved by %q", len(approved), by)
+	s.activityLog.Add("directory_sync_agency", by, fmt.Sprintf("Approve all: %d agencies from the directory approved by %s", len(approved), by), "")
+	s.kickDirectorySync()
+	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "approved": approved})
 }
 
 // LookupAgencyIDTaken: an agency of that ID exists (any letter case).

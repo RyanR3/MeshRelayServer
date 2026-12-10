@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=35">
+    <link rel="stylesheet" href="style.css?v=36">
     <script src="vendor/qrcodejs/qrcode.min.js"></script>
     <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
@@ -1181,7 +1181,8 @@
                                     location, web guests) appear to TAK users as position dots named with their MeshRelay callsign:
                                     through this agency's TAK connection and, when this agency shares with it, the master TAK server.
                                     They go to the connection's "Send to" groups below. A unit whose own ATAK already reports to that
-                                    TAK server under the same callsign is not shown twice. Units of other agencies are never sent.
+                                    TAK server under the same callsign, or under its radio callsign in the directory (directory sync),
+                                    is not shown twice. Units of other agencies are never sent.
                                 </div>
                                 <div class="settings-description" id="tak-pos-state">Off</div>
                             </div>
@@ -1198,6 +1199,11 @@
                         <div class="tak-pos-options tak-pos-contacts">
                             <label><input type="checkbox" id="tak-pos-contacts" onchange="saveTakPositions()"> List these units in TAK contacts</label>
                             <div class="settings-description">TAK users will see these units in their contact list but cannot message them from TAK.</div>
+                        </div>
+                        <div class="tak-pos-options tak-pos-contacts">
+                            <label><input type="checkbox" id="tak-pos-dircs" onchange="saveTakPositions()"> Name units with their directory callsign</label>
+                            <div class="settings-description">For accounts the directory sync manages that have a radio callsign there (the Users page's
+                                Directory callsign): the dot carries that callsign instead of the MeshRelay callsign. Others keep their MeshRelay callsign.</div>
                         </div>
                     </div>
                     <div id="tak-groups-section" style="display:none; margin-top:18px; border-top:1px solid #1E2733; padding-top:14px;">
@@ -1888,9 +1894,29 @@
         </div>
     </div>
 
-    <script src="app.js?v=78"></script>
+    <!-- Directory sync: Approve all (directory_sync.js fills the list) -->
+    <div id="dsyncApproveAllModal" class="modal">
+        <div class="modal-content dsync-approve-all">
+            <h2>Approve all waiting agencies</h2>
+            <p class="modal-hint">A new MeshRelay agency is created for every ticked agency, with the Agency ID shown (letters, digits, - _ .).
+                Untick an agency to leave it waiting. Their users are created on the next pass. If any row cannot be approved, nothing is created.</p>
+            <div id="dsync-approve-all-msg" class="status-message" style="display: none;"></div>
+            <div class="dsync-approve-all-body">
+                <table class="data-table">
+                    <thead><tr><th></th><th>Directory agency</th><th>Users</th><th>Agency ID</th></tr></thead>
+                    <tbody id="dsync-approve-all-rows"></tbody>
+                </table>
+            </div>
+            <div class="modal-actions">
+                <button class="btn-primary" id="dsync-approve-all-ok">Approve</button>
+                <button class="btn-secondary" onclick="closeModal('dsyncApproveAllModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js?v=79"></script>
     <script src="notices.js?v=5"></script>
-    <script src="directory_sync.js?v=6"></script>
+    <script src="directory_sync.js?v=7"></script>
     <script src="enroll-settings.js?v=3"></script>
 </body>
 </html>

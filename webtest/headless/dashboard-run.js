@@ -109,7 +109,7 @@
     // Send MeshRelay positions to TAK: off at first, options locked; switched
     // on, the PUT carries the agency and the choices, the counters show.
     ok(!$('tak-pos-enabled').checked && $('tak-pos-state').textContent === 'Off' && $('tak-pos-guests').checked && $('tak-pos-app').checked
-       && $('tak-pos-guests').disabled && $('tak-pos-color').value === 'Cyan' && !$('tak-pos-contacts').checked && $('tak-pos-contacts').disabled,
+       && $('tak-pos-guests').disabled && $('tak-pos-color').value === 'Cyan' && !$('tak-pos-contacts').checked && $('tak-pos-contacts').disabled && $('tak-pos-dircs').disabled,
        'positions off: ' + $('tak-pos-state').textContent);
     $('tak-pos-enabled').checked = true; saveTakPositions(); await wait(200);
     ok(window.__takPosBody && window.__takPosBody.enabled === true && window.__takPosBody.agency_id === 'fire'
@@ -123,6 +123,11 @@
        && /cannot message them from TAK/.test(document.querySelector('.tak-pos-contacts').textContent), 'contacts tick off');
     $('tak-pos-contacts').checked = true; saveTakPositions(); await wait(200);
     ok(window.__takPosBody.contacts === true && window.__takPosBody.color === 'Green' && $('tak-pos-contacts').checked, 'contacts PUT: ' + JSON.stringify(window.__takPosBody));
+    // Name with the directory callsign: off by default, sent with the rest.
+    ok(window.__takPosBody.directory_callsign === false && !$('tak-pos-dircs').checked && !$('tak-pos-dircs').disabled, 'directory callsign tick off');
+    $('tak-pos-dircs').checked = true; saveTakPositions(); await wait(200);
+    ok(window.__takPosBody.directory_callsign === true && window.__takPosBody.contacts === true && $('tak-pos-dircs').checked,
+       'directory callsign PUT: ' + JSON.stringify(window.__takPosBody));
     // Groups per direction: send to / listen to, names escaped.
     loadTakGroups(); await wait(200);
     const tgRows = [...document.querySelectorAll('#tak-groups-list .tak-group-row')];
@@ -1031,6 +1036,33 @@
     ok(/"password":"bothapp"/.test(window.__qrTexts[2] || '') && $('guestQRAppDetails').style.display !== 'none', 'both: App QR button: ' + window.__qrTexts[2]);
     closeModal('guestEventQRModal');
     window.QRCode = RealQR;
+
+    // Directory sync: Approve all lists every waiting agency (names as
+    // text, never HTML), with editable proposed IDs and a tick per row; a
+    // refusal is shown on its row and the window stays open.
+    navigateTo('directory-sync'); await wait(400);
+    const aaBtn = $('dsync-approve-all-btn');
+    ok(aaBtn && /Approve all \(3\)/.test(aaBtn.textContent), 'directory sync: Approve all shown for 3 waiting: ' + (aaBtn && aaBtn.textContent));
+    aaBtn.click(); await wait(100);
+    const aaRows = [...$('dsync-approve-all-rows').querySelectorAll('tr')];
+    ok($('dsyncApproveAllModal').classList.contains('active') && aaRows.length === 3, 'approve all: window open with 3 rows: ' + aaRows.length);
+    ok(aaRows[0].textContent.includes('County <b>Fire</b>') && aaRows[1].textContent.includes('<img src=x') && !$('dsyncApproveAllModal').querySelector('img, b')
+       && !window.__xssDir, 'approve all: directory names shown as text, escaped');
+    ok(aaRows[0].textContent.includes('12') && aaRows.map(r => r.querySelector('input[type=text]').value).join(',') === 'county-fire,img-src-x,rescue',
+       'approve all: user counts and proposed IDs: ' + aaRows.map(r => r.querySelector('input[type=text]').value).join(','));
+    aaRows[1].querySelector('input[type=checkbox]').click();
+    aaRows[2].querySelector('input[type=text]').value = ' rescue ';
+    $('dsync-approve-all-ok').click(); await wait(200);
+    ok(JSON.stringify(window.__approveAll[0]) === '{"agencies":[{"directory_id":"dir-1","id":"county-fire"},{"directory_id":"dir-3","id":"rescue"}]}',
+       'approve all: unticked row left out, IDs trimmed: ' + JSON.stringify(window.__approveAll[0]));
+    const rowErr = aaRows[2].querySelector('.dsync-row-error');
+    ok($('dsyncApproveAllModal').classList.contains('active') && !rowErr.hidden && rowErr.textContent.includes('<i>rescue</i>') && !rowErr.querySelector('i')
+       && aaRows[0].querySelector('.dsync-row-error').hidden && /nothing was changed/.test($('dsync-approve-all-msg').textContent),
+       'approve all: refusal shown on its row (as text), window stays open');
+    aaRows[2].querySelector('input[type=text]').value = 'rescue-2';
+    $('dsync-approve-all-ok').click(); await wait(300);
+    ok(!$('dsyncApproveAllModal').classList.contains('active') && /2 agencies created/.test($('dsync-status-msg').textContent)
+       && JSON.parse(JSON.stringify(window.__approveAll[1])).agencies[1].id === 'rescue-2', 'approve all: confirmed, window closed: ' + $('dsync-status-msg').textContent);
 
     // The create window at this (laptop) size.
     await guestWindowSize('laptop');
