@@ -28,9 +28,12 @@ package main
 //	    one chunk of the .mrr file ([u32 ms][u16 len][Opus] frames); total 0 =
 //	    not found / not allowed. The phone asks again for chunks it missed.
 //
-// History is newest first, sent in packets of ~1 KB. Only the phone's own
-// agency's recordings on that channel are visible — the same people who
-// heard the traffic. Older phones never ask.
+// History is newest first, sent in packets of ~1 KB. A phone sees its own
+// agency's recordings on that channel and, on an LMR bridge's channel, those
+// of every agency the bridge serves (the radio's traffic is recorded under
+// the bridge's owner), from when the bridge began to reach the phone's agency
+// (lmr_history.go): the same people who heard the traffic. Ad-hoc group
+// recordings stay members only. Older phones never ask.
 
 import (
 	"bytes"
@@ -157,11 +160,19 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 	c, _ := s.findClientByAddr(addr)
 	var agency, user, account string
 	enabled, recording := false, false
+	var bridge lmrHistory // the bridge rule's snapshot (lmr_history.go)
 	if c != nil {
 		agency, user, account = c.AgencyID, c.Username, c.Account
 		if a := s.agencies[agency]; a != nil {
 			enabled = a.Transcribe && !a.NoRecording
 			recording = !a.NoRecording && s.recorder != nil
+		}
+		// A bridge channel: the radio's traffic is recorded (and
+		// transcribed) as the bridge's owner sets it (lmr_history.go).
+		bridge = s.lmrHistoryLocked(agency, int(req.Channel))
+		if v := bridge[int(req.Channel)]; v != nil && v.ownerRecords {
+			enabled = enabled || v.ownerTranscribes
+			recording = recording || s.recorder != nil
 		}
 	}
 	s.mu.RUnlock()
@@ -196,12 +207,13 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 		limit = trPhoneMaxLimit
 	}
 	var entries []phoneTranscript
-	// Only this agency's own recordings, and none older than the agency
-	// (an agency deleted and created again under the same id inherits
-	// nothing). On a shared channel only those made on the channel now on
-	// the number: a recording without a channel id (made before ids were
-	// kept) is never shown there, as it cannot be told apart from an
-	// earlier channel that had the number.
+	// This agency's own recordings, and none older than the agency (an
+	// agency deleted and created again under the same id inherits nothing).
+	// On a shared channel only those made on the channel now on the number:
+	// a recording without a channel id (made before ids were kept) is never
+	// shown there, as it cannot be told apart from an earlier channel that
+	// had the number. On an LMR bridge's channel also those of the other
+	// agencies the bridge serves, by the bridge rule (lmr_history.go).
 	s.mu.RLock()
 	created := s.agencyCreatedMsLocked(agency)
 	dirID := ""
@@ -210,7 +222,10 @@ func (s *Server) handleTranscriptRequest(req *TranscriptRequest, addr *net.UDPAd
 	}
 	s.mu.RUnlock()
 	allow := func(info *RecordingInfo) bool {
-		if info.Agency != agency || info.Start < created {
+		if info.Agency != agency {
+			return bridge.allows(info)
+		}
+		if info.Start < created {
 			return false
 		}
 		if !s.adhocRecordingVisible(info, agency, user, account) {
@@ -262,14 +277,22 @@ func (s *Server) sendTranscriptPacket(p []byte, addr *net.UDPAddr) {
 	s.sendPacket(p, addr)
 }
 
-// pushTranscriptToPhones sends one entry to the phones watching that channel.
+// pushTranscriptToPhones sends one entry to the phones watching that channel:
+// of the recording's agency, and on an LMR bridge's channel of every other
+// agency that may see it now (lmr_history.go).
 func (s *Server) pushTranscriptToPhones(info RecordingInfo, state byte, text string) {
 	now := time.Now()
 	var addrs []*net.UDPAddr
+	var others []trSub // other agencies' phones on a bridge channel
+	bridgeCh := lmrSharedRecording(&info)
 	trSubsMu.Lock()
 	for k, sub := range trSubs {
 		if now.After(sub.until) {
 			delete(trSubs, k)
+			continue
+		}
+		if bridgeCh && sub.agency != info.Agency && sub.channel == int32(info.Channel) {
+			others = append(others, sub)
 			continue
 		}
 		if sub.agency == info.Agency && sub.channel == int32(info.Channel) {
@@ -283,6 +306,23 @@ func (s *Server) pushTranscriptToPhones(info RecordingInfo, state byte, text str
 		}
 	}
 	trSubsMu.Unlock()
+	if len(others) > 0 {
+		// Checked now, not when the phone subscribed: an agency taken off
+		// the bridge stops getting its traffic at once.
+		s.mu.RLock()
+		views := map[string]lmrHistory{}
+		for _, sub := range others {
+			h, ok := views[sub.agency]
+			if !ok {
+				h = s.lmrHistoryLocked(sub.agency, info.Channel)
+				views[sub.agency] = h
+			}
+			if h.allows(&info) {
+				addrs = append(addrs, sub.addr)
+			}
+		}
+		s.mu.RUnlock()
+	}
 	if len(addrs) == 0 {
 		return
 	}
@@ -330,7 +370,8 @@ func recordingAudioChunk(id string, seq, total int, data []byte) []byte {
 }
 
 // handleRecordingAudioRequest sends (part of) a recording to a phone of the
-// recording's agency.
+// recording's agency, or of an agency that sees it through an LMR bridge
+// (lmr_history.go).
 func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *net.UDPAddr) {
 	if !s.isAuthenticated(addr) {
 		return
@@ -360,10 +401,14 @@ func (s *Server) handleRecordingAudioRequest(req *RecordingAudioRequest, addr *n
 	info := s.recorder.Find(req.ID)
 	s.mu.RLock()
 	created := s.agencyCreatedMsLocked(agency)
+	var bridge lmrHistory
+	if info != nil && info.Agency != agency && lmrSharedRecording(info) {
+		bridge = s.lmrHistoryLocked(agency, info.Channel)
+	}
 	s.mu.RUnlock()
 	var data []byte
-	if info != nil && info.Agency == agency && info.Start >= created &&
-		s.adhocRecordingVisible(info, agency, caller.Username, caller.Account) {
+	if info != nil && ((info.Agency == agency && info.Start >= created &&
+		s.adhocRecordingVisible(info, agency, caller.Username, caller.Account)) || bridge.allows(info)) {
 		data, _ = os.ReadFile(filepath.Join(s.recorder.dir, filepath.Clean(info.File)))
 	}
 	total := (len(data) + trAudioChunk - 1) / trAudioChunk

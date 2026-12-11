@@ -226,6 +226,9 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     nowRFC3339(),
 		CreatedBy:     createdBy,
 	}
+	// The agencies it is created with reach it from its creation
+	// (lmr_history.go).
+	syncLMRGrantsLocked(b, b.CreatedAt)
 	for _, aid := range b.Agencies {
 		s.ensureLMRChannel(aid, channel, b.displayName())
 	}
@@ -320,6 +323,9 @@ func (s *Server) handleUpdateLMRBridge(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		b.Agencies = *req.Agencies
+		// An agency added gets its grant time now, one removed loses it
+		// (lmr_history.go).
+		syncLMRGrantsLocked(b, nowRFC3339())
 		for _, aid := range b.Agencies {
 			s.ensureLMRChannel(aid, b.Channel, b.displayName())
 		}

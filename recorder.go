@@ -242,6 +242,14 @@ func (r *Recorder) finish(key string, a *activeRec) {
 					"type": "recording", "id": info.ID, "agency": info.Agency, "channel": info.Channel,
 					"user": info.User, "start": info.Start, "duration_ms": info.DurationMs, "transcribing": queued,
 				})
+				// An LMR bridge's channel: consoles of the other agencies
+				// that may list it, on their own row (lmr_history.go).
+				r.s.sendLMRRecordingToConsoles(info, func(row, label string) map[string]interface{} {
+					return map[string]interface{}{
+						"type": "recording", "id": info.ID, "agency": row, "channel": info.Channel,
+						"user": label, "start": info.Start, "duration_ms": info.DurationMs, "transcribing": queued,
+					}
+				})
 			}
 		}
 	}()
@@ -523,11 +531,28 @@ func (s *Server) handleListRecordings(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 1000 {
 		limit = 300
 	}
-	// The console's rule: its own agency's, and every agency's on a shared
-	// channel it sees now (dispatch_shared.go). On a shared channel the
-	// agency filter is the console's row, not the talker's: dropped.
-	allow, vis := s.consoleRecordingFilter(session.AgencyID)
+	// The console's rule: its own agency's, every agency's on a shared
+	// channel it sees now (dispatch_shared.go), and on an LMR bridge's
+	// channel every agency's the bridge rule shows (lmr_history.go). On a
+	// shared channel the agency filter is the console's row, not the
+	// talker's: dropped.
+	allow, vis, bridges := s.consoleRecordingFilter(session.AgencyID)
 	agency := q.Get("agency")
+	if agency != "" && channel >= 0 && isLMRChannel(channel) {
+		// A bridge channel's row of one agency: that agency's recordings
+		// and those the bridge shows it, never more than the console's own
+		// rule allows.
+		s.mu.RLock()
+		row := s.lmrHistoryLocked(agency, channel)
+		s.mu.RUnlock()
+		if row[channel] != nil {
+			rowAgency, inner := agency, allow
+			agency = ""
+			allow = func(info *RecordingInfo) bool {
+				return (info.Agency == rowAgency || row.allows(info)) && (inner == nil || inner(info))
+			}
+		}
+	}
 	if isDirChannel(channel) {
 		agency = ""
 		// One shared channel: only recordings made on the channel now on
@@ -546,6 +571,7 @@ func (s *Server) handleListRecordings(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range list {
 		s.decorateSharedRecording(&list[i], session.AgencyID, vis)
+		decorateLMRRecording(&list[i], session.AgencyID, bridges)
 	}
 	json.NewEncoder(w).Encode(list)
 }
@@ -557,7 +583,7 @@ func (s *Server) handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info := s.recorder.Find(mux.Vars(r)["id"])
-	allow, _ := s.consoleRecordingFilter(session.AgencyID)
+	allow, _, _ := s.consoleRecordingFilter(session.AgencyID)
 	if info == nil || (allow != nil && !allow(info)) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return

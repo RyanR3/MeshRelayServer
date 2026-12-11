@@ -259,6 +259,20 @@ is set, so a radio shared with everyone is never open to everyone by accident. T
 agency sees the switch and can turn it off. Sharing a bridge does not put other agencies'
 users in an agency's contact list; only mutual aid does that.
 
+**Recordings and transcripts of a bridge's channel** belong to the agency of whoever was
+heard: what the radio received to the owning agency (the gateway signs in there), a phone's
+transmission to that phone's agency. Every agency the bridge serves sees all of them on the
+bridge's channel: the phones' channel History (with live transcripts and replay) and the
+Command console's Recordings, where another agency's talker shows as "callsign (Agency)".
+An agency sees what was recorded from the moment the bridge was shared with it (or shared
+with every agency, or the agency was created, whichever is later), never older traffic, and
+nothing recorded before the bridge itself was created, so a channel number reused by a new
+bridge never shows an earlier bridge's traffic. Taking an agency off the bridge hides the
+other agencies' recordings from it at once; sharing it again starts again from then. A
+bridge saved by an earlier version counts its existing shares from the first start of this
+version. Recordings in an ad-hoc group stay for the group's members only. The radio's
+traffic is recorded and transcribed as the owning agency's Radio Recording settings say.
+
 **One talker per radio:** whatever floor control says (it works per agency), only one phone
 or console at a time keys a bridge's radio. While someone is talking, a second talker, from
 the same or another agency, is held off and sent "busy" with the talker's name; the radio is free again
@@ -1064,6 +1078,10 @@ Dispatch consoles of the agency hear and record its groups as before. The super 
 `DELETE /api/adhoc-groups/{agency}/{channel}` (not yet on the dashboard).
 
 ### Recordings and history on the phones
+
+A phone's channel History lists its own agency's recordings of that channel and, on an LMR
+bridge's channel, those of the other agencies the bridge serves (see "Radio (LMR) bridges"
+above).
 
 A phone's requests for channel history and recordings are rate-limited per
 signed-in address: 20 at once, then one every 2 seconds, and one recording

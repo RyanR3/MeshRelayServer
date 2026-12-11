@@ -2134,10 +2134,11 @@ function renderHistory() {
     updateHistSelection();
 }
 
-// A recording on a shared channel carries the channel's current name (the
-// row it is on here may be another agency's) and the talker's agency name
-// when it is not this console's.
-function recChannelLabel(r) { return r.shared ? (r.channel_name || `Channel ${r.channel}`) : channelLabel(r.agency, r.channel); }
+// A recording on a shared channel, or another agency's on an LMR bridge's
+// channel, carries the channel's current name (the row it is on here may be
+// another agency's) and the talker's agency name when it is not this
+// console's.
+function recChannelLabel(r) { return (r.shared || r.channel_name) ? (r.channel_name || `Channel ${r.channel}`) : channelLabel(r.agency, r.channel); }
 function recUserLabel(r) { return r.agency_name ? `${r.user} (${r.agency_name})` : r.user; }
 
 // Fetch a recording's .mrr file ([u32 ms][u16 len][Opus] frames).

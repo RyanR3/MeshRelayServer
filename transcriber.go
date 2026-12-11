@@ -518,6 +518,14 @@ func (t *Transcriber) finish(job trJob, res *trResult) {
 			"type": "transcript", "id": job.info.ID, "agency": job.info.Agency, "channel": job.info.Channel,
 			"user": job.info.User, "start": job.info.Start, "text": text,
 		})
+		// An LMR bridge's channel: consoles of the other agencies that may
+		// list it, on their own row (lmr_history.go).
+		t.s.sendLMRRecordingToConsoles(job.info, func(row, label string) map[string]interface{} {
+			return map[string]interface{}{
+				"type": "transcript", "id": job.info.ID, "agency": row, "channel": job.info.Channel,
+				"user": label, "start": job.info.Start, "text": text,
+			}
+		})
 	}
 }
 

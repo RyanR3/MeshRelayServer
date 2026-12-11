@@ -113,6 +113,16 @@ type LMRBridge struct {
 	// need an explicit share. Additive: Agencies stays the explicit list.
 	// Only the server admin may turn it on, and never with TxPolicy "".
 	ShareAll bool `json:"share_all,omitempty"`
+
+	// When each agency gained reach, for recordings (lmr_history.go): an
+	// agency sees the bridge channel's recordings of other agencies only
+	// from then on, never earlier traffic. Grants: agency on the list (not
+	// the owner) -> RFC 3339 time it was added (a removal and re-add starts
+	// again); ShareAllSince: when share-all was turned on (an agency created
+	// later starts at its own creation). Kept in step by syncLMRGrantsLocked
+	// wherever the list or share-all changes, and on every save.
+	Grants        map[string]string `json:"grants,omitempty"`
+	ShareAllSince string            `json:"share_all_since,omitempty"`
 }
 
 // ownerAgency is the agency the gateway's own client record belongs to.
@@ -206,6 +216,12 @@ func (s *Server) loadLMRBridges() {
 		s.noteLoadFailure("LMR bridges")
 		return
 	}
+	// Upgrade: a bridge saved before grant times existed gets the load time
+	// for every agency it shares with (and for share-all), so nothing
+	// recorded before the upgrade is newly shown to a sharing agency (the
+	// owner always sees its own). Saved at once, so the time holds.
+	migrated := false
+	loadedAt := nowRFC3339()
 	for _, b := range list {
 		if b.ID == "" {
 			continue
@@ -222,6 +238,9 @@ func (s *Server) loadLMRBridges() {
 			b.OwnerAgencyID = b.Agencies[0]
 		}
 		normalizeLMRTxOnLoad(b)
+		if syncLMRGrantsLocked(b, loadedAt) {
+			migrated = true
+		}
 		s.lmrBridges[b.ID] = b
 		// The bridge's channel must exist in every agency it serves, or audio
 		// has nowhere to land.
@@ -230,27 +249,29 @@ func (s *Server) loadLMRBridges() {
 		}
 	}
 	log.Printf("LMR: loaded %d bridge(s)", len(s.lmrBridges))
+	if migrated {
+		if err := s.saveLMRBridgesLocked(); err != nil {
+			log.Printf("LMR: failed to save grant times: %v", err)
+		}
+	}
 	s.refreshPausedGateways()
 }
 
 // saveLMRBridges writes bridges to disk. Caller must NOT hold s.mu.
 func (s *Server) saveLMRBridges() error {
-	s.catalogChanged() // catalogs are built from this (catalog.go)
-	s.mu.RLock()
-	list := make([]*LMRBridge, 0, len(s.lmrBridges))
-	for _, b := range s.lmrBridges {
-		list = append(list, b)
-	}
-	s.mu.RUnlock()
-
-	return writeJSONFileAtomic(s.lmrBridgesFile(), list)
+	s.mu.Lock() // the save keeps grant times in step (syncLMRGrantsLocked): it writes
+	defer s.mu.Unlock()
+	return s.saveLMRBridgesLocked()
 }
 
-// saveLMRBridgesLocked is saveLMRBridges for callers already holding s.mu.
+// saveLMRBridgesLocked is saveLMRBridges for callers already holding s.mu
+// for writing.
 func (s *Server) saveLMRBridgesLocked() error {
 	s.catalogChanged() // catalogs are built from this (catalog.go)
+	now := nowRFC3339()
 	list := make([]*LMRBridge, 0, len(s.lmrBridges))
 	for _, b := range s.lmrBridges {
+		syncLMRGrantsLocked(b, now)
 		list = append(list, b)
 	}
 	return writeJSONFileAtomic(s.lmrBridgesFile(), list)

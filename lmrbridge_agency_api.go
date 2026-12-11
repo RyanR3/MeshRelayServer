@@ -330,6 +330,8 @@ func (s *Server) handleShareMyLMRBridge(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		b.Agencies = append(b.Agencies, req.AgencyID)
+		// Its recordings view starts now (lmr_history.go).
+		syncLMRGrantsLocked(b, nowRFC3339())
 		// The channel must exist in the new agency or its audio has nowhere to land.
 		s.ensureLMRChannel(req.AgencyID, b.Channel, b.displayName())
 		channel, chName, enabled = b.Channel, b.displayName(), b.Enabled
@@ -414,6 +416,7 @@ func (s *Server) handleUnshareMyLMRBridge(w http.ResponseWriter, r *http.Request
 		return
 	}
 	b.Agencies = kept
+	syncLMRGrantsLocked(b, nowRFC3339()) // its grant time goes (lmr_history.go)
 	// Still reached through share-all: the agency keeps the channel; only
 	// the explicit share is gone.
 	stillReached := b.servesAgency(target)

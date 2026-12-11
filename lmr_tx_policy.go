@@ -586,6 +586,9 @@ func (s *Server) handleLMRBridgeTransmit(w http.ResponseWriter, r *http.Request)
 
 		before := s.lmrBridgeAgenciesLocked(b)
 		b.TxPolicy, b.TxAgencies, b.TxUsers, b.ShareAll = policy, agencies, users, shareAll
+		// Share-all on: its recordings view starts now; off: the time goes
+		// (lmr_history.go).
+		syncLMRGrantsLocked(b, nowRFC3339())
 		after := s.lmrBridgeAgenciesLocked(b)
 		added, removed = diffStrings(after, before), diffStrings(before, after)
 		reachChanged = len(added) > 0 || len(removed) > 0

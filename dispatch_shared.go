@@ -37,7 +37,8 @@ package main
 //   - recordings and transcripts of other agencies' talkers on a shared
 //     channel are listed and played only while the console sees that channel
 //     (consoleRecordingFilter), matched by channel id so a reused number
-//     never exposes an older channel's traffic.
+//     never exposes an older channel's traffic. On an LMR bridge's channel
+//     the bridge rule decides (lmr_history.go).
 
 import (
 	"encoding/json"
@@ -450,11 +451,12 @@ type consoleRecVis struct {
 }
 
 // consoleRecordingFilter: which recordings a console of scope ("" = super
-// admin, everything) may list and play: its own agency's, and on a shared
-// channel it sees NOW, every agency's (matched by channel id and number).
-// Returns nil for "everything". The visibility snapshot is taken once, so the
-// file scan runs without s.mu.
-func (s *Server) consoleRecordingFilter(scope string) (func(*RecordingInfo) bool, map[string]consoleRecVis) {
+// admin, everything) may list and play: its own agency's, on a shared
+// channel it sees NOW every agency's (matched by channel id and number), and
+// on an LMR bridge's channel those of every agency the bridge serves, by the
+// bridge rule (lmr_history.go). Returns nil for "everything". The visibility
+// snapshot is taken once, so the file scan runs without s.mu.
+func (s *Server) consoleRecordingFilter(scope string) (func(*RecordingInfo) bool, map[string]consoleRecVis, lmrHistory) {
 	vis := map[string]consoleRecVis{}
 	s.mu.RLock()
 	for _, d := range s.dirChannels {
@@ -467,9 +469,10 @@ func (s *Server) consoleRecordingFilter(scope string) (func(*RecordingInfo) bool
 		}
 	}
 	created := s.agencyCreatedMsLocked(scope)
+	bridges := s.lmrHistoryLocked(scope, -1)
 	s.mu.RUnlock()
 	if scope == "" {
-		return nil, vis
+		return nil, vis, nil
 	}
 	return func(info *RecordingInfo) bool {
 		if info.Start < created {
@@ -478,9 +481,12 @@ func (s *Server) consoleRecordingFilter(scope string) (func(*RecordingInfo) bool
 		if info.Agency == scope {
 			return true
 		}
+		if info.Dir == "" {
+			return bridges.allows(info)
+		}
 		v, ok := vis[info.Dir]
-		return info.Dir != "" && ok && v.number == info.Channel && info.Start >= v.since
-	}, vis
+		return ok && v.number == info.Channel && info.Start >= v.since
+	}, vis, bridges
 }
 
 // dirChannelIDLocked: the id of the shared channel now on number n, or "".

@@ -26,7 +26,7 @@ func (s *Server) forgetAgencyLocked(id string) (dir, lmr, zello bool, withdrawn 
 	dirSnap := func(d *DirChannel) string {
 		return fmt.Sprint(d.OwnerAgencyID, d.Enabled, d.Agencies, d.TxAgencies, d.TxUsers, d.Image)
 	}
-	lmrSnap := func(b *LMRBridge) string { return fmt.Sprint(b.Agencies, b.TxAgencies, b.TxUsers, b.Image) }
+	lmrSnap := func(b *LMRBridge) string { return fmt.Sprint(b.Agencies, b.TxAgencies, b.TxUsers, b.Image, b.Grants) }
 	zelloSnap := func(b *ZelloBridge) string { return fmt.Sprint(b.OwnerAgencyID, b.AgencyID, b.Mappings) } // mappings carry Image
 	beforeDir, beforeLMR, beforeZello := map[string]string{}, map[string]string{}, map[string]string{}
 	for k, d := range s.dirChannels {
@@ -58,6 +58,7 @@ func (s *Server) forgetAgencyLocked(id string) (dir, lmr, zello bool, withdrawn 
 	for k, b := range s.lmrBridges {
 		before := beforeLMR[k]
 		b.Agencies = filterStrings(b.Agencies, func(a string) bool { return a != id || a == b.ownerAgency() })
+		syncLMRGrantsLocked(b, nowRFC3339()) // its grant time goes too (lmr_history.go)
 		b.TxAgencies = filterStrings(b.TxAgencies, not)
 		b.TxUsers = filterStrings(b.TxUsers, func(k string) bool { return !ofAgency(k) })
 		lmr = lmr || lmrSnap(b) != before

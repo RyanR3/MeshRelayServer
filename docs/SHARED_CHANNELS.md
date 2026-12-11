@@ -296,8 +296,11 @@ agency's recordings and, on a shared channel it sees now, those of every
 agency's talkers there, marked `shared` with `channel_name` and the talker's
 `agency_name`. When the channel stops reaching the agency, or the number is
 later given to another channel, the other agencies' recordings are no longer
-listed or played. The phone's channel History is unchanged: it shows the
-phone's own agency's recordings only.
+listed or played. The phone's channel History of a shared channel is
+unchanged: it shows the phone's own agency's recordings only. (An LMR
+bridge's own channel is different: there every agency the bridge serves sees
+every agency's recordings, from when the bridge reached it; README, "Radio
+(LMR) bridges".)
 
 ## 11. What older apps see
 
