@@ -554,6 +554,12 @@ func (s *Server) handleGroupCreateAdhoc(pkt *GroupCreateAdhoc, addr *net.UDPAddr
 		// Resolve only among the invitable agencies (own + mutual-aid
 		// linked), never a same-named user of an unrelated agency.
 		mc := s.findClientInAgencies(m, invitable, agencyID)
+		if mc != nil && s.isGatewayLogin(mc) {
+			// A radio gateway is not a unit (it is not in the roster,
+			// rosterNamesLocked): it stays on its radio's channel and is
+			// told like a name that is not online.
+			mc = nil
+		}
 		if mc != nil {
 			invited[userKey(mc.AgencyID, mc.Username)] = mc.Account
 			inviteAddrs = append(inviteAddrs, mc.Addr)

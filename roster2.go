@@ -337,14 +337,24 @@ func (s *Server) r2ViewFor(agencyID string) *r2View {
 }
 
 // rosterNamesLocked is the agency's roster: every online unit of the agency
-// and of the agencies linked to it by mutual aid (dispatch consoles are not
-// units), partners' units labelled with their agency's name. Own-agency names
-// come first, each part sorted. Caller holds s.mu.
+// and of the agencies linked to it by mutual aid (dispatch consoles and radio
+// gateways are not units), partners' units labelled with their agency's name.
+// Own-agency names come first, each part sorted. Caller holds s.mu.
+//
+// A radio gateway (the login of an LMR bridge, ownLMRBridge) is reached on
+// its channel only: listed, phones showed it in Contacts with call and text
+// buttons and sent it their position every few seconds, all refused
+// (handleDirectAudioPacket). Leaving it out of the names works for every
+// app version. Its name stays reserved (the bridge's account).
 func (s *Server) rosterNamesLocked(agencyID string) (names []string, own int) {
 	visible := s.mutualAidAgenciesLocked(agencyID)
+	gateways := s.gatewayKeysLocked()
 	var partners []string
 	s.eachClientOfLocked(visible, func(c *Client) {
 		if isConsoleAddr(c.Addr) {
+			return
+		}
+		if gateways[userKey(c.AgencyID, c.Username)] && s.isGatewayLogin(c) {
 			return
 		}
 		if c.AgencyID == agencyID {
@@ -361,6 +371,39 @@ func (s *Server) rosterNamesLocked(agencyID string) (names []string, own int) {
 	sort.Strings(partners)
 	own = len(names)
 	return append(names, partners...), own
+}
+
+// gatewayKeysLocked: the client keys (userKey) of every LMR bridge's
+// gateway login, nil when there are no bridges. A quick filter before
+// isGatewayLogin, which also checks the account. Caller holds s.mu.
+func (s *Server) gatewayKeysLocked() map[string]bool {
+	if len(s.lmrBridges) == 0 {
+		return nil
+	}
+	keys := make(map[string]bool, len(s.lmrBridges))
+	for _, b := range s.lmrBridges {
+		keys[userKey(b.ownerAgency(), b.Username)] = true
+	}
+	return keys
+}
+
+// lmrGatewaysChanged: a bridge was created or deleted, so a login that may be
+// online became, or stopped being, a radio gateway, which the roster leaves
+// out (rosterNamesLocked). The owner agency's roster and its mutual-aid
+// partners' views are sent again now rather than at the next 10 s refresh.
+// Call WITHOUT s.mu held.
+func (s *Server) lmrGatewaysChanged(owner string) {
+	if owner == "" {
+		return
+	}
+	s.mu.RLock()
+	linked := s.mutualAidAgenciesLocked(owner) // the owner included
+	s.mu.RUnlock()
+	// Partners' old (0x11) clients list the owner's units too.
+	for a := range linked {
+		s.broadcastOldRoster(a)
+	}
+	s.roster2RefreshLinked(owner)
 }
 
 // r2Target is a v2 client to send to.

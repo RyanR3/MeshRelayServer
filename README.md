@@ -458,7 +458,8 @@ apps see nothing new. Protocol for app developers: `docs/CHANNEL_COUNTS.md`.
 ## Who is online (roster)
 
 Every phone is told who is online in its agency (and in agencies linked to it by mutual
-aid, labelled "callsign (Agency)"). Apps with roster v2 get the list in pages of at most
+aid, labelled "callsign (Agency)"). Radio gateways (the logins of LMR bridges) are not
+listed: a radio is reached on its channel, not called or texted. Apps with roster v2 get the list in pages of at most
 1,100 bytes when they sign in, then only the changes, at most once a second, and a short
 check once a minute; they ask again if they ever miss something. That works for agencies of
 any size and never fragments on a mobile network. They are also no longer sent a copy of

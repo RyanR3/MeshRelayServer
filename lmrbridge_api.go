@@ -243,6 +243,7 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		delete(s.lmrBridges, b.ID)
 		s.mu.Unlock()
+		s.lmrGatewaysChanged(owner)
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("failed to create gateway user: %s", err.Error()))
 		return
 	}
@@ -251,6 +252,7 @@ func (s *Server) handleCreateLMRBridge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go s.notifyLMRChannel(b.Agencies, b.Channel, b.displayName(), true)
+	s.lmrGatewaysChanged(owner) // its login is a gateway now: not in the roster (roster2.go)
 
 	if err := s.saveLMRBridges(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save: %s", err.Error()))
@@ -470,6 +472,7 @@ func (s *Server) handleDeleteLMRBridge(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 
+	s.lmrGatewaysChanged(owner) // its login is no longer a gateway (roster2.go)
 	go s.notifyLMRChannel(agencies, channel, name, false)
 	s.lmrMarkersChanged() // ATAK marker follows the bridge (lmr_atak.go)
 

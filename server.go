@@ -2246,8 +2246,10 @@ func (s *Server) handleHeartbeat(packet *HeartbeatPacket, addr *net.UDPAddr) {
 	}
 	// Who gets a copy (heartbeatRelayTargets): only clients that use it,
 	// and at most one heartbeat of a unit a second (heartbeat_relay.go).
+	// A radio gateway's are not copied: a copy is presence, and a gateway
+	// is not listed as a unit (rosterNamesLocked, roster2.go).
 	var relayTo []*net.UDPAddr
-	if now := time.Now(); now.Sub(client.lastHBRelay) >= heartbeatRelayGap {
+	if now := time.Now(); now.Sub(client.lastHBRelay) >= heartbeatRelayGap && !s.isGatewayLogin(client) {
 		client.lastHBRelay = now
 		relayTo = s.heartbeatRelayTargetsLocked(channel, agencyID, chNum, username)
 	}

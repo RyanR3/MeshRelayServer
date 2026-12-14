@@ -23,7 +23,8 @@ package main
 // So: a client on roster v2 (HeartbeatFlagRoster2) gets presence from the
 // roster and is sent no copies (a relayed heartbeat carries only a callsign,
 // nothing it lacks). Low-power clients never were. Every other client keeps
-// today's behaviour.
+// today's behaviour. A radio gateway's heartbeats are not copied at all: it
+// is not a unit and is not in the roster (rosterNamesLocked, roster2.go).
 //
 // A unit's heartbeats are copied at most once every heartbeatRelayGap (a
 // phone sends one every 10 s): two sessions of one login sending
