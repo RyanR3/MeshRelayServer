@@ -3572,3 +3572,69 @@ body.mp-noscroll { overflow: hidden; }
 .dsync-approve-all .data-table input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #1F6FEB; }
 .dsync-approve-all tr.dsync-skip td { opacity: 0.5; }
 .dsync-row-error { color: #F85149; font-size: 13px; margin-top: 4px; }
+
+/* Setup invites (setup_invites.go): the Users row and the Invite window. */
+.invite-pending { white-space: nowrap; }
+.invite-badge {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 1px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(31, 111, 235, 0.15);
+    color: #58A6FF;
+    border: 1px solid rgba(31, 111, 235, 0.35);
+}
+.invite-cancel {
+    background: none;
+    border: none;
+    padding: 0 4px;
+    color: #58A6FF;
+    font-size: 11px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+.invite-cancel:hover { color: #E6EDF3; }
+.invite-hours { width: 100%; margin-bottom: 12px; }
+.invite-check {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    font-size: 13px;
+    color: #C9D1D9;
+    margin-bottom: 8px;
+    cursor: pointer;
+}
+.invite-check input { width: auto; margin: 3px 0 0; }
+.invite-code { font-size: 20px; letter-spacing: 0.08em; color: #58A6FF; }
+.invite-link {
+    width: 100%;
+    margin: 2px 0 0;
+    font-family: 'Monaco', 'Courier New', monospace;
+    font-size: 11px;
+}
+.invite-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
+.invite-actions a.btn-action { text-decoration: none; display: inline-block; }
+
+/* The printed setup sheet: hidden on screen; when printing it, the only
+   thing on the page. */
+.setup-sheet { display: none; }
+@media print {
+    body.printing-setup-sheet { height: auto; overflow: visible; background: #FFF; color: #000; }
+    body.printing-setup-sheet > *:not(#setupSheet) { display: none !important; }
+    body.printing-setup-sheet #setupSheet {
+        display: block;
+        color: #000;
+        font-size: 14px;
+        max-width: 560px;
+        margin: 0 auto;
+    }
+    #setupSheet h1 { font-size: 22px; margin-bottom: 10px; }
+    #setupSheet p { margin: 10px 0; }
+    #setupSheet .setup-sheet-qr { margin: 16px 0; }
+    #setupSheet dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; }
+    #setupSheet dt { color: #444; }
+    #setupSheet dd { font-weight: 600; word-break: break-all; }
+    #setupSheet .setup-sheet-code { font-family: 'Courier New', monospace; font-size: 20px; letter-spacing: 0.08em; }
+}

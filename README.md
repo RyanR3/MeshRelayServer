@@ -190,6 +190,14 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   up another phone for an account, its phones online get a text and admins a dashboard
   notice. Suits a TAK Portal "Setup My Device" card of type web (without the ATAK
   enrollment QR or `{token}`).
+- **Setup invites (docs/SETUP_INVITES.md)**: for a person who is not there to scan a QR code,
+  the Users page's **Invite** makes a one-time code (`xxxxx-xxxxx`, typed with or without the
+  dash) and a link to the public `/setup` page, which opens the app or shows what to type. It
+  works once, like a QR code (the phone gets its own key), for 1 to 72 hours
+  (`setup_invite_max_hours`). The server keeps only verifiers of the code; the link's details
+  ride after `#` and never reach the server. It ends when cancelled or replaced, when the account
+  is disabled, deleted, renamed, moved, has its password reset or its phones signed out, and
+  after 20 failed sign-ins for the login name.
 
 - **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the
   phones enrolled by QR code signing in with their old name, with their device key only; the old
@@ -987,6 +995,14 @@ Off by default; see docs/SELF_ENROLL.md for the steps and the security notes.
 | `no_self_enroll` (per agency, Settings) | `false` | The agency's members cannot use the page. Agency admin or super admin. |
 | `self_enroll_first_phone_only` (per agency, Settings) | `false` | The page sets up an account's first phone only; someone with a phone is told to ask an administrator. Agency admin or super admin. |
 
+### Setup invites
+
+See docs/SETUP_INVITES.md.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `setup_invite_max_hours` (`config.json`, Settings API) | `72` | The longest a setup invite may last, in hours (1-720). `MESHRELAY_SETUP_INVITE_MAX_HOURS` overrides it. |
+
 ### Server capacity (`max_clients`)
 
 `max_clients` caps the unit records the server holds at once. What counts:
@@ -1293,7 +1309,7 @@ otherwise unaffected.
   `max_sessions_per_guest_event`, `max_guest_event_sessions_per_address`, `max_sessions_per_guest`,
   `max_orphan_emergencies_per_account`,
   `agency_share_percent`, `agency_max_clients`, `radio_airtime_per_phone_s`,
-  `radio_max_continuous_s`. Applied at once and saved to the
+  `radio_max_continuous_s`, `setup_invite_max_hours`. Applied at once and saved to the
   file given with `-config`. Paths, ports, bind addresses, TLS files, proxy trust, the SIP
   gateway and debug switches are file-only: a request that changes one is refused (400)
   and changes nothing; sending one back with its current value is accepted.
@@ -1301,6 +1317,10 @@ otherwise unaffected.
   `{"current_password": "...", "new_password": "..."}`. `current_password` may be left
   out only during the forced change at first sign-in. Ends the account's other sessions.
 
+- `POST /api/users/{username}/invite?agency=ID` (`{"hours": N}`, default 24) - a one-time setup
+  invite: returns `{code, expires_at, username, agency_id}`, the code only in this reply.
+  `DELETE /api/users/{username}/invite?agency=ID` cancels it. Same rules as the QR code (admins).
+  Details: `docs/SETUP_INVITES.md`.
 - `POST /api/users/{username}/disable?agency=ID` (`{"reason": "..."}`) and
   `POST /api/users/{username}/enable?agency=ID` - disable or enable an account (admins).
 - `POST /api/users/{username}/former-logins/release?agency=ID` (`{"agency_id": "...", "name": "..."}`) -

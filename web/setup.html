@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>MeshRelay phone setup</title>
+<link rel="stylesheet" href="/setup/setup.css">
+<script src="/setup/qrcode.js" defer></script>
+<script src="/setup/setup.js" defer></script>
+</head>
+<body class="setup-page">
+<main class="setup-card">
+<img src="/setup/logo.png" alt="MeshRelay" class="setup-logo">
+<h1>Set up MeshRelay</h1>
+
+<!-- Shown when the link carries no setup details (or they are not valid). -->
+<div id="setup-missing" class="setup-block" hidden>
+<p>This link has no setup details, or they are not complete. Ask your administrator for a new setup link.</p>
+</div>
+
+<div id="setup-ready" class="setup-block" hidden>
+<p>Your administrator has invited you to set up MeshRelay on this phone.</p>
+<a id="setup-open" class="setup-btn" href="#">Open in MeshRelay</a>
+<p class="setup-small">Nothing happens? Install the app first, then open this link again.</p>
+<a id="setup-get-app" class="setup-btn setup-btn-secondary" href="https://github.com/RyanR3/MeshRelay/releases/latest" rel="noopener noreferrer">Get the Android app</a>
+
+<h2>Or type it in by hand</h2>
+<p class="setup-small">In MeshRelay, open Settings and enter:</p>
+<dl class="setup-fields">
+<dt>Server address</dt><dd id="setup-server" class="setup-mono"></dd>
+<dt>Port</dt><dd id="setup-port" class="setup-mono"></dd>
+<dt>Agency ID</dt><dd id="setup-agency" class="setup-mono"></dd>
+<dt>Login username</dt><dd id="setup-username" class="setup-mono"></dd>
+<dt>Password (one-time setup code)</dt><dd id="setup-code" class="setup-mono setup-code"></dd>
+</dl>
+<p id="setup-code-note" class="setup-small">The setup code works once, for one phone. After the first sign-in the phone keeps its own key and the code no longer works.</p>
+
+<details class="setup-other">
+<summary>Setting up a different device?</summary>
+<p class="setup-small">Scan this code with MeshRelay on that device (first start, or Settings: Scan server login QR code).</p>
+<div id="setup-qr" class="setup-qr"></div>
+</details>
+</div>
+</main>
+</body>
+</html>

@@ -296,6 +296,12 @@ type UserAccount struct {
 	DirectoryManaged bool             `json:"directory_managed,omitempty"`
 	FormerLogins     []*FormerLogin   `json:"former_logins,omitempty"`
 	Disabled         *AccountDisabled `json:"disabled,omitempty"`
+	// SetupInvite: the account's pending setup invite (setup_invites.go):
+	// verifiers of its code and who made it, never the code. Kept here so
+	// it is written in the same save as the device key its use issues; it
+	// never leaves the server (export and import drop it, migration.go).
+	// Replaced, never changed in place (except its in-memory count).
+	SetupInvite *SetupInvite `json:"setup_invite,omitempty"`
 	// MCX Step 2 note: the derived MCX identity (<callsign>@<agency>.<mcptt_domain>)
 	// is NOT stored — it's computed on demand (see userMCXID / GetUsers) and added
 	// to API responses. The plain Username remains the display name + routing key.
@@ -393,6 +399,10 @@ type EnrollmentToken struct {
 	// selfService: issued on the self-service enrolment page
 	// (self_enroll.go); the dashboard's QR never hands it out again.
 	selfService bool
+	// invite: the setup invite this record was made from when it was used
+	// (setup_invites.go). Token is then empty: the phone proves the code
+	// against the invite's verifiers, for the retry grace only.
+	invite *SetupInvite
 }
 
 // GuestEvent is a temporary shared account for mutual aid / pop-up events.
@@ -3476,25 +3486,45 @@ func (s *Server) completeSignInLocked(user *UserAccount, usedEnrollToken, device
 			"Auth (guest token, secure) success: user %q from %s — guest event login", user.Username, addr)
 	case usedEnrollToken != "":
 		// One-time QR: this phone gets its own key and the token is spent.
+		// A setup invite comes here as such a record too (setup_invites.go:
+		// useSetupInviteLocked took it off the account).
 		et := s.enrollmentTokens[usedEnrollToken]
 		prevDevices, prevToken := append([]*DeviceKey(nil), user.Devices...), *et
+		firstInviteUse := et.invite != nil && prevToken.UsedAt.IsZero()
+		undo := func() {
+			user.Devices, *et = prevDevices, prevToken
+			if firstInviteUse { // the invite goes back on the account, unused
+				user.SetupInvite = et.invite
+				delete(s.enrollmentTokens, usedEnrollToken)
+			}
+		}
 		c, suffix, err := s.issueDeviceKeyLocked(user, et, newKey, addr)
 		if err != nil {
+			undo()
 			log.Printf("Auth (enrollment token) for %q from %s: could not issue a device key: %v", user.Username, addr, err)
 			return "", err
 		}
 		// A key that is not on disk would be refused after the next restart
 		// with its QR spent: the phone is told to try again instead, and
-		// the key and the QR's use are undone.
+		// the key and the QR's use are undone. For a setup invite the same
+		// write removes the invite from the account.
 		if err := s.saveUsers(); err != nil {
-			user.Devices, *et = prevDevices, prevToken
+			undo()
 			log.Printf("Auth (enrollment token) for %q [%s] from %s refused: the new device key could not be saved (%v). "+
-				"The phone was told to try again; the QR code stays usable.", user.Username, user.AgencyID, addr, err)
+				"The phone was told to try again; the QR code or setup invite stays usable.", user.Username, user.AgencyID, addr, err)
 			return "", fmt.Errorf("device key not saved: %w", err)
 		}
 		cred, devSuffix = c, suffix
-		log.Printf("Auth (enrollment token, secure) success: user %q [%s] from %s — QR used, device key issued", user.Username, user.AgencyID, addr)
-		s.activityLog.Add("qr_enrolled", user.Username, fmt.Sprintf("QR code used from %s (device key issued)", addr.IP), user.AgencyID)
+		if et.invite != nil {
+			log.Printf("Auth (setup invite, secure) success: user %q [%s] from %s — invite used, device key issued", user.Username, user.AgencyID, addr)
+			if firstInviteUse {
+				s.activityLog.Add("setup_invite_used", user.Username, fmt.Sprintf("Setup invite used from %s (device key issued)", addr.IP), user.AgencyID)
+				s.setupInviteUsedLocked(user, addr, len(prevDevices))
+			}
+		} else {
+			log.Printf("Auth (enrollment token, secure) success: user %q [%s] from %s — QR used, device key issued", user.Username, user.AgencyID, addr)
+			s.activityLog.Add("qr_enrolled", user.Username, fmt.Sprintf("QR code used from %s (device key issued)", addr.IP), user.AgencyID)
+		}
 		if et.selfService && prevToken.UsedAt.IsZero() {
 			// A code from the self-service page: the account's other
 			// phones are told, and admins see it (self_enroll.go).
@@ -3605,6 +3635,8 @@ func (s *Server) cleanupExpiredTokens() {
 			log.Printf("Enrollment token expired for user %q", et.Username)
 		}
 	}
+	// Setup invites whose time is up (setup_invites.go).
+	s.expireSetupInvitesLocked(now)
 
 	// Check for expired guest events and remove them (releases and re-acquires lock internally)
 	s.cleanupExpiredGuestEvents()
@@ -3828,12 +3860,17 @@ func (s *Server) updatePasswordLocked(agencyID, username string, v *Verifier, bh
 		// or its plain hash.
 		// A password that could not be saved is not set (it would work only
 		// until the next restart): the old one stays, in memory and on disk.
-		oldPw, oldHash := user.Password, user.PasswordHash
-		user.Password, user.PasswordHash = v, ""
+		// A password reset also ends a pending setup invite (setup_invites.go).
+		oldPw, oldHash, oldInvite := user.Password, user.PasswordHash, user.SetupInvite
+		user.Password, user.PasswordHash, user.SetupInvite = v, "", nil
 		if err := s.saveUsers(); err != nil {
-			user.Password, user.PasswordHash = oldPw, oldHash
+			user.Password, user.PasswordHash, user.SetupInvite = oldPw, oldHash, oldInvite
 			log.Printf("Password for %q [%s] NOT changed: %s could not be saved (%v)", username, agencyID, s.config.UsersFile, err)
 			return nil, fmt.Errorf("the new password could not be saved, so it was not set and the old one still works: %w", err)
+		}
+		if oldInvite != nil {
+			user.SetupInvite = oldInvite // saved without it; logged by the one helper
+			s.endSetupInviteLocked(user, "setup_invite_cancelled", "the password was reset")
 		}
 		kicks = s.takeSessionsLocked(key, func(c string) bool { return c == credPassword })
 	}
@@ -4093,6 +4130,7 @@ func (s *Server) removeUserLocked(agencyID, username string, by ...string) ([]ex
 		}
 	}
 
+	s.endSetupInviteLocked(user, "setup_invite_cancelled", "the account was deleted"+byNote(by)) // setup_invites.go
 	delete(s.users, key)
 	// A new account later made under this name must not inherit a grant to
 	// key an LMR radio (lmr_tx_policy.go), nor a dashboard login's link to
@@ -4228,6 +4266,11 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 		s.guestCascadeSummaryLocked(u, user, guestsOf)
 		if len(user.FormerLogins) > 0 {
 			u["former_logins"] = formerLoginSummary(user)
+		}
+		// The pending setup invite: when it ends and who made it, never
+		// the code (setup_invites.go).
+		if inv := setupInviteSummary(user, now); inv != nil {
+			u["setup_invite"] = inv
 		}
 		if user.ExternalID != "" {
 			u["external_id"] = user.ExternalID

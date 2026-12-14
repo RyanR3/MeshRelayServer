@@ -34,6 +34,7 @@ package main
 //	MESHRELAY_DIRECTORY_TOKEN_FILE file holding its view-only API token
 //	MESHRELAY_DIRECTORY_TOKEN   the token itself (removed from the environment once read)
 //	MESHRELAY_DIRECTORY_CA_FILE PEM certificate(s) of a private CA for that address
+//	MESHRELAY_SETUP_INVITE_MAX_HOURS longest life of a setup invite, 1-720 (setup_invites.go)
 
 import (
 	"fmt"
@@ -99,6 +100,14 @@ func applyEnvOverrides(c *Config) {
 	if v := os.Getenv("MESHRELAY_MANAGE_TOKEN"); v != "" {
 		c.ManageToken = v
 		os.Unsetenv("MESHRELAY_MANAGE_TOKEN")
+	}
+	if v, ok := os.LookupEnv("MESHRELAY_SETUP_INVITE_MAX_HOURS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 || n > setupInviteMaxHoursCeiling {
+			log.Printf("Ignoring MESHRELAY_SETUP_INVITE_MAX_HOURS=%q: use a whole number of hours from 1 to %d", v, setupInviteMaxHoursCeiling)
+		} else {
+			c.SetupInviteMaxHours = n
+		}
 	}
 	applyDirectorySyncEnv(c) // directory_sync.go
 }

@@ -1,8 +1,8 @@
 // Security notices for super admins (security_notices.go): one banner per
 // notice at the top of every page, for as long as the server reports it.
 // Other roles get 403 from the API and see nothing. Admins of an agency
-// also see the self-service phone page's notice for their agency
-// (/api/self-enroll/notices, self_enroll.go).
+// also see the self-service phone page's notice and the setup invites'
+// notice for their agency (/api/self-enroll/notices, self_enroll.go).
 (function () {
     // Paths shown in a notice's list at most (the rest are counted).
     const MAX_PATHS = 50;
@@ -111,7 +111,7 @@
                 const btn = document.createElement('button');
                 btn.className = 'btn-primary';
                 btn.textContent = 'Dismiss';
-                btn.addEventListener('click', () => dismissSelfEnroll(btn));
+                btn.addEventListener('click', () => dismissSelfEnroll(btn, n.id));
                 content.appendChild(btn);
             }
             if (n.action === 'show_dsync_skipped' && window.dirSyncShowSkipped) {
@@ -148,13 +148,15 @@
             });
     }
 
-    function dismissSelfEnroll(btn) {
+    // Dismisses the entries of one notice: the self-service page's, or the
+    // setup invites' (self_enroll.go, setup_invites.go).
+    function dismissSelfEnroll(btn, id) {
         btn.disabled = true;
         fetch('/api/self-enroll/notices/dismiss', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: '{}'
+            body: JSON.stringify({ id: id || '' })
         })
             .then(r => r.json())
             .then(d => {

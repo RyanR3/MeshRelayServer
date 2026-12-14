@@ -199,6 +199,8 @@ var apiRolePolicy = map[string]int{
 	"POST /api/users/{username}/sign-out-phones": allowAdmins,
 	"GET /api/server-identity":                   allowAdmins,
 	"POST /api/users/{username}/enroll":          allowAdmins,
+	"POST /api/users/{username}/invite":          allowAdmins, // setup_invites.go
+	"DELETE /api/users/{username}/invite":        allowAdmins,
 	// identity_api.go: scoped to the admin's agency, never super admins or
 	// oneself. Setting external IDs is super admin only (not listed).
 	"POST /api/users/{username}/disable":               allowAdmins,

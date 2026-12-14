@@ -318,7 +318,8 @@ func (s *Server) credStillValidLocked(agencyID, username string, user *UserAccou
 			et := s.enrollmentTokens[token]
 			return et != nil && et.Username == user.Username && et.AgencyID == user.AgencyID, false
 		default:
-			return !former && v != nil && user.Password == v, former
+			// The password, or the pending setup invite (setup_invites.go).
+			return !former && v != nil && (user.Password == v || (user.SetupInvite.holds(v) && user.SetupInvite.pendingAt(time.Now()))), former
 		}
 	}
 	return false, false
@@ -949,6 +950,7 @@ func (s *Server) SetAccountDisabled(req disableRequest, disable bool, reason str
 				delete(s.enrollmentTokens, t)
 			}
 		}
+		s.endSetupInviteLocked(u, "setup_invite_cancelled", "the account was disabled by "+req.callerName) // setup_invites.go (nil u: none)
 		// Its guests: every session ends now, whatever it joined as; an
 		// invite nobody has used yet is void (the QR it showed is deleted
 		// with the account and never works again, enabled or not).

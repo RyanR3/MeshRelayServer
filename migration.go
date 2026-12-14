@@ -189,6 +189,8 @@ func (s *Server) buildExport(scope string, withIdentity bool, by string) (*expor
 				fc.Devices = append([]string(nil), f.Devices...)
 				cp.FormerLogins = append(cp.FormerLogins, &fc)
 			}
+			// A pending setup invite stays on this server (setup_invites.go).
+			cp.SetupInvite = nil
 			p.Users = append(p.Users, &cp)
 		}
 	}
@@ -479,6 +481,7 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 		return nil, errors.New("too many phone keys")
 	}
 	cp := *u
+	cp.SetupInvite = nil // never imported: an invite is made on the server it is used on (setup_invites.go)
 	if cp.Role == "" {
 		cp.Role = "user"
 	}

@@ -137,6 +137,10 @@ type Config struct {
 	// matched to accounts only by the provider's subject; an old
 	// "self_enroll_match_username" key in config.json is ignored.
 	SelfEnroll bool `json:"self_enroll,omitempty"`
+	// SetupInviteMaxHours: the longest life, in hours, an admin may give a
+	// setup invite (setup_invites.go, docs/SETUP_INVITES.md). 0 = the
+	// default, 72; at most 720. MESHRELAY_SETUP_INVITE_MAX_HOURS overrides it.
+	SetupInviteMaxHours int `json:"setup_invite_max_hours,omitempty"`
 	// GuestEventsPerAgency caps the guest events an agency admin's agency
 	// may have at once (expired ones do not count; the server admin is not
 	// limited). 0 = the default, 100.

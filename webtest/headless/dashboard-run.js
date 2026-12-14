@@ -1064,6 +1064,72 @@
     ok(!$('dsyncApproveAllModal').classList.contains('active') && /2 agencies created/.test($('dsync-status-msg').textContent)
        && JSON.parse(JSON.stringify(window.__approveAll[1])).agencies[1].id === 'rescue-2', 'approve all: confirmed, window closed: ' + $('dsync-status-msg').textContent);
 
+    // Setup invites (setup_invites.go): the pending row with Cancel, and the
+    // Invite window (expiry choices within the server's maximum, the code
+    // sent separately or in the link, copy / e-mail / text / print).
+    navigateTo('users'); await wait(400);
+    const invRow = () => [...document.querySelectorAll('#users-table-body tr')].find(r => /Bob/.test(r.textContent) && !/user-group-row/.test(r.className));
+    const pend = invRow().querySelector('.invite-badge');
+    ok(pend && /^Invite pending, expires in 5h$/.test(pend.textContent) && /Made by ch<b>ief<\/b>/.test(pend.title) && !invRow().querySelector('.invite-pending b'),
+       'pending invite on the row, creator escaped: ' + (pend && pend.textContent));
+    ok(!/Invite pending/.test([...document.querySelectorAll('#users-table-body tr')].filter(r => /carol/.test(r.textContent)).map(r => r.textContent).join('')),
+       'no pending invite on a row without one');
+    window.__inviteCalls = [];
+    invRow().querySelector('.invite-cancel').click(); await wait(200);
+    ok(window.__inviteCalls[0] === 'DELETE /api/users/bob/invite?agency=fire' && /cancelled/.test($('user-status').textContent),
+       'Cancel sends DELETE: ' + window.__inviteCalls[0]);
+    const invBtn = [...invRow().querySelectorAll('button')].find(b => b.textContent === 'Invite');
+    ok(invBtn && [...invRow().querySelectorAll('button')].some(b => b.textContent === 'QR Code'), 'Invite button beside QR Code');
+    ok(!/>Invite</.test([...document.querySelectorAll('#users-table-body tr')].filter(r => /desk/.test(r.textContent)).map(r => r.innerHTML).join('')),
+       'no Invite button for a dispatch login');
+    invBtn.click(); await wait(100);
+    ok($('setupInviteModal').classList.contains('active') && $('setupInviteTitle').textContent === 'bob', 'Invite window opens for bob');
+    const hourOpts = [...$('setupInviteHours').options].map(o => o.value).join(',');
+    ok(hourOpts === '1,24,48' && $('setupInviteHours').value === '24', 'expiry choices within the 48 h maximum: ' + hourOpts);
+    ok(setupInviteHourChoices(72).join(',') === '1,24,72' && setupInviteHourChoices(12).join(',') === '1,12' && setupInviteHourChoices(1).join(',') === '1',
+       'expiry choices for other maximums');
+    const decode = (link) => {
+      const m = /\/setup#v1\.([A-Za-z0-9_-]+)$/.exec(link || '');
+      if (!m) return null;
+      let b = m[1].replace(/-/g, '+').replace(/_/g, '/'); while (b.length % 4) b += '=';
+      return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b), c => c.charCodeAt(0))));
+    };
+    // Sent separately: the link and messages carry no code.
+    $('setupInviteSeparate').checked = true;
+    window.__inviteCalls = [];
+    createSetupInvite(); await wait(300);
+    ok(window.__inviteCalls[0] === 'POST /api/users/bob/invite?agency=fire {"hours":24}', 'create posts the hours: ' + window.__inviteCalls[0]);
+    ok($('setupInviteResult').style.display !== 'none' && $('setupInviteForm').style.display === 'none' && $('setupInviteCode').textContent === 'abcde-fgh23',
+       'the code is shown once created');
+    const sep = decode($('setupInviteLink').value);
+    ok(sep && sep.username === 'bob' && sep.agency_id === 'fire' && sep.port === 5000 && sep.spk === 'ab'.repeat(32) && !('password' in sep) && typeof sep.server === 'string',
+       'separate: the link has the QR fields, no code: ' + JSON.stringify(sep));
+    const mail = $('setupInviteEmail').getAttribute('href'), sms = $('setupInviteText').getAttribute('href');
+    ok(/^mailto:\?subject=MeshRelay%20phone%20setup&body=/.test(mail) && !/abcde-fgh23/.test(decodeURIComponent(mail)) && /separate message/.test(decodeURIComponent(mail)),
+       'separate: e-mail without the code');
+    ok(/^sms:\?&body=/.test(sms) && !/abcde-fgh23/.test(decodeURIComponent(sms)), 'separate: text without the code');
+    copySetupInvite('code'); await wait(50);
+    copySetupInvite('link'); await wait(50);
+    ok(window.__copied[0] === 'abcde-fgh23' && window.__copied[1] === $('setupInviteLink').value && $('setupInviteCopied').textContent === 'Link copied.',
+       'copy code and link: ' + window.__copied.join(' | '));
+    printSetupSheet(); await wait(50);
+    ok(window.__printed === 1 && $('setupSheetCode').textContent === 'abcde-fgh23' && $('setupSheetUser').textContent === 'bob' && $('setupSheetAgency').textContent === 'fire'
+       && $('setupSheetExpiry').textContent !== '', 'print: the sheet carries server, user, code and expiry');
+    closeSetupInvite();
+    ok(!$('setupInviteModal').classList.contains('active') && $('setupInviteCode').textContent === '' && $('setupInviteLink').value === '' && $('setupSheetCode').textContent === '',
+       'closing clears the code from the page');
+    // With the code in the link.
+    showSetupInvite('bob', 'fire'); await wait(50);
+    ok(!$('setupInviteSeparate').checked && $('setupInviteForm').style.display === '', 'the window starts over');
+    $('setupInviteHours').value = '1';
+    createSetupInvite(); await wait(300);
+    const withCode = decode($('setupInviteLink').value);
+    ok(window.__inviteCalls[1] === 'POST /api/users/bob/invite?agency=fire {"hours":1}' && withCode && withCode.password === 'abcde-fgh23',
+       'with the code: the link carries it: ' + JSON.stringify(withCode));
+    ok(/abcde-fgh23/.test(decodeURIComponent($('setupInviteEmail').getAttribute('href'))) && /abcde-fgh23/.test(decodeURIComponent($('setupInviteText').getAttribute('href'))),
+       'with the code: e-mail and text carry it');
+    closeSetupInvite();
+
     // The create window at this (laptop) size.
     await guestWindowSize('laptop');
 

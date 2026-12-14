@@ -151,6 +151,7 @@ func (s *Server) webRouter() *mux.Router {
 	s.registerSecurityNoticeRoutes(api) // security_notices.go
 	s.registerDirectorySyncRoutes(api)  // directory_sync_api.go
 	s.registerSelfEnrollRoutes(r, api)  // self_enroll.go: /enroll pages, own session
+	s.registerSetupRoutes(r)            // setup_invites.go: the static /setup page
 	api.HandleFunc("/logout", s.handleLogout).Methods("POST")
 	api.HandleFunc("/stats", s.handleStats).Methods("GET")
 	api.HandleFunc("/clients", s.handleClients).Methods("GET")
@@ -172,6 +173,9 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/users/{username}/password", s.handleUpdatePassword).Methods("PUT")
 	api.HandleFunc("/users/{username}/role", s.handleUpdateRole).Methods("PUT")
 	api.HandleFunc("/users/{username}/enroll", s.handleGenerateEnrollToken).Methods("POST")
+	// Setup invites (setup_invites.go): the QR code's rules.
+	api.HandleFunc("/users/{username}/invite", s.handleCreateSetupInvite).Methods("POST")
+	api.HandleFunc("/users/{username}/invite", s.handleCancelSetupInvite).Methods("DELETE")
 	api.HandleFunc("/users/{username}/sign-out-phones", s.handleSignOutPhones).Methods("POST")
 	api.HandleFunc("/users/{username}/clear-signin-lock", s.requireSuperAdmin(s.handleClearSignInGuard)).Methods("POST")
 	// Identity (identity_api.go): disable/enable, former logins, external IDs.
@@ -391,6 +395,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			path == "/api/oidc/config" || path == "/api/oidc/login" || path == "/api/oidc/callback" ||
 			path == "/api/managed/tak" ||
 			selfEnrollPublicPath(path) || // self_enroll.go: its own session, never this one
+			setupPublicPath(path) || // setup_invites.go: a static page, no session at all
 			webGuestPublicPath(path) || // web_guest.go: the event token, never this session
 			path == "/login.html" || path == "/dispatch.html" || path == "/dispatch" || path == "/command" ||
 			path == "/dispatch.js" || path == "/dispatch.css" ||
@@ -741,6 +746,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	admin, exists := s.webAdmins[session.adminKey]
 	mustChange := exists && admin.MustChangePassword
+	inviteMax := s.setupInviteMaxHoursLocked() // setup_invites.go
 	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -751,6 +757,8 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		"agency_id":            session.AgencyID,
 		"must_change_password": mustChange,
 		"ptt_port":             s.config.PTTPort,
+		// The longest setup invite this server allows (the Invite window).
+		"setup_invite_max_hours": inviteMax,
 	})
 }
 
@@ -1969,6 +1977,8 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	adminPasswordChanged := false
 	if newPw != nil {
 		user.Password, user.PasswordHash = newPw, ""
+		// A password reset ends a pending setup invite (setup_invites.go).
+		s.endSetupInviteLocked(user, "setup_invite_cancelled", "the password was reset by "+session.Username)
 		// The old password's phone sessions end; QR-enrolled phones keep
 		// their own keys.
 		kicks = append(kicks, s.takeSessionsLocked(oldKey, func(c string) bool { return c == credPassword })...)
@@ -2032,11 +2042,17 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 					username, newAgency, username, newUsername)
 			}
 		}
-		// QR codes shown for the old name are void (a QR names the account).
+		// QR codes shown for the old name are void (a QR names the account),
+		// and so is a setup invite (its code was made for the old name).
 		for t, et := range s.enrollmentTokens {
 			if !et.IsGuest && et.Username == username && et.AgencyID == agencyID {
 				delete(s.enrollmentTokens, t)
 			}
+		}
+		if newAgency != agencyID {
+			s.endSetupInviteLocked(user, "setup_invite_cancelled", "the account was moved to "+newAgency+" by "+session.Username)
+		} else {
+			s.endSetupInviteLocked(user, "setup_invite_cancelled", "the account was renamed to "+newUsername+" by "+session.Username)
 		}
 		// Guests this account invited from the app stay tied to it (they
 		// keep counting against it, and are cut off while it is disabled,

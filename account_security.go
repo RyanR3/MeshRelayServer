@@ -330,6 +330,7 @@ func (s *Server) SignOutDevices(agencyID, username string) (int, error) {
 			delete(s.enrollmentTokens, t)
 		}
 	}
+	s.endSetupInviteLocked(user, "setup_invite_cancelled", "the account's phones were signed out") // setup_invites.go
 	kicks := s.takeAccountSessionsLocked(key)
 	err := s.saveUsers()
 	s.mu.Unlock()

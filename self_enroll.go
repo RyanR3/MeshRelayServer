@@ -129,7 +129,28 @@ type enrollSession struct {
 type selfEnrollNotice struct {
 	at                 time.Time
 	agency, user, from string
-	devices            int // enrolled phones the account had before
+	devices            int    // enrolled phones the account had before
+	via                string // "" = a code from the page; noticeViaInvite = a setup invite (setup_invites.go)
+}
+
+// noticeViaInvite marks a notice entry for a phone set up with a setup
+// invite: listed in its own notice, setupInviteNoticeID.
+const noticeViaInvite = "invite"
+
+const (
+	selfEnrollNoticeID  = "self_enroll_new_phones"
+	setupInviteNoticeID = "setup_invite_new_phones"
+)
+
+// addEnrollNotice adds an entry to the dashboard notices (pruned, capped).
+func (s *Server) addEnrollNotice(n selfEnrollNotice) {
+	st := &s.selfEnroll
+	st.mu.Lock()
+	st.notices = append(pruneSelfEnrollNotices(st.notices, n.at), n)
+	if len(st.notices) > selfEnrollNoticesMax {
+		st.notices = append([]selfEnrollNotice(nil), st.notices[len(st.notices)-selfEnrollNoticesMax:]...)
+	}
+	st.mu.Unlock()
 }
 
 func (st *selfEnrollState) initLocked() {
@@ -1143,15 +1164,7 @@ func (s *Server) selfEnrollCodeUsedLocked(u *UserAccount, addr *net.UDPAddr, had
 	if hadDevices == 0 && len(told) == 0 {
 		return
 	}
-	now := time.Now()
-	st := &s.selfEnroll
-	st.mu.Lock()
-	st.notices = append(pruneSelfEnrollNotices(st.notices, now),
-		selfEnrollNotice{at: now, agency: u.AgencyID, user: u.Username, from: from, devices: hadDevices})
-	if len(st.notices) > selfEnrollNoticesMax {
-		st.notices = append([]selfEnrollNotice(nil), st.notices[len(st.notices)-selfEnrollNoticesMax:]...)
-	}
-	st.mu.Unlock()
+	s.addEnrollNotice(selfEnrollNotice{at: time.Now(), agency: u.AgencyID, user: u.Username, from: from, devices: hadDevices})
 	log.Printf("Self-service enrolment: another phone set up for %q [%s] from %s (it had %d enrolled, %d online were told)",
 		u.Username, u.AgencyID, from, hadDevices, len(told))
 	s.activityLog.Add("self_enroll", u.Username, fmt.Sprintf("Another phone set up for %s [%s] with a self-service code from %s (the account already had a phone)",
@@ -1170,13 +1183,49 @@ func pruneSelfEnrollNotices(ns []selfEnrollNotice, now time.Time) []selfEnrollNo
 // selfEnrollNoticeFor: the dashboard notice for a super admin (every agency)
 // or an agency's admin (agency), or nil when there is nothing to show.
 func (s *Server) selfEnrollNoticeFor(agency string, super bool) *securityNotice {
+	lines := s.enrollNoticeLines(agency, super, "")
+	if len(lines) == 0 {
+		return nil
+	}
+	return &securityNotice{
+		ID:    selfEnrollNoticeID,
+		Title: "Phones added through the self-service page",
+		Text: "A code from the self-service phone page set up another phone for these accounts, which already had one. " +
+			"Their phones that were online got a text about it. If one was not expected, sign out that account's phones " +
+			"(Sign out phones on the Users page) and ask the person. Entries are kept for 7 days.",
+		Action: "dismiss_self_enroll",
+		Paths:  lines,
+	}
+}
+
+// setupInviteNoticeFor: the same for phones set up with a setup invite on
+// accounts that already had an enrolled phone (setup_invites.go).
+func (s *Server) setupInviteNoticeFor(agency string, super bool) *securityNotice {
+	lines := s.enrollNoticeLines(agency, super, noticeViaInvite)
+	if len(lines) == 0 {
+		return nil
+	}
+	return &securityNotice{
+		ID:    setupInviteNoticeID,
+		Title: "Phones added with a setup invite",
+		Text: "A setup invite set up another phone for these accounts, which already had one. If one was not expected, " +
+			"sign out that account's phones (Sign out phones on the Users page) and ask the person. Entries are kept for 7 days.",
+		Action: "dismiss_self_enroll",
+		Paths:  lines,
+	}
+}
+
+// enrollNoticeLines: the notice entries of kind via the caller sees,
+// newest first.
+func (s *Server) enrollNoticeLines(agency string, super bool, via string) []string {
 	st := &s.selfEnroll
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	st.notices = pruneSelfEnrollNotices(st.notices, time.Now())
 	var lines []string
 	for i := len(st.notices) - 1; i >= 0; i-- { // newest first
 		n := st.notices[i]
-		if !super && n.agency != agency {
+		if (!super && n.agency != agency) || n.via != via {
 			continue
 		}
 		had := "it had a phone online"
@@ -1187,19 +1236,7 @@ func (s *Server) selfEnrollNoticeFor(agency string, super bool) *securityNotice 
 		}
 		lines = append(lines, fmt.Sprintf("%s UTC: %s [%s], from %s (%s)", n.at.UTC().Format("2006-01-02 15:04"), n.user, n.agency, n.from, had))
 	}
-	st.mu.Unlock()
-	if len(lines) == 0 {
-		return nil
-	}
-	return &securityNotice{
-		ID:    "self_enroll_new_phones",
-		Title: "Phones added through the self-service page",
-		Text: "A code from the self-service phone page set up another phone for these accounts, which already had one. " +
-			"Their phones that were online got a text about it. If one was not expected, sign out that account's phones " +
-			"(Sign out phones on the Users page) and ask the person. Entries are kept for 7 days.",
-		Action: "dismiss_self_enroll",
-		Paths:  lines,
-	}
+	return lines
 }
 
 // GET /api/self-enroll/notices: {"notices": [...]} (admins).
@@ -1211,11 +1248,15 @@ func (s *Server) handleSelfEnrollNotices(w http.ResponseWriter, r *http.Request)
 	if n := s.selfEnrollNoticeFor(agency, super); n != nil {
 		notices = append(notices, *n)
 	}
+	if n := s.setupInviteNoticeFor(agency, super); n != nil {
+		notices = append(notices, *n)
+	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"notices": notices})
 }
 
-// POST /api/self-enroll/notices/dismiss: removes the entries the caller sees
-// (a super admin: all; an agency admin: their agency's).
+// POST /api/self-enroll/notices/dismiss {"id": notice id}: removes the
+// entries of that notice the caller sees (a super admin: all; an agency
+// admin: their agency's). No id: both notices.
 func (s *Server) handleDismissSelfEnrollNotices(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	agency, super := s.callerAgency(r)
@@ -1223,12 +1264,17 @@ func (s *Server) handleDismissSelfEnrollNotices(w http.ResponseWriter, r *http.R
 		writeJSONError(w, http.StatusForbidden, "admin access required")
 		return
 	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req) // an empty body: both
 	st := &s.selfEnroll
 	st.mu.Lock()
 	kept := st.notices[:0:0]
 	gone := 0
 	for _, n := range st.notices {
-		if super || n.agency == agency {
+		mine := req.ID == "" || (req.ID == setupInviteNoticeID) == (n.via == noticeViaInvite)
+		if mine && (super || n.agency == agency) {
 			gone++
 			continue
 		}

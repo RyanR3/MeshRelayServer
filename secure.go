@@ -781,13 +781,15 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 	// name only (identity.go).
 	type candCred struct {
 		user     *UserAccount
-		stored   *Verifier // a stored verifier (password, device key)
+		stored   *Verifier // a stored verifier (password, device key, setup invite)
 		tokHash  string    // or a QR token's hash, verified from the cache
 		token    string
 		deviceID string
+		invite   bool // stored is the account's pending setup invite's (setup_invites.go)
 	}
 	var creds []candCred
 	var accts []string
+	var invites []setupInviteTry // pending invites a wrong credential counts against
 	tag := s.identityTag()
 	s.mu.RLock()
 	candidates := s.signInCandidatesLocked(agency, username)
@@ -809,7 +811,24 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		}
 		for t, et := range s.enrollmentTokens {
 			if et.Username == u.Username && et.AgencyID == u.AgencyID && enrollTokenUsable(et, addr, now) {
+				if et.invite != nil {
+					// A setup invite in its retry grace: its own verifiers.
+					for _, v := range et.invite.Verifiers {
+						if v.usableFor(username, tag) {
+							creds = append(creds, candCred{user: u, stored: v, token: t})
+						}
+					}
+					continue
+				}
 				creds = append(creds, candCred{user: u, tokHash: hashPassword(et.Token), token: t})
+			}
+		}
+		if inv := u.SetupInvite; inv.pendingAt(now) {
+			invites = append(invites, setupInviteTry{user: u, invite: inv})
+			for _, v := range inv.Verifiers {
+				if v.usableFor(username, tag) {
+					creds = append(creds, candCred{user: u, stored: v, invite: true})
+				}
 			}
 		}
 	}
@@ -828,10 +847,12 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		// a QR token cannot be guessed, so a phone signing in with one is
 		// still let in; passwords are not checked at all (right and wrong get
 		// the same answer, so the lock still stops guessing), and nothing is
-		// counted against the account.
+		// counted against the account. A setup invite's code is let in too:
+		// every wrong try counts against the invite, which ends after
+		// setupInviteMaxWrongTries (setup_invites.go).
 		var keys []candCred
 		for _, c := range creds {
-			if c.deviceID != "" || c.token != "" {
+			if c.deviceID != "" || c.token != "" || c.invite {
 				keys = append(keys, c)
 			}
 		}
@@ -875,6 +896,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		if s.pttAuthLimit.failedAddress(ip) {
 			s.preauthLog.printf(preauthAuthFail, addr.IP, "Auth lockout: too many failed device-key or QR sign-ins (user %q from %s)", username, addr)
 		}
+		s.setupInviteWrongTries(invites, username, addr)
 		fail("Too many attempts — try again in a few minutes")
 		return
 	}
@@ -887,6 +909,7 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		if s.pttAuthLimit.failed(ip, accts...) {
 			s.preauthLog.printf(preauthAuthFail, addr.IP, "Auth lockout: too many wrong passwords (user %q from %s)", username, addr)
 		}
+		s.setupInviteWrongTries(invites, username, addr)
 		fail("Invalid username or password")
 		return
 	}
@@ -894,9 +917,10 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 	if s.testSecAfterVerify != nil {
 		s.testSecAfterVerify() // test-only: an admin acts while the lock is released
 	}
-	// A one-time QR gets a new device key: made before the lock is taken.
+	// A one-time QR (or setup invite) gets a new device key: made before
+	// the lock is taken.
 	var newKey *preparedDeviceKey
-	if match.token != "" {
+	if match.token != "" || match.invite {
 		if newKey, err = s.newPreparedDeviceKey(username); err != nil {
 			fail("Server error — try again")
 			return
@@ -959,7 +983,17 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 		fail("Invalid username or password")
 		return
 	}
-	msg, err := s.completeSignInLocked(user, match.token, match.deviceID, addr, newKey)
+	usedToken := match.token
+	if match.invite {
+		// The invite is spent by this sign-in: from here on it is a one-time
+		// record like a used QR token (setup_invites.go).
+		if usedToken = s.useSetupInviteLocked(user); usedToken == "" {
+			s.mu.Unlock()
+			fail("Server error — try again")
+			return
+		}
+	}
+	msg, err := s.completeSignInLocked(user, usedToken, match.deviceID, addr, newKey)
 	if err == nil {
 		if sess, ok := s.authSessions[addr.String()]; ok {
 			sess.client = clientName

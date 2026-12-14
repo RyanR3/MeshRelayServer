@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+   Copyright (C) 2026 R3 Systems
+
+   Phone setup page (/setup, setup_invites.go): the look of the self-service
+   enrolment page, on its own (the page loads no other style sheet). */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+[hidden] { display: none !important; }
+
+body.setup-page {
+    min-height: 100vh;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 24px 12px;
+    background: #070A0F;
+    color: #C9D1D9;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.45;
+}
+
+.setup-card {
+    background: #0D1117;
+    border: 1px solid #1E2733;
+    border-radius: 14px;
+    padding: 32px 24px;
+    width: 100%;
+    max-width: 440px;
+    text-align: center;
+}
+
+.setup-logo {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    margin-bottom: 12px;
+}
+
+.setup-card h1 {
+    font-size: 22px;
+    font-weight: 700;
+    color: #F0F6FC;
+    margin-bottom: 12px;
+}
+
+.setup-card h2 {
+    font-size: 16px;
+    font-weight: 600;
+    color: #F0F6FC;
+    margin: 28px 0 6px;
+}
+
+.setup-card p {
+    color: #8B949E;
+    font-size: 14px;
+    margin-bottom: 16px;
+}
+
+.setup-card p.setup-small {
+    font-size: 13px;
+    margin: 8px 0 12px;
+}
+
+.setup-btn {
+    display: block;
+    width: 100%;
+    padding: 12px;
+    margin-top: 8px;
+    background: #1F6FEB;
+    color: #FFF;
+    border: none;
+    border-radius: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.setup-btn:hover { background: #1A5BCC; }
+
+.setup-btn-secondary {
+    background: #1A2230;
+    color: #C9D1D9;
+    border: 1px solid #2A3441;
+}
+
+.setup-btn-secondary:hover { background: #212D3B; }
+
+.setup-fields {
+    text-align: left;
+    background: #0A0E14;
+    border: 1px solid #1E2733;
+    border-radius: 8px;
+    padding: 12px 14px;
+}
+
+.setup-fields dt {
+    font-size: 12px;
+    color: #8B949E;
+    margin-top: 8px;
+}
+
+.setup-fields dt:first-child { margin-top: 0; }
+
+.setup-fields dd {
+    font-size: 15px;
+    color: #F0F6FC;
+    word-break: break-all;
+}
+
+.setup-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+.setup-code {
+    font-size: 20px;
+    letter-spacing: 0.08em;
+    color: #58A6FF;
+}
+
+.setup-fields dd.setup-ask {
+    font-family: inherit;
+    font-size: 14px;
+    letter-spacing: normal;
+    color: #C9D1D9;
+}
+
+.setup-other {
+    margin-top: 20px;
+    text-align: left;
+    font-size: 14px;
+}
+
+.setup-other summary {
+    cursor: pointer;
+    color: #58A6FF;
+}
+
+.setup-qr {
+    display: flex;
+    justify-content: center;
+    background: #FFF;
+    padding: 12px;
+    border-radius: 8px;
+    margin: 8px auto 0;
+    width: fit-content;
+    max-width: 100%;
+}
+
+.setup-qr img, .setup-qr canvas { max-width: 100%; height: auto; }

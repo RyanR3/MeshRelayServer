@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=36">
+    <link rel="stylesheet" href="style.css?v=37">
     <script src="vendor/qrcodejs/qrcode.min.js"></script>
     <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
@@ -1607,6 +1607,53 @@
         </div>
     </div>
 
+    <!-- Setup invite (setup_invites.go): a one-time code or link for a phone that is not here -->
+    <div id="setupInviteModal" class="modal">
+        <div class="modal-content">
+            <h2>Setup invite for <span id="setupInviteTitle"></span></h2>
+            <div id="setupInviteForm">
+                <p class="modal-subtitle">A one-time code that sets up one phone for this account, for someone who is not here to scan a QR code. Send it as a link, or as a code to type.</p>
+                <div id="setupInviteError" class="status-message error" style="display:none;"></div>
+                <label class="modal-field-label" for="setupInviteHours">Expires after</label>
+                <select id="setupInviteHours" class="invite-hours"></select>
+                <label class="invite-check">
+                    <input type="checkbox" id="setupInviteSeparate">
+                    <span>Send the code separately (the link does not carry it; the person types the code)</span>
+                </label>
+                <p class="modal-hint">Making an invite replaces one that is still pending. The account's password is not changed.</p>
+                <div class="modal-actions">
+                    <button class="btn-primary" id="setupInviteCreate" onclick="createSetupInvite()">Create invite</button>
+                    <button class="btn-secondary" onclick="closeSetupInvite()">Cancel</button>
+                </div>
+            </div>
+            <div id="setupInviteResult" style="display:none;">
+                <p class="modal-subtitle">Shown only now: copy or send it before closing this window. It works once, for one phone.</p>
+                <div class="qr-credentials">
+                    <div class="qr-field">
+                        <div class="qr-label">Setup code</div>
+                        <div id="setupInviteCode" class="qr-value mono invite-code"></div>
+                    </div>
+                    <div class="qr-field">
+                        <div class="qr-label">Link <span id="setupInviteLinkNote"></span></div>
+                        <input type="text" id="setupInviteLink" class="invite-link" readonly>
+                    </div>
+                    <div id="setupInviteExpiry" class="qr-expiry active"></div>
+                </div>
+                <div class="invite-actions">
+                    <button class="btn-action edit" onclick="copySetupInvite('link')">Copy link</button>
+                    <button class="btn-action edit" onclick="copySetupInvite('code')">Copy code</button>
+                    <a id="setupInviteEmail" class="btn-action edit" href="#">Email</a>
+                    <a id="setupInviteText" class="btn-action edit" href="#">Text</a>
+                    <button class="btn-action edit" onclick="printSetupSheet()">Print setup sheet</button>
+                </div>
+                <div id="setupInviteCopied" class="modal-hint" role="status"></div>
+                <div class="modal-actions">
+                    <button class="btn-secondary" onclick="closeSetupInvite()">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Change Admin Password Modal (forced on first login — non-dismissible) -->
     <div id="changeAdminPasswordModal" class="modal">
         <div class="modal-content">
@@ -1914,9 +1961,24 @@
         </div>
     </div>
 
-    <script src="app.js?v=79"></script>
-    <script src="notices.js?v=5"></script>
+    <script src="app.js?v=80"></script>
+    <script src="notices.js?v=6"></script>
     <script src="directory_sync.js?v=7"></script>
     <script src="enroll-settings.js?v=3"></script>
+    <!-- The printed setup sheet of a setup invite: shown only when printing -->
+    <div id="setupSheet" class="setup-sheet" aria-hidden="true">
+        <h1>MeshRelay phone setup</h1>
+        <p>Install MeshRelay on your phone, open it and scan this code (first start, or Settings: Scan server login QR code). Or enter the details below in Settings.</p>
+        <div id="setupSheetQr" class="setup-sheet-qr"></div>
+        <dl>
+            <dt>Server address</dt><dd id="setupSheetServer"></dd>
+            <dt>Port</dt><dd id="setupSheetPort"></dd>
+            <dt>Agency ID</dt><dd id="setupSheetAgency"></dd>
+            <dt>Login username</dt><dd id="setupSheetUser"></dd>
+            <dt>Password (one-time setup code)</dt><dd id="setupSheetCode" class="setup-sheet-code"></dd>
+            <dt>Expires</dt><dd id="setupSheetExpiry"></dd>
+        </dl>
+        <p>The code works once, for one phone. After the first sign-in the phone keeps its own key.</p>
+    </div>
 </body>
 </html>

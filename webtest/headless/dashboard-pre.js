@@ -270,7 +270,7 @@ window.fetch = async (url, opts) => {
     return listAnswer([{ id: 'm1', channel: 50, channel_name: 'Mutual One', agencies: ['fire', 'ems'], agency_names: ['Fire Dept', 'EMS'] }]);
   }
   if (url.startsWith('/api/my-agency/discovery')) return json({ discoverable: true, agency_name: 'Fire Dept' });
-  if (url.startsWith('/api/session')) return json({ authenticated: true, valid: true, role: 'super_admin', agency_id: '', username: 'root', ptt_port: 5000 });
+  if (url.startsWith('/api/session')) return json({ authenticated: true, valid: true, role: 'super_admin', agency_id: '', username: 'root', ptt_port: 5000, setup_invite_max_hours: 48 });
   if (url.startsWith('/api/agencies')) return json([{ id: 'fire', name: 'Fire Dept', external_source: 'directory', external_id: 'g-<b>7</b>' }, { id: 'ems', name: 'EMS' }]);
   if (url.startsWith('/api/user-migration/export')) {
     window.__exportBody = JSON.parse(opts.body);
@@ -331,6 +331,17 @@ window.fetch = async (url, opts) => {
   // password admin who can be switched, a single sign-on role whose agency
   // needs escaping, and an account with neither.
   // What the server sends an agency admin: no super admin, merged or not.
+  // Setup invites (setup_invites.go): create and cancel.
+  if (/^\/api\/users\/[^/?]+\/invite\?/.test(url)) {
+    window.__inviteCalls.push(method + ' ' + url + (opts && opts.body ? ' ' + opts.body : ''));
+    if (method === 'POST') {
+      const hours = JSON.parse(opts.body).hours;
+      return json({ code: 'abcde-fgh23', expires_at: new Date(Date.now() + hours * 3600000).toISOString(),
+                    username: decodeURIComponent(url.split('/')[3]), agency_id: 'fire', hours: hours });
+    }
+    return json({ status: 'ok' });
+  }
+  if (url.startsWith('/api/server-identity')) return json({ public_key: 'ab'.repeat(32), fingerprint: 'abababababababababab' });
   if (url.startsWith('/api/users') && window.__ssoUsers === 'agency') return json([
     { username: 'zoe', agency_id: 'police', role: 'user' },
     { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'agency_admin', sso_agency: 'police' }]);
@@ -339,7 +350,9 @@ window.fetch = async (url, opts) => {
     { username: 'olga', agency_id: 'police', role: 'admin', can_switch_to_sso: true },
     { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'dispatch', sso_agency: 'p<b>x</b>' },
     { username: 'zoe', agency_id: 'police', role: 'user' }]);
-  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1, password_state: 'reset needed' },
+  if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1, password_state: 'reset needed',
+      // A pending setup invite (setup_invites.go), made by someone with a hostile name.
+      setup_invite: { expires_at: new Date(Date.now() + 5 * 3600000 + 60000).toISOString(), created_at: '2026-12-14T08:00:00Z', created_by: 'ch<b>ief</b>' } },
     // Guests bob invited from the app (identity.go): one cut off only through
     // its inviter, one also disabled directly. They are in police: bob has
     // moved to fire since (the guests stay, still tied to him).
@@ -377,6 +390,12 @@ window.fetch = async (url, opts) => {
   return json({});
 };
 window.__approveAll = [];
+window.__inviteCalls = [];
+window.__printed = 0;
+window.print = () => { window.__printed++; };
+// The clipboard (a headless browser may never answer it).
+window.__copied = [];
+Object.defineProperty(navigator, 'clipboard', { value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } } });
 class FakeWS { constructor() { this.readyState = 0; } send() {} close() {} }
 FakeWS.OPEN = 1;
 window.WebSocket = FakeWS;

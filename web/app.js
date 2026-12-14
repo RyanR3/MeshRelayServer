@@ -12,6 +12,8 @@ let currentRole = '';
 let currentAgencyId = '';
 let currentUsername = ''; // the signed-in dashboard account (identity: no Disable on oneself)
 let pttPort = 5000;
+// The longest setup invite this server allows, in hours (/api/session).
+let setupInviteMaxHours = 72;
 let agenciesList = []; // cached for dropdowns
 let connectedClients = []; // updated by WebSocket for online status
 let allUsers = []; // full user list for pagination
@@ -1687,6 +1689,12 @@ function renderUsersTable(items) {
         const dirCallsignCell = dirOwned && user.directory_callsign
             ? escapeHtml(user.directory_callsign)
             : '<span style="color:#8B949E;">—</span>';
+        // A pending setup invite (setup_invites.go): when it ends, who made
+        // it, and Cancel. Never the code.
+        const inv = user.setup_invite;
+        const inviteBadge = inv && Date.parse(inv.expires_at) > Date.now()
+            ? `<div class="invite-pending"><span class="invite-badge" title="${escapeHtml(`Made by ${inv.created_by || '?'}${inv.created_at ? ' on ' + new Date(inv.created_at).toLocaleString() : ''}; expires ${new Date(inv.expires_at).toLocaleString()}`)}">Invite pending, expires in ${escapeHtml(inviteLeftText(Date.parse(inv.expires_at) - Date.now()))}</span> <button class="btn-link invite-cancel" onclick="cancelSetupInvite(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Cancel</button></div>`
+            : '';
         const former = user.former_logins || [];
         const formerBadge = former.length
             ? `<div><span class="former-badge" title="${escapeHtml('Phones enrolled before a rename still sign in with: ' + former.map(f => f.name + (f.agency_id !== user.agency_id ? ' [' + f.agency_id + ']' : '')).join(', '))}">Formerly ${escapeHtml(former.map(f => f.name).join(', '))}</span></div>`
@@ -1728,6 +1736,7 @@ function renderUsersTable(items) {
         const actionButtons = isDispatch
             ? `${toggleBtn}${switchBtn}<button class="btn-action delete" onclick="deleteUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Delete</button>`
             : `<button class="btn-action qr" onclick="showQRCode(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">QR Code</button>
+               <button class="btn-action qr" title="A one-time code or link to set up a phone that is not here" onclick="showSetupInvite(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Invite</button>
                <button class="btn-action edit" onclick="showEditUser(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Edit</button>
                ${devs.length || online ? `<button class="btn-action edit" title="Remove this account's QR phone keys and disconnect every phone signed in to it" onclick="signOutPhones(${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})">Sign out phones</button>` : ''}
                ${toggleBtn}
@@ -1743,7 +1752,7 @@ function renderUsersTable(items) {
             <tr class="${user.disabled ? 'user-disabled' : ''}">
                 <td><div class="user-avatar" style="background: ${avatarColor};">${escapeHtml(initial)}</div></td>
                 <td class="user-name-cell">${safeName || '<span style="color:#8B949E;">—</span>'}</td>
-                <td class="nowrap"><strong>${safeUsername}</strong>${dirBadge}${disabledBadge}${pwBadge}${guestBadge}${phonesBadge}${formerBadge}</td>
+                <td class="nowrap"><strong>${safeUsername}</strong>${dirBadge}${disabledBadge}${pwBadge}${guestBadge}${phonesBadge}${inviteBadge}${formerBadge}</td>
                 ${anyDir ? `<td class="nowrap">${dirCallsignCell}</td>` : ''}
                 <td style="text-align: center;">${statusDot}</td>
                 ${agencyCol}
@@ -2940,6 +2949,215 @@ function startExpiryCountdown(seconds) {
 // Legacy function kept for compatibility
 function showQRCodeWithData(username, password, agencyId) {
     showQRCodeWithEnrollment(username, password, agencyId);
+}
+
+// --- Setup invites (setup_invites.go, docs/SETUP_INVITES.md) ---
+//
+// A one-time code for a phone that is not here: sent as a link to the
+// public /setup page, whose fragment (never sent to a server) carries the
+// QR code's fields and, unless sent separately, the code. The code is shown
+// once, in this window, and cleared when it closes.
+
+let setupInvite = null; // { username, agency, code, expiresAt, separate, link }
+
+function inviteLeftText(ms) {
+    if (ms <= 0) return 'a moment';
+    if (ms < 3600000) return `${Math.max(1, Math.round(ms / 60000))}m`;
+    if (ms < 2 * 86400000) return `${Math.round(ms / 3600000)}h`;
+    return `${Math.round(ms / 86400000)}d`;
+}
+
+// The choices of the Expires list: 1 hour, 24 hours, 72 hours, none past
+// the server's longest (which is offered itself when it is in between).
+function setupInviteHourChoices(max) {
+    const out = [1, 24, 72].filter(h => h <= max);
+    if (!out.includes(max) && max > 1 && max < 72) out.push(max);
+    return out.sort((a, b) => a - b);
+}
+
+function showSetupInvite(username, agency) {
+    setupInvite = { username, agency: agency || currentAgencyId || 'default' };
+    document.getElementById('setupInviteTitle').textContent = username;
+    const sel = document.getElementById('setupInviteHours');
+    const choices = setupInviteHourChoices(setupInviteMaxHours);
+    sel.innerHTML = choices.map(h => `<option value="${h}">${h === 1 ? '1 hour' : h + ' hours'}</option>`).join('');
+    sel.value = String(choices.includes(24) ? 24 : choices[choices.length - 1]);
+    document.getElementById('setupInviteSeparate').checked = false;
+    document.getElementById('setupInviteError').style.display = 'none';
+    document.getElementById('setupInviteCreate').disabled = false;
+    document.getElementById('setupInviteForm').style.display = '';
+    document.getElementById('setupInviteResult').style.display = 'none';
+    showModal('setupInviteModal');
+}
+
+// closeSetupInvite clears the code from the page.
+function closeSetupInvite() {
+    closeModal('setupInviteModal');
+    setupInvite = null;
+    ['setupInviteCode', 'setupInviteExpiry', 'setupInviteCopied', 'setupSheetCode'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '';
+    });
+    document.getElementById('setupInviteLink').value = '';
+    document.getElementById('setupInviteEmail').setAttribute('href', '#');
+    document.getElementById('setupInviteText').setAttribute('href', '#');
+    const qr = document.getElementById('setupSheetQr');
+    if (qr) qr.innerHTML = '';
+}
+
+// base64url of UTF-8 text, no padding.
+function b64url(text) {
+    const bytes = new TextEncoder().encode(text);
+    let bin = '';
+    bytes.forEach(b => { bin += String.fromCharCode(b); });
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// The setup details: the dashboard QR code's fields (and the code).
+function setupInviteFields(inv, withCode) {
+    const o = { server: window.location.hostname, port: pttPort, username: inv.username };
+    if (withCode) o.password = inv.code;
+    if (inv.agency) o.agency_id = inv.agency;
+    if (serverIdentity && serverIdentity.public_key) o.spk = serverIdentity.public_key;
+    return o;
+}
+
+// The link to the /setup page; the details ride in the fragment.
+function setupInviteLink(inv) {
+    const o = setupInviteFields(inv, !inv.separate);
+    const payload = { server: o.server, port: o.port, username: o.username };
+    if (o.agency_id) payload.agency_id = o.agency_id;
+    if (o.spk) payload.spk = o.spk;
+    if (o.password) payload.password = o.password;
+    return `${window.location.origin}/setup#v1.${b64url(JSON.stringify(payload))}`;
+}
+
+function setupInviteMessage(inv, short) {
+    const when = new Date(inv.expiresAt).toLocaleString();
+    const codeLine = inv.separate ? 'Your setup code comes in a separate message.' : `Setup code: ${inv.code}`;
+    if (short) {
+        return `MeshRelay setup for ${inv.username}: open ${inv.link} on your phone. ${codeLine} It works once and expires ${when}.`;
+    }
+    return [
+        `You are invited to set up MeshRelay on your phone (login: ${inv.username}).`,
+        '',
+        '1. Install MeshRelay: https://github.com/RyanR3/MeshRelay/releases/latest',
+        `2. Open this link on the phone: ${inv.link}`,
+        '',
+        'Or type these in MeshRelay\'s Settings:',
+        `Server address: ${window.location.hostname}`,
+        `Port: ${pttPort}`,
+        `Agency ID: ${inv.agency}`,
+        `Login username: ${inv.username}`,
+        inv.separate ? 'Password: the setup code, which comes in a separate message.' : `Password (one-time setup code): ${inv.code}`,
+        '',
+        `The code works once, for one phone, and expires ${when}.`
+    ].join('\n');
+}
+
+function createSetupInvite() {
+    if (!setupInvite) return;
+    const inv = setupInvite;
+    const hours = parseInt(document.getElementById('setupInviteHours').value, 10);
+    inv.separate = document.getElementById('setupInviteSeparate').checked;
+    const btn = document.getElementById('setupInviteCreate');
+    btn.disabled = true;
+    const err = document.getElementById('setupInviteError');
+    err.style.display = 'none';
+    const ready = serverIdentity ? Promise.resolve(serverIdentity) : fetchServerIdentity();
+    ready.then(() => fetch(`/api/users/${encodeURIComponent(inv.username)}/invite?agency=${encodeURIComponent(inv.agency)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hours })
+    }))
+    .then(r => r.json().then(data => ({ ok: r.ok, data })))
+    .then(({ ok, data }) => {
+        if (!ok || !data.code) throw new Error(data.error || 'Failed');
+        if (setupInvite !== inv) return; // closed meanwhile
+        inv.code = data.code;
+        inv.agency = data.agency_id || inv.agency;
+        inv.expiresAt = Date.parse(data.expires_at);
+        inv.link = setupInviteLink(inv);
+        document.getElementById('setupInviteCode').textContent = inv.code;
+        document.getElementById('setupInviteLink').value = inv.link;
+        document.getElementById('setupInviteLinkNote').textContent = inv.separate ? '(without the code)' : '(with the code)';
+        document.getElementById('setupInviteExpiry').textContent =
+            `One phone only. Expires ${new Date(inv.expiresAt).toLocaleString()} (in ${inviteLeftText(inv.expiresAt - Date.now())})`;
+        const subject = 'MeshRelay phone setup';
+        document.getElementById('setupInviteEmail').setAttribute('href',
+            `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(setupInviteMessage(inv, false))}`);
+        document.getElementById('setupInviteText').setAttribute('href', `sms:?&body=${encodeURIComponent(setupInviteMessage(inv, true))}`);
+        document.getElementById('setupInviteCopied').textContent = '';
+        document.getElementById('setupInviteForm').style.display = 'none';
+        document.getElementById('setupInviteResult').style.display = '';
+        addLog(`Setup invite created for "${inv.username}"`, 'success');
+        fetchUsers();
+    })
+    .catch(e => {
+        err.textContent = `Invite not created: ${e.message}`;
+        err.style.display = 'block';
+        btn.disabled = false;
+    });
+}
+
+function copySetupInvite(what) {
+    if (!setupInvite || !setupInvite.code) return;
+    const text = what === 'code' ? setupInvite.code : setupInvite.link;
+    const said = document.getElementById('setupInviteCopied');
+    const done = () => { said.textContent = what === 'code' ? 'Code copied.' : 'Link copied.'; };
+    const fallback = () => {
+        // Without the clipboard API (plain http): select the text and copy.
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        ta.remove();
+        if (ok) done(); else said.textContent = 'Could not copy: select it and copy by hand.';
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+        fallback();
+    }
+}
+
+// The print-styled sheet: server, username, code, QR and expiry (always
+// with the code: the sheet is what the person is handed).
+function printSetupSheet() {
+    const inv = setupInvite;
+    if (!inv || !inv.code) return;
+    const f = setupInviteFields(inv, true);
+    document.getElementById('setupSheetServer').textContent = f.server;
+    document.getElementById('setupSheetPort').textContent = String(f.port);
+    document.getElementById('setupSheetAgency').textContent = inv.agency;
+    document.getElementById('setupSheetUser').textContent = inv.username;
+    document.getElementById('setupSheetCode').textContent = inv.code;
+    document.getElementById('setupSheetExpiry').textContent = new Date(inv.expiresAt).toLocaleString();
+    const box = document.getElementById('setupSheetQr');
+    box.innerHTML = '';
+    const q = { server: f.server, port: f.port, username: f.username, password: f.password };
+    if (f.agency_id) q.agency_id = f.agency_id;
+    if (f.spk) q.spk = f.spk;
+    new QRCode(box, { text: JSON.stringify(q), width: 220, height: 220, colorDark: '#000000', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.L });
+    document.body.classList.add('printing-setup-sheet');
+    const after = () => { document.body.classList.remove('printing-setup-sheet'); window.removeEventListener('afterprint', after); };
+    window.addEventListener('afterprint', after);
+    window.print();
+}
+
+function cancelSetupInvite(username, agency) {
+    if (!confirm(`Cancel the setup invite of "${username}"?\n\nIts code and link stop working at once.`)) return;
+    fetch(`/api/users/${encodeURIComponent(username)}/invite?agency=${encodeURIComponent(agency || 'default')}`, { method: 'DELETE' })
+    .then(r => r.json().then(data => ({ ok: r.ok, data })))
+    .then(({ ok, data }) => {
+        if (!ok) throw new Error(data.error || 'Failed');
+        showStatus('user-status', `Setup invite of "${username}" cancelled`, 'success');
+        addLog(`Setup invite of "${username}" cancelled`, 'success');
+        fetchUsers();
+    })
+    .catch(err => showStatus('user-status', `Failed to cancel the invite: ${err.message}`, 'error'));
 }
 
 // --- Mutual Aid ---
@@ -4169,6 +4387,7 @@ function checkSession() {
             currentAgencyId = data.agency_id || '';
             currentUsername = data.username || '';
             pttPort = data.ptt_port || 5000;
+            setupInviteMaxHours = data.setup_invite_max_hours || 72;
             applyRoleUI();
             return true;
         })
