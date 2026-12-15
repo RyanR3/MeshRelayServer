@@ -623,9 +623,12 @@ func (s *Server) takMasterStatusJSON() map[string]interface{} {
 	out := map[string]interface{}{"configured": mcfg != nil}
 	if mcfg == nil {
 		out["stream_port"], out["enroll_port"], out["api_port"], out["callsign"] = 8089, 8446, 8443, "MeshRelay"
+		out["color"] = takPosDefaultColor
 	} else {
 		takCfgStatus(out, *mcfg, mc)
+		out["color"] = mcfg.teamColor()
 	}
+	out["colors"] = takTeamColors
 	sharing := s.takMasterSharing()
 	if sharing == nil {
 		sharing = []takMasterShare{}
@@ -677,17 +680,18 @@ func (s *Server) handleUpdateTakMaster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Host             string `json:"host"`
-		StreamPort       int    `json:"stream_port"`
-		EnrollPort       int    `json:"enroll_port"`
-		APIPort          int    `json:"api_port"`
-		Username         string `json:"username"`
-		Password         string `json:"password"`
-		Callsign         string `json:"callsign"`
-		Enabled          bool   `json:"enabled"`
-		Remove           bool   `json:"remove"`
-		TrustFingerprint string `json:"trust_fingerprint"`
-		AcceptServerPin  string `json:"accept_server_pin"` // tak_trust.go
+		Host             string  `json:"host"`
+		StreamPort       int     `json:"stream_port"`
+		EnrollPort       int     `json:"enroll_port"`
+		APIPort          int     `json:"api_port"`
+		Username         string  `json:"username"`
+		Password         string  `json:"password"`
+		Callsign         string  `json:"callsign"`
+		Color            *string `json:"color"` // absent or "" = keep
+		Enabled          bool    `json:"enabled"`
+		Remove           bool    `json:"remove"`
+		TrustFingerprint string  `json:"trust_fingerprint"`
+		AcceptServerPin  string  `json:"accept_server_pin"` // tak_trust.go
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
@@ -751,6 +755,10 @@ func (s *Server) handleUpdateTakMaster(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "TAK server address is required")
 		return
 	}
+	if req.Color != nil && *req.Color != "" && !validTakTeamColor(*req.Color) {
+		writeJSONError(w, http.StatusBadRequest, "Team colour must be one of: "+strings.Join(takTeamColors, ", "))
+		return
+	}
 	username := strings.TrimSpace(req.Username)
 	reEnroll := req.Password != "" || !existed || host != cfg.Host || username != cfg.Username ||
 		positiveOr(req.EnrollPort, 8446) != positiveOr(cfg.EnrollPort, 8446) ||
@@ -769,6 +777,9 @@ func (s *Server) handleUpdateTakMaster(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg.Username = username
 	cfg.Callsign = nonEmpty(strings.TrimSpace(req.Callsign), "MeshRelay")
+	if req.Color != nil && *req.Color != "" {
+		cfg.Color = *req.Color
+	}
 	if cfg.UID == "" {
 		cfg.UID = "MeshRelay-Master-" + randomHex(3)
 	}

@@ -74,6 +74,9 @@ type TakConfig struct {
 	SendGroups []string `json:"send_groups,omitempty"`
 	Username   string   `json:"username"`
 	Callsign   string   `json:"callsign"` // how dispatch appears in TAK
+	// Color: the team colour of this connection's own contact in TAK; "" =
+	// Cyan. Settable for the master connection (tak_master.go).
+	Color      string   `json:"color,omitempty"`
 	UID        string   `json:"uid"`
 	Enabled    bool     `json:"enabled"`
 	CertPEM    string   `json:"cert_pem,omitempty"`
@@ -102,6 +105,15 @@ type TakConfig struct {
 	// PinEvent: the last acceptance that created or moved ServerPin, shown
 	// to super admins until reviewed (tak_trust.go).
 	PinEvent *TakPinEvent `json:"pin_event,omitempty"`
+}
+
+// teamColor: the team colour this connection's own contact uses in TAK
+// (takPosDefaultColor when unset or not a team colour).
+func (c TakConfig) teamColor() string {
+	if validTakTeamColor(c.Color) {
+		return c.Color
+	}
+	return takPosDefaultColor
 }
 
 // TakUnit is a TAK user seen on the stream.
@@ -943,19 +955,23 @@ func cotTimes(staleAfter time.Duration) (string, string) {
 
 // presenceCoT makes dispatch a contact TAK users can chat with. It sits at the
 // middle of the agency's MeshRelay units when any have a position.
-// The master's one contact has no position (it serves several agencies).
+// The master's one contact has no position (it serves several agencies) and
+// uses its configured team colour; agency contacts are Cyan.
 func (t *takConn) presenceCoT() string {
 	var lat, lon float64
-	if !t.master {
+	color := takPosDefaultColor
+	if t.master {
+		color = t.cfg.teamColor()
+	} else {
 		lat, lon = t.s.agencyCentroid(t.cfg.AgencyID)
 	}
-	return presenceCoTAs(t.cfg.UID, t.cfg.Callsign, lat, lon)
+	return presenceCoTAs(t.cfg.UID, t.cfg.Callsign, color, lat, lon)
 }
 
-func presenceCoTAs(uid, callsign string, lat, lon float64) string {
+func presenceCoTAs(uid, callsign, color string, lat, lon float64) string {
 	now, stale := cotTimes(2 * time.Minute)
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><event version="2.0" type="a-f-G-U-C" uid="%s" how="h-g-i-g-o" time="%s" start="%s" stale="%s"><point lat="%f" lon="%f" hae="9999999" ce="9999999" le="9999999"/><detail><contact callsign="%s" endpoint="*:-1:stcp"/><__group name="Cyan" role="HQ"/><takv device="MeshRelay Server" platform="MeshRelay Dispatch" os="" version="%s"/><uid Droid="%s"/></detail></event>`,
-		xmlEsc(uid), now, now, stale, lat, lon, xmlEsc(callsign), xmlEsc(Version), xmlEsc(callsign))
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><event version="2.0" type="a-f-G-U-C" uid="%s" how="h-g-i-g-o" time="%s" start="%s" stale="%s"><point lat="%f" lon="%f" hae="9999999" ce="9999999" le="9999999"/><detail><contact callsign="%s" endpoint="*:-1:stcp"/><__group name="%s" role="HQ"/><takv device="MeshRelay Server" platform="MeshRelay Dispatch" os="" version="%s"/><uid Droid="%s"/></detail></event>`,
+		xmlEsc(uid), now, now, stale, lat, lon, xmlEsc(callsign), xmlEsc(color), xmlEsc(Version), xmlEsc(callsign))
 }
 
 // pingCoT: TAK's keepalive (the server answers t-x-c-t-r), so a quiet server

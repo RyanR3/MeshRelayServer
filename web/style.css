@@ -3031,7 +3031,7 @@ body {
 /* TAK Server settings */
 .tak-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; margin-bottom: 8px; }
 .tak-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #8B949E; }
-.tak-grid input { margin-bottom: 0; }
+.tak-grid input, .tak-grid select { margin-bottom: 0; }
 @media (max-width: 900px) { .tak-grid { grid-template-columns: 1fr; } }
 .tak-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px 14px; }
 .tak-groups label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #E6EDF3; padding: 6px 8px; background: #151B23; border: 1px solid #1E2733; border-radius: 8px; cursor: pointer; }
@@ -3047,11 +3047,11 @@ body {
 .tak-pos-contacts { flex-direction: column; align-items: flex-start; gap: 2px; }
 .tak-pos-contacts .settings-description { margin: 0 0 0 24px; }
 .tak-pos-options select { width: auto; margin: 0; padding: 4px 8px; background: #0B0E14; border: 1px solid #1E2733; border-radius: 6px; color: #E6EDF3; }
-.tak-grid input {
+.tak-grid input, .tak-grid select {
     width: 100%; padding: 9px 12px; background: #0B0E14; border: 1px solid #1E2733; border-radius: 8px;
     color: #E6EDF3; font-size: 14px; font-family: inherit; outline: none;
 }
-.tak-grid input:focus { border-color: #1F6FEB; }
+.tak-grid input:focus, .tak-grid select:focus { border-color: #1F6FEB; }
 .tak-grid input::placeholder { color: #5C6773; }
 
 

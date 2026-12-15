@@ -97,7 +97,9 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   radio-channel markers and console messages to it and see its TAK users and alerts on
   their consoles. In TAK the master is one contact: a console's message goes out from it with
   the agency's name in front (`[Alpha] ...`), and MeshRelay remembers (in memory) which agencies
-  wrote to which TAK user. A TAK user's message to that contact goes to every agency that wrote
+  wrote to which TAK user. The contact's name and team colour in TAK (Cyan unless changed;
+  `color` in `PUT /api/tak-master`) are set on the master settings; agency links always show
+  as Cyan. A TAK user's message to that contact goes to every agency that wrote
   to that user in the last 12 hours and still shares; when none did, it goes to the **home
   agency** the super admin picks on the master settings (if none is picked, the agency
   `default`, otherwise the first agency). The home agency always takes part. When an agency's

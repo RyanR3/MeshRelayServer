@@ -515,6 +515,109 @@ func TestTakMasterPresenceIsOneContact(t *testing.T) {
 	}
 }
 
+// The master's contact is Cyan unless a team colour is set; agency contacts
+// stay Cyan.
+func TestTakMasterPresenceTeamColor(t *testing.T) {
+	r := newMasterRig(t)
+	if doc := r.master.tc.presenceCoT(); !strings.Contains(doc, `<__group name="Cyan" role="HQ"/>`) {
+		t.Fatalf("default colour: %s", doc)
+	}
+	r.master.tc.cfg.Color = "Yellow"
+	if doc := r.master.tc.presenceCoT(); !strings.Contains(doc, `<__group name="Yellow" role="HQ"/>`) {
+		t.Fatalf("set colour: %s", doc)
+	}
+	r.master.tc.cfg.Color = "Plaid"
+	if doc := r.master.tc.presenceCoT(); !strings.Contains(doc, `<__group name="Cyan" role="HQ"/>`) {
+		t.Fatalf("unknown stored colour: %s", doc)
+	}
+	own := r.ownConn(t, "alpha", "tak2.example.org", 8089)
+	own.tc.cfg.Color = "Red"
+	if doc := own.tc.presenceCoT(); !strings.Contains(doc, `<__group name="Cyan" role="HQ"/>`) {
+		t.Fatalf("agency contact: %s", doc)
+	}
+}
+
+// PUT /api/tak-master: an unknown colour is refused, a valid one is saved
+// without re-enrolling and the restarted connection announces it, and a PUT
+// without a colour keeps it. GET lists the colours.
+func TestTakMasterTeamColorAPI(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	os.Chdir(dir) // tak_master.json is written to the working directory
+	t.Cleanup(func() { os.Chdir(old) })
+	s := newWebTestServer(t)
+	t.Cleanup(s.stopTakMaster)
+	h := s.webHandler()
+
+	type status struct {
+		Color  string   `json:"color"`
+		Colors []string `json:"colors"`
+		Error  string   `json:"error"`
+	}
+	read := func(body []byte) status {
+		var st status
+		json.Unmarshal(body, &st)
+		return st
+	}
+	// Nothing set up: Cyan, and the list to choose from.
+	rec := doReq(h, "GET", "/api/tak-master", "super", "")
+	if st := read(rec.Body.Bytes()); rec.Code != 200 || st.Color != "Cyan" || len(st.Colors) != len(takTeamColors) {
+		t.Fatalf("GET with no master: %d %s", rec.Code, rec.Body)
+	}
+
+	// An enrolled master, switched off (nothing dials out).
+	m := s.tak()
+	m.mu.Lock()
+	m.masterCfg = &TakConfig{Host: "127.0.0.1", StreamPort: 8089, EnrollPort: 8446, APIPort: 8443, Username: "svc",
+		UID: masterUID, Callsign: "MeshRelay", CertPEM: "cert", KeyPEM: "key", EnrolledAt: "2026-01-01T00:00:00Z"}
+	m.mu.Unlock()
+	base := `"host":"127.0.0.1","stream_port":8089,"enroll_port":8446,"api_port":8443,"username":"svc","callsign":"MeshRelay"`
+
+	// Not a team colour: refused before anything is saved or enrolled.
+	rec = doReq(h, "PUT", "/api/tak-master", "super", `{`+base+`,"color":"Plaid","enabled":false}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(read(rec.Body.Bytes()).Error, "Team colour") {
+		t.Fatalf("invalid colour = %d %s", rec.Code, rec.Body)
+	}
+	if s.tak().masterCfg.Color != "" {
+		t.Fatalf("invalid colour stored: %q", s.tak().masterCfg.Color)
+	}
+	if _, err := os.Stat(takMasterFile); err == nil {
+		t.Fatal("saved after an invalid colour")
+	}
+
+	// A colour-only change: no password needed (no re-enrolment), saved.
+	rec = doReq(h, "PUT", "/api/tak-master", "super", `{`+base+`,"color":"Yellow","enabled":false}`)
+	if st := read(rec.Body.Bytes()); rec.Code != 200 || st.Color != "Yellow" || len(st.Colors) != len(takTeamColors) {
+		t.Fatalf("colour PUT = %d %s", rec.Code, rec.Body)
+	}
+	raw, _ := os.ReadFile(takMasterFile)
+	var saved TakConfig
+	json.Unmarshal(raw, &saved)
+	if c := s.tak().masterCfg; c.Color != "Yellow" || c.CertPEM != "cert" || saved.Color != "Yellow" {
+		t.Fatalf("stored: %+v, file %q", c, saved.Color)
+	}
+	rec = doReq(h, "GET", "/api/tak-master", "super", "")
+	if st := read(rec.Body.Bytes()); st.Color != "Yellow" {
+		t.Fatalf("GET after save: %s", rec.Body)
+	}
+
+	// No colour in the body (and an empty one): kept. Switched on, the
+	// restarted connection announces it.
+	for _, body := range []string{`{` + base + `,"enabled":false}`, `{` + base + `,"color":"","enabled":true}`} {
+		rec = doReq(h, "PUT", "/api/tak-master", "super", body)
+		if st := read(rec.Body.Bytes()); rec.Code != 200 || st.Color != "Yellow" || s.tak().masterCfg.Color != "Yellow" {
+			t.Fatalf("PUT %s = %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	mc := s.takMasterConn()
+	if mc == nil {
+		t.Fatal("master not started")
+	}
+	if doc := mc.presenceCoT(); !strings.Contains(doc, `<__group name="Yellow" role="HQ"/>`) {
+		t.Fatalf("restarted master presence: %s", doc)
+	}
+}
+
 // On connect the master deletes the per-agency contacts an earlier version
 // announced, for every agency that exists.
 func TestTakMasterOldContactCleanupOnConnect(t *testing.T) {

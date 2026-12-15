@@ -560,6 +560,9 @@ function fetchTakMaster() {
             document.getElementById('takm-password').value = '';
             document.getElementById('takm-password').placeholder = d.enrolled ? 'only to re-enroll' : 'needed to enroll';
             document.getElementById('takm-callsign').value = d.callsign || 'MeshRelay';
+            const color = document.getElementById('takm-color');
+            color.innerHTML = (d.colors || []).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+            color.value = d.color || 'Cyan';
             document.getElementById('takm-enabled').checked = d.configured ? !!d.enabled : true;
             const gs = document.getElementById('takm-groups-section');
             gs.style.display = d.enrolled ? 'block' : 'none';
@@ -583,6 +586,7 @@ function saveTakMaster(trustFingerprint) {
         username: document.getElementById('takm-username').value.trim(),
         password: document.getElementById('takm-password').value,
         callsign: document.getElementById('takm-callsign').value.trim(),
+        color: document.getElementById('takm-color').value,
         enabled: document.getElementById('takm-enabled').checked,
     };
     if (trustFingerprint) body.trust_fingerprint = trustFingerprint;

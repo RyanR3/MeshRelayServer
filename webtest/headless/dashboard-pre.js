@@ -293,7 +293,7 @@ window.fetch = async (url, opts) => {
   if (url.startsWith('/api/tak-master')) {
     if (method === 'PUT') window.__takMasterBody = JSON.parse(opts.body);
     return json({ configured: true, host: 'tak.example.org', stream_port: 8089, enroll_port: 8446, api_port: 8443, username: 'svc',
-      callsign: 'MeshRelay', enabled: true, enrolled: true, status: 'connected', tak_users: 3,
+      callsign: 'MeshRelay', color: 'Yellow', colors: ['White', 'Yellow', 'Cyan'], enabled: true, enrolled: true, status: 'connected', tak_users: 3,
       sharing: [{ agency_id: 'fire', name: 'Fire <b>Dept</b>', same_server: true, home: true }, { agency_id: 'ems', name: 'EMS', same_server: false }],
       home_agency: '', effective_home_agency: 'fire', home_agency_how: 'fallback',
       agencies: [{ id: 'ems', name: 'EMS' }, { id: 'fire', name: 'Fire <b>Dept</b>' }] });

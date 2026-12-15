@@ -139,6 +139,7 @@
        && JSON.stringify(window.__takGroupsBody.send_groups) === '["Fire <b>Ops</b>","County"]' && window.__takGroupsBody.agency_id === 'fire',
        'groups PUT per direction: ' + JSON.stringify(window.__takGroupsBody));
     ok($('takm-host').value === 'tak.example.org' && /Connected/.test($('takm-state').textContent), 'master panel filled');
+    ok($('takm-color').options.length === 3 && $('takm-color').value === 'Yellow', 'master team colour select filled');
     ok(/Fire <b>Dept<\/b>/.test($('takm-sharing').textContent) && !document.querySelector('#takm-sharing b') &&
        /same server/.test($('takm-sharing').textContent) && /EMS/.test($('takm-sharing').textContent), 'sharing list, escaped: ' + $('takm-sharing').textContent);
     ok(/home agency/.test($('takm-sharing').textContent), 'home agency marked in the sharing list');
@@ -146,8 +147,9 @@
        /Fire <b>Dept<\/b>/.test($('takm-home').options[1].textContent) && /not chosen yet/.test($('takm-home-state').textContent), 'home selector: ' + $('takm-home-state').textContent);
     $('takm-home').value = 'ems'; saveTakMasterHome(); await wait(200);
     ok(window.__homeBody && window.__homeBody.agency_id === 'ems' && $('takm-home').value === 'ems' && /In effect: EMS$/.test($('takm-home-state').textContent), 'home PUT: ' + JSON.stringify(window.__homeBody));
-    $('takm-password').value = 'pw-not-kept'; saveTakMaster(); await wait(200);
+    $('takm-password').value = 'pw-not-kept'; $('takm-color').value = 'White'; saveTakMaster(); await wait(200);
     ok(window.__takMasterBody && window.__takMasterBody.host === 'tak.example.org' && window.__takMasterBody.password === 'pw-not-kept' &&
+       window.__takMasterBody.color === 'White' &&
        $('takm-password').value === '', 'master save PUT, password field cleared');
 
     // LMR bridges, super admin: switches and toggles re-render the list once,
