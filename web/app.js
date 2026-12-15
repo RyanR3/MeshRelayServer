@@ -4418,10 +4418,13 @@ function applyRoleUI() {
 
     // Hide settings panels that agency admins shouldn't see
     if (!isSuperAdmin) {
-        // Hide update, GitHub, and auth panels for agency admins
-        document.querySelectorAll('#page-settings .panel').forEach((panel, i) => {
-            // Keep only a basic view for agency admins
-            if (i < 3) panel.style.display = 'none'; // version, github, auth panels
+        // Keep only a basic view for agency admins: the server-wide panels
+        // (version, capacity) are hidden for them. Talk floor control is an
+        // agency setting and is theirs to change.
+        ['current-version', 'capacity-status'].forEach(id => {
+            const el = document.getElementById(id);
+            const panel = el && el.closest('#page-settings .panel');
+            if (panel) panel.style.display = 'none';
         });
         // Hide update banners and buttons
         const dashUpdateBtn = document.getElementById('dashboard-check-updates-btn');
@@ -4429,6 +4432,86 @@ function applyRoleUI() {
         const dashVersion = document.getElementById('dashboard-version');
         if (dashVersion) dashVersion.style.display = 'none';
     }
+
+    // Settings tabs: only the groups this role has a panel in.
+    settingsApplyTabs();
+}
+
+// --- Settings page tabs -------------------------------------------------------
+// The Settings page shows one group of panels at a time. A tab whose panels
+// are all hidden (role classes above) is hidden; with one tab left, the bar
+// is. Every panel is still loaded when Settings opens (navigateTo): the other
+// groups are only out of view. The last tab chosen is remembered.
+
+let settingsTab = '';
+
+function settingsVisibleTabs() {
+    const keys = [];
+    document.querySelectorAll('#settings-tabs .settings-tab').forEach(btn => {
+        const key = btn.dataset.settingsTab;
+        const group = document.getElementById('settings-group-' + key);
+        const shown = !!group && [...group.children].some(el =>
+            el.classList.contains('panel') && el.style.display !== 'none' && !el.hidden);
+        btn.hidden = !shown;
+        if (shown) keys.push(key);
+    });
+    return keys;
+}
+
+// Re-evaluated whenever the role is applied (applyRoleUI).
+function settingsApplyTabs() {
+    const bar = document.getElementById('settings-tabs');
+    if (!bar) return;
+    const keys = settingsVisibleTabs();
+    bar.hidden = keys.length < 2;
+    let want = settingsTab || loadPref('settingsTab', '');
+    if (!keys.includes(want)) want = keys[0] || bar.querySelector('.settings-tab').dataset.settingsTab;
+    settingsShowTab(want);
+}
+
+function settingsShowTab(key) {
+    settingsTab = key;
+    document.querySelectorAll('#page-settings .settings-group').forEach(g => {
+        g.hidden = g.dataset.settingsTab !== key;
+    });
+    document.querySelectorAll('#settings-tabs .settings-tab').forEach(btn => {
+        const on = btn.dataset.settingsTab === key;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        btn.tabIndex = on ? 0 : -1;
+    });
+}
+
+// A tab chosen by the user: shown and remembered.
+function settingsSetTab(key) {
+    settingsShowTab(key);
+    savePref('settingsTab', key);
+}
+
+function settingsTabKey(e) {
+    const tabs = [...document.querySelectorAll('#settings-tabs .settings-tab')].filter(t => !t.hidden);
+    const i = tabs.indexOf(document.activeElement);
+    if (i < 0) return;
+    let j = -1;
+    if (e.key === 'ArrowRight') j = (i + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') j = (i - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = tabs.length - 1;
+    if (j < 0) return;
+    e.preventDefault();
+    settingsSetTab(tabs[j].dataset.settingsTab);
+    tabs[j].focus();
+}
+
+// Brings the Settings tab holding an element (or its id) into view, for code
+// that sends the user to a Settings panel. Returns false when the element is
+// not on the Settings page.
+function showSettingsTabFor(elementOrId) {
+    const el = typeof elementOrId === 'string' ? document.getElementById(elementOrId) : elementOrId;
+    const group = el && el.closest && el.closest('#page-settings .settings-group');
+    if (!group) return false;
+    settingsShowTab(group.dataset.settingsTab);
+    return true;
 }
 
 function forcedPasswordChangeShowing() {

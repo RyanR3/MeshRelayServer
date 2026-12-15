@@ -882,6 +882,38 @@ body {
 }
 
 /* Settings */
+/* Settings sections (app.js settingsApplyTabs): one group of panels at a time.
+   Same underline style as the shared-channel panel tabs (.dir-tab). On a
+   narrow screen the bar scrolls sideways instead of overflowing the page. */
+.settings-tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 20px;
+    border-bottom: 1px solid #1E2733;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.settings-tabs::-webkit-scrollbar { display: none; }
+.settings-tab {
+    flex: 0 0 auto;
+    background: none;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    padding: 10px 14px;
+    color: #8B949E;
+    font-weight: 500;
+    font-size: 14px;
+    font-family: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.settings-tab:hover { color: #E6EDF3; }
+.settings-tab.active { color: #E6EDF3; border-bottom-color: #58A6FF; }
+.settings-tab:focus-visible { outline: 2px solid #58A6FF; outline-offset: -2px; border-radius: 6px 6px 0 0; }
+.settings-tabs[hidden], .settings-tab[hidden], .settings-group[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) { .settings-tab { transition: color 0.12s, border-color 0.12s; } }
+
 .settings-row {
     display: flex;
     justify-content: space-between;
@@ -1389,6 +1421,10 @@ body {
     .ma-col, .ma-agencies-col, .ma-patches-col, .ma-agency-pool, .ma-patch-list { min-width: 0 !important; width: auto !important; }
     .ma-col { min-height: 0; }
     .ma-agency-pool { min-height: 80px; }
+
+    /* Settings tabs: tighter, so the four fit a phone width without scrolling */
+    .settings-tabs { gap: 0; }
+    .settings-tab { padding: 10px 8px; font-size: 13px; }
 
     /* Settings rows: label above its control instead of side by side */
     .settings-row { flex-wrap: wrap; gap: 10px; }

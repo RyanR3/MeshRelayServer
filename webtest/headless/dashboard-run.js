@@ -41,6 +41,12 @@
     if (location.hash === '#guest-window-size') {
       // Run at a phone width by run-dashboard.sh: only the window size.
       await guestWindowSize('phone');
+      // The Settings tab bar fits a phone: it scrolls inside itself, the page does not widen.
+      navigateTo('settings'); await wait(300);
+      const bar = $('settings-tabs').getBoundingClientRect();
+      ok(!$('settings-tabs').hidden && bar.left >= 0 && bar.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth,
+         'phone: Settings tab bar inside the page: ' + Math.round(bar.left) + '..' + Math.round(bar.right) + ' of ' + innerWidth +
+         ', page ' + document.documentElement.scrollWidth);
       return;
     }
     // Every page opens without a script error.
@@ -48,6 +54,38 @@
     await wait(300);
     navigateTo('settings');
     await wait(300);
+
+    // Settings tabs (super admin): four tabs, one group shown at a time, the
+    // choice remembered; every group's data loaded however the tabs stand.
+    const stab = (k) => $('settings-tab-' + k);
+    const sgroup = (k) => $('settings-group-' + k);
+    const shownTabs = () => [...document.querySelectorAll('#settings-tabs .settings-tab')].filter(b => !b.hidden).map(b => b.dataset.settingsTab).join(',');
+    const inView = (id) => !!$(id).closest('.panel').offsetParent;
+    ok(!$('settings-tabs').hidden && shownTabs() === 'server,talk,phones,tak', 'super admin: all four Settings tabs: ' + shownTabs());
+    ok(stab('server').classList.contains('active') && !sgroup('server').hidden && sgroup('talk').hidden && sgroup('phones').hidden && sgroup('tak').hidden,
+       'Settings opens on the Server tab, other groups hidden');
+    ok(inView('current-version') && inView('capacity-status') && inView('migration-status') && !inView('tak-status-msg'),
+       'Server tab: version, capacity and move users in view, TAK not');
+    ok($('update-banner').parentElement === $('page-settings'), 'update banner above the tabs, on every tab');
+    const groupsOf = { server: ['current-version', 'capacity-status', 'migration-status'], talk: ['floor-control-status', 'recording-status', 'transcription-status-msg'],
+      phones: ['self-enroll-status', 'guest-invites-status'], tak: ['tak-status-msg', 'takm-status-msg'] };
+    for (const k of ['talk', 'phones', 'tak', 'server']) {
+      stab(k).click(); await wait(20);
+      const others = Object.keys(groupsOf).filter(o => o !== k);
+      ok(stab(k).classList.contains('active') && stab(k).getAttribute('aria-selected') === 'true' && !sgroup(k).hidden &&
+         others.every(o => sgroup(o).hidden && !stab(o).classList.contains('active')) &&
+         groupsOf[k].every(inView) && others.every(o => groupsOf[o].every(id => !inView(id))),
+         'clicking the ' + k + ' tab shows its group only');
+      ok(localStorage.getItem('settingsTab') === JSON.stringify(k), k + ' tab remembered');
+    }
+    stab('tak').click(); settingsTab = ''; settingsApplyTabs();
+    ok(!sgroup('tak').hidden && stab('tak').classList.contains('active'), 'remembered tab restored');
+    const sentTo = (u) => window.__calls.some(c => c.indexOf(u) >= 0);
+    ok(sentTo('/api/my-agency/floor-control') && sentTo('/api/my-agency/self-enroll') && sentTo('/api/my-agency/tak'),
+       'Settings loads every group when opened, not per tab');
+    ok(showSettingsTabFor('migration-panel') && !sgroup('server').hidden && sgroup('tak').hidden, 'showSettingsTabFor switches to the panel\'s tab');
+    ok(!showSettingsTabFor('users-table-body') && !sgroup('server').hidden, 'showSettingsTabFor ignores elements outside Settings');
+    stab('server').click();
     const opts = [...$('mig-export-agency').options].map(o => o.value);
     ok(opts.join(',') === ',fire,ems', 'export agency list filled: ' + opts.join(','));
 
@@ -1134,6 +1172,27 @@
 
     // The create window at this (laptop) size.
     await guestWindowSize('laptop');
+
+    // Settings tabs as an agency admin (last: applyRoleUI hides super-admin
+    // parts for good). The Server tab, whose panels are all hidden for the
+    // role, goes; the remembered Server tab falls back to the first one left.
+    navigateTo('settings'); await wait(200);
+    stab('server').click();
+    const roleBefore = currentRole;
+    currentRole = 'agency_admin'; applyRoleUI();
+    navigateTo('settings'); await wait(300);
+    ok(!$('settings-tabs').hidden && shownTabs() === 'talk,phones,tak', 'agency admin: Settings tabs ' + shownTabs());
+    ok(!sgroup('talk').hidden && sgroup('server').hidden && inView('recording-status') && !inView('transcription-status-msg'),
+       'agency admin: falls back to the first tab left; Transcription not shown');
+    ok(!inView('migration-status') && !inView('capacity-status') && !inView('current-version'), 'agency admin: server-only panels not shown');
+    ok(inView('floor-control-status') && !$('floor-control-agency').closest('.settings-row').offsetParent, 'agency admin: Talk Floor Control shown, without the agency picker');
+    stab('tak').click(); await wait(20);
+    ok(inView('tak-status-msg') && !inView('takm-status-msg'), 'agency admin: TAK tab without the Master TAK Server panel');
+    // A role that leaves a single group: no tab bar, that group shown.
+    ['self-enroll-status', 'guest-invites-status', 'tak-status-msg'].forEach(id => { $(id).closest('.panel').style.display = 'none'; });
+    settingsApplyTabs();
+    ok($('settings-tabs').hidden && !sgroup('talk').hidden, 'one group left: tab bar hidden, that group shown');
+    currentRole = roleBefore;
 
     // Every JSON body the dashboard sent above was labelled application/json.
     ok(window.__ctViolations.length === 0, 'JSON bodies sent as application/json: ' + window.__ctViolations.join(' | '));
