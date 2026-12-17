@@ -222,7 +222,10 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   deletes of the delete period) past the guard pauses for a super admin.
   Accounts not created by the sync are never touched, including accounts a super admin
   linked by hand (source `sso`) unless a super admin hands one over on the Directory sync
-  page. Super admin page **Directory sync**;
+  page. Optionally (**Phone callsigns**, off by default) the server offers the phones of
+  synced accounts a callsign made of the agency abbreviation and the login name
+  (`jsmithacfd` in ACFD: `ACFD-JSMITH`) in the sign-in reply (`|callsign=`); apps that
+  do not know the field keep their callsign. Super admin page **Directory sync**;
   details in `docs/DIRECTORY_SYNC.md`.
 - **Admins managing admins**: an agency admin may disable, delete or rename another admin of its
   agency (not set its password, role or QR code). The activity log says who created, renamed,
@@ -748,6 +751,7 @@ at most once every 10 seconds).
 | `mass_change_percent`, `mass_change_min` | `10`, `5` | | when the disables, moves and renames of the last 24 hours (deletes: of the delete period) would pass the larger of these, the pass pauses |
 | `delete_after_days` | `7` | | days a removed user stays disabled before the account is deleted (0 = never) |
 | `user_path` | | | read only users in this Authentik path |
+| `phone_callsigns` | `login` | | `agency_name`: offer the phones of synced accounts the callsign `ABBR-NAME` (`ACFD-JSMITH`) at sign-in (`docs/DIRECTORY_SYNC.md`, "Phone callsigns"); `login`: none |
 
 An installer can set `MESHRELAY_DIRECTORY_URL` and `MESHRELAY_DIRECTORY_TOKEN_FILE` without `MESHRELAY_DIRECTORY_SYNC`: the sync stays off until a super admin ticks Enabled on the Directory sync page (`docs/DIRECTORY_SYNC.md`, "Set up by an installer"). These variables are never written into `config.json`.
 

@@ -1104,6 +1104,17 @@
     ok(!$('dsyncApproveAllModal').classList.contains('active') && /2 agencies created/.test($('dsync-status-msg').textContent)
        && JSON.parse(JSON.stringify(window.__approveAll[1])).agencies[1].id === 'rescue-2', 'approve all: confirmed, window closed: ' + $('dsync-status-msg').textContent);
 
+    // Directory sync settings: Phone callsigns (phone_callsign.go), shown as
+    // the server has it and sent with the other settings.
+    const pcs = $('dsync-phone-cs');
+    ok(pcs && pcs.value === 'agency_name' && [...pcs.options].map(o => o.value).join(',') === 'login,agency_name' &&
+       /ACFD-JSMITH/.test(pcs.options[1].textContent) && /Login name/.test(pcs.options[0].textContent),
+       'directory sync: Phone callsigns select shows AGENCY-NAME: ' + (pcs && pcs.value));
+    pcs.value = 'login';
+    [...document.querySelectorAll('#dsync-settings-panel button')].find(b => b.textContent === 'Save settings').click(); await wait(300);
+    ok(window.__dsyncSettings.length === 1 && window.__dsyncSettings[0].phone_callsigns === 'login',
+       'directory sync: Phone callsigns sent with the settings: ' + JSON.stringify(window.__dsyncSettings[0]));
+
     // Setup invites (setup_invites.go): the pending row with Cancel, and the
     // Invite window (expiry choices within the server's maximum, the code
     // sent separately or in the link, copy / e-mail / text / print).
@@ -1169,6 +1180,28 @@
     ok(/abcde-fgh23/.test(decodeURIComponent($('setupInviteEmail').getAttribute('href'))) && /abcde-fgh23/.test(decodeURIComponent($('setupInviteText').getAttribute('href'))),
        'with the code: e-mail and text carry it');
     closeSetupInvite();
+
+    // Phone callsigns on the Users page (phone_callsign.go): the offered
+    // callsign under the directory callsign, or why there is none; text
+    // from the server escaped; the same in Edit.
+    window.__phoneCsUsers = true; fetchUsers(); await wait(300);
+    const dirRow = (name) => [...document.querySelectorAll('#users-table-body tr')].find(r => r.textContent.includes(name) && !/user-group-row/.test(r.className));
+    const jsRow = dirRow('jsmithacfd'), jdRow = dirRow('jdoeacfd');
+    const jsLine = jsRow && jsRow.querySelector('.phone-callsign'), jdLine = jdRow && jdRow.querySelector('.phone-callsign');
+    ok(jsLine && jsLine.textContent === 'Phone callsign: ACFD-JSMITH' && jsLine.parentElement.textContent.startsWith('E<b>5</b>')
+       && !jsLine.parentElement.querySelector('b'),
+       'Users page: phone callsign under the directory callsign: ' + (jsLine && jsLine.textContent));
+    ok(jdLine && jdLine.textContent === 'Phone callsign: login name (same as <b>another</b> account)' && !jdLine.querySelector('b'),
+       'Users page: no phone callsign, reason shown as text: ' + (jdLine && jdLine.textContent));
+    ok(!dirRow('gw1').querySelector('.phone-callsign'), 'Users page: no phone callsign line for an account the directory does not manage');
+    showEditUser('jsmithacfd', 'fire'); await wait(100);
+    ok($('editPhoneCallsign').style.display !== 'none' && $('editPhoneCallsign').value === 'Phone callsign: ACFD-JSMITH' && $('editPhoneCallsign').readOnly,
+       'Edit: phone callsign shown read-only: ' + $('editPhoneCallsign').value);
+    closeModal('editUserModal');
+    showEditUser('gw1', 'fire'); await wait(100);
+    ok($('editPhoneCallsign').style.display === 'none' && $('editPhoneCallsign').value === '', 'Edit: no phone callsign for a local account');
+    closeModal('editUserModal');
+    window.__phoneCsUsers = false; fetchUsers(); await wait(300);
 
     // The create window at this (laptop) size.
     await guestWindowSize('laptop');

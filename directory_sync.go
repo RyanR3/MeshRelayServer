@@ -184,6 +184,10 @@ type DirectorySyncConfig struct {
 	CAFile string `json:"ca_file,omitempty"`
 	// UserPath: read only users in this Authentik path (and below it).
 	UserPath string `json:"user_path,omitempty"`
+	// PhoneCallsigns: the callsign offered to the phones of the accounts
+	// the directory manages (phone_callsign.go). "" or "login": none, the
+	// phone keeps its login as before; "agency_name": ABBR-NAME.
+	PhoneCallsigns string `json:"phone_callsigns,omitempty"`
 
 	token     string          // MESHRELAY_DIRECTORY_TOKEN (never saved)
 	envFields map[string]bool // fields set from the environment
@@ -581,6 +585,7 @@ func (s *Server) dirSyncLoadLocked() error {
 		d.state.OwnershipMarked = true
 	}
 	d.reindexLocked()
+	s.phoneCallsignAbbrsLocked(&d.state) // phone_callsign.go
 	return nil
 }
 
@@ -650,6 +655,7 @@ func (d *directorySync) reindexLocked() {
 // their order; an older snapshot is not written over a newer one.
 func (s *Server) dirSyncSnapshotLocked() func() error {
 	d := &s.dsync
+	s.phoneCallsignAbbrsLocked(&d.state) // the abbreviations, for phone_callsign.go
 	b, err := json.MarshalIndent(&d.state, "", "  ")
 	d.saveGen++
 	gen := d.saveGen
@@ -1281,6 +1287,13 @@ func (rd *dirReader) readPage(ctx context.Context, n int) (*akPage, error) {
 	return &p, nil
 }
 
+// The two reasons Authentik answers 403: the token's account lacks the view
+// permission, or (with a detail naming the token) the token itself is refused.
+const (
+	akForbiddenHint = " (the token's account may not view users: give it a role with the Can view User permission, and check the account is in the group that has the role)"
+	akBadTokenHint  = " (Authentik does not accept this token: use a token with intent API, not the app password made with the service account; check it has not expired and was pasted whole)"
+)
+
 // akDetail is a short, printable reason from an error answer (Authentik's
 // "detail"), never the whole body.
 func akDetail(code int, body []byte) string {
@@ -1289,7 +1302,7 @@ func akDetail(code int, body []byte) string {
 	case http.StatusUnauthorized:
 		hint = " (the token is not valid: check it, or whether it expired)"
 	case http.StatusForbidden:
-		hint = " (the token's account may not view users: give it the view permission on users)"
+		hint = akForbiddenHint
 	case http.StatusNotFound:
 		hint = " (no Authentik API at this address)"
 	}
@@ -1305,6 +1318,10 @@ func akDetail(code int, body []byte) string {
 		}, e.Detail)
 		if len(d) > 160 {
 			d = d[:160] + "..."
+		}
+		// Authentik answers 403, not 401, to a token it does not accept.
+		if code == http.StatusForbidden && strings.Contains(strings.ToLower(d), "token") {
+			hint = akBadTokenHint
 		}
 		return ": " + d + hint
 	}

@@ -219,6 +219,16 @@
             input('dsync-delete', 'number', st.delete_after_days, { min: 0, style: 'margin-bottom:0; width:120px;' })));
         p.appendChild(row('User path (optional)', 'Read only users in this Authentik path, e.g. users/takportal.',
             input('dsync-path', 'text', st.user_path, { placeholder: 'all users' })));
+        // The callsign offered to the phones of accounts the directory
+        // manages (phone_callsign.go). The login name never changes.
+        const csSelect = el('select', { id: 'dsync-phone-cs', style: 'margin-bottom:0; width: 320px;' }, [
+            el('option', { value: 'login', text: 'Login name' }),
+            el('option', { value: 'agency_name', text: 'AGENCY-NAME (for example ACFD-JSMITH)' }),
+        ]);
+        csSelect.value = st.phone_callsigns === 'agency_name' ? 'agency_name' : 'login';
+        p.appendChild(row('Phone callsigns', 'Login name: phones keep using the login name as their callsign. AGENCY-NAME: at sign-in the server offers each account ' +
+            'the directory manages a callsign made of its agency\'s abbreviation and its login name in capitals; apps that know it use it, older apps keep ' +
+            'their callsign. The login name does not change. The Users page shows the callsign, or why an account has none.', csSelect));
         if (st.ca_file) p.appendChild(row('Private CA', 'ca_file ' + st.ca_file + ' (set in config.json)'));
         p.appendChild(el('div', { class: 'modal-actions' }, [
             el('button', { class: 'btn-primary', text: 'Save settings', onclick: saveSettings }),
@@ -240,6 +250,7 @@
             mass_change_min: numberOf('dsync-min'),
             delete_after_days: numberOf('dsync-delete'),
             user_path: document.getElementById('dsync-path').value.trim(),
+            phone_callsigns: document.getElementById('dsync-phone-cs').value,
         };
         const en = document.getElementById('dsync-enabled');
         if (!en.disabled) body.enabled = en.checked;

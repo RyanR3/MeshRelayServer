@@ -1689,10 +1689,12 @@ function renderUsersTable(items) {
         const dirBadge = dirOwned
             ? `<div><span class="former-badge" title="Managed by the directory (TAK Portal through Authentik): login name, display name, agency and removal follow the directory">Directory</span></div>`
             : '';
-        // The radio callsign the directory holds (read-only, its own column).
-        const dirCallsignCell = dirOwned && user.directory_callsign
+        // The radio callsign the directory holds (read-only, its own column),
+        // and the callsign the server offers the account's phones, or why
+        // it has none (phone_callsign.go; only with that setting on).
+        const dirCallsignCell = (dirOwned && user.directory_callsign
             ? escapeHtml(user.directory_callsign)
-            : '<span style="color:#8B949E;">—</span>';
+            : '<span style="color:#8B949E;">—</span>') + phoneCallsignLine(user);
         // A pending setup invite (setup_invites.go): when it ends, who made
         // it, and Cancel. Never the code.
         const inv = user.setup_invite;
@@ -2412,6 +2414,11 @@ function showEditUser(username, agency) {
     const dirCs = document.getElementById('editDirCallsign');
     dirCs.style.display = dirOwned ? '' : 'none';
     dirCs.value = dirOwned ? (editingUserData.directory_callsign || '') : '';
+    // The callsign the server offers the account's phones (read-only).
+    const phoneCs = document.getElementById('editPhoneCallsign');
+    const phoneCsText = dirOwned ? phoneCallsignText(editingUserData) : '';
+    phoneCs.style.display = phoneCsText ? '' : 'none';
+    phoneCs.value = phoneCsText;
     document.getElementById('editAgency').disabled = dirOwned;
     document.getElementById('editAgency').title = dirTip;
     document.getElementById('editNewPassword').disabled = dirOwned;
@@ -2419,6 +2426,27 @@ function showEditUser(username, agency) {
 
     showModal('editUserModal');
     if (!dirOwned) document.getElementById('editName').focus();
+}
+
+// phoneCallsignText: the phone callsign the server offers a directory
+// account ("Phone callsign: ACFD-JSMITH"), why it has none, or '' when the
+// setting is off. Plain text: callers escape it.
+function phoneCallsignText(user) {
+    if (!user) return '';
+    if (user.phone_callsign) return 'Phone callsign: ' + user.phone_callsign;
+    if (user.phone_callsign_none) return 'Phone callsign: login name (' + user.phone_callsign_none + ')';
+    return '';
+}
+
+// phoneCallsignLine: phoneCallsignText as a second line of the Users
+// page's Directory callsign cell (escaped).
+function phoneCallsignLine(user) {
+    const t = phoneCallsignText(user);
+    if (!t) return '';
+    const tip = user.phone_callsign
+        ? 'Offered to this account\'s phones at sign-in; apps that know it use it as their callsign. The login name does not change.'
+        : 'No callsign is offered: phones keep their own callsign (usually the login name).';
+    return `<div class="phone-callsign" title="${escapeHtml(tip)}" style="font-size:12px; color:${user.phone_callsign ? '#58A6FF' : '#8B949E'};">${escapeHtml(t)}</div>`;
 }
 
 function saveUserEdits() {

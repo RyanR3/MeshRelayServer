@@ -342,6 +342,15 @@ window.fetch = async (url, opts) => {
     return json({ status: 'ok' });
   }
   if (url.startsWith('/api/server-identity')) return json({ public_key: 'ab'.repeat(32), fingerprint: 'abababababababababab' });
+  // Accounts the directory manages, with "Phone callsigns" AGENCY-NAME on
+  // (phone_callsign.go): one offered a callsign, one with none and why, and
+  // a local account.
+  if (url.startsWith('/api/users') && window.__phoneCsUsers) return json([
+    { username: 'jsmithacfd', name: 'J Smith', agency_id: 'fire', role: 'user', external_id: 'u-9', external_source: 'authentik', directory: true,
+      directory_callsign: 'E<b>5</b>', phone_callsign: 'ACFD-JSMITH' },
+    { username: 'jdoeacfd', agency_id: 'fire', role: 'user', external_id: 'u-10', external_source: 'authentik', directory: true,
+      phone_callsign_none: 'same as <b>another</b> account' },
+    { username: 'gw1', agency_id: 'fire', role: 'user' }]);
   if (url.startsWith('/api/users') && window.__ssoUsers === 'agency') return json([
     { username: 'zoe', agency_id: 'police', role: 'user' },
     { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'agency_admin', sso_agency: 'police' }]);
@@ -372,7 +381,7 @@ window.fetch = async (url, opts) => {
   if (url.startsWith('/api/activity')) return json([]);
   // Directory sync: agencies waiting (one with a hostile name), Approve all.
   if (url === '/api/directory-sync' && method === 'GET') return json({
-    settings: { enabled: true }, synced_accounts: 0, meshrelay_agencies: [{ id: 'fire', name: 'Fire Dept' }],
+    settings: { enabled: true, phone_callsigns: 'agency_name' }, synced_accounts: 0, meshrelay_agencies: [{ id: 'fire', name: 'Fire Dept' }],
     agencies: [
       { agency_id: 'dir-1', name: 'County <b>Fire</b>', users: 12, state: 'pending', proposed_id: 'county-fire' },
       { agency_id: 'dir-2', name: '<img src=x onerror=window.__xssDir=1>', users: 3, state: 'pending', proposed_id: 'img-src-x' },
@@ -380,6 +389,7 @@ window.fetch = async (url, opts) => {
       { agency_id: 'dir-4', name: 'Linked one', users: 5, state: 'linked', meshrelay_agency: 'fire' }]
   });
   if (url === '/api/directory-sync/skipped?page=1') return json({ items: [], page: 1, pages: 0, total: 0, by_kind: {} });
+  if (url === '/api/directory-sync/settings' && method === 'PUT') { window.__dsyncSettings.push(JSON.parse(opts.body)); return json({ status: 'ok' }); }
   if (url === '/api/directory-sync/agencies/approve-all' && method === 'POST') {
     const b = JSON.parse(opts.body);
     window.__approveAll.push(b);
@@ -390,6 +400,7 @@ window.fetch = async (url, opts) => {
   return json({});
 };
 window.__approveAll = [];
+window.__dsyncSettings = [];
 window.__inviteCalls = [];
 window.__printed = 0;
 window.print = () => { window.__printed++; };

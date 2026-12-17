@@ -1000,6 +1000,9 @@ func (s *Server) handleSecAuth(data []byte, addr *net.UDPAddr, seq uint64) {
 			s.authSessions[addr.String()] = sess
 		}
 		msg += s.afterDeviceSignInLocked(user, agency, match.deviceID, former)
+		// The callsign the server offers a directory-managed account's
+		// phones, on every sign-in path (phone_callsign.go).
+		msg += s.phoneCallsignFieldLocked(user, msg)
 	}
 	// Read under the lock: the dashboard can rename or move the account at
 	// any moment (a data race before).

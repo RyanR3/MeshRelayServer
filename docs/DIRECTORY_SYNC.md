@@ -150,20 +150,31 @@ no groups (`include_groups=false`) and no roles. Do not use an admin's token.
 In Authentik's admin interface:
 
 1. **Directory > Users > New Service Account**. Username for example
-   `meshrelay-directory`; leave "Create group" off. Authentik shows the
-   account's token once: copy it. (Or create a token later under
-   **Directory > Tokens and App passwords**: identifier of your choice,
-   user = the service account, intent **API**.)
-2. **Directory > Roles > Create** a role, for example `meshrelay-directory-read`,
-   and give it the one global permission **Can view User**
-   (`authentik_core.view_user`). Nothing else.
-3. Give the service account that role (assign the role to a group that holds
-   only the service account, or to the account directly where your Authentik
-   version offers it).
-4. Check it: on the MeshRelay **Directory sync** page, **Test connection** reads
+   `meshrelay-directory`; leave "Create group" off. The token Authentik shows
+   here is an app password and does **not** work for the sync: ignore it.
+2. **Directory > Tokens and App passwords > Create** the token the sync uses:
+   identifier of your choice, user = the service account, intent **API
+   Token**. Copy its key from the token list (the identifier is not the key).
+   To replace a token later, create a new one and delete the old one; do not
+   edit an existing token.
+3. **Directory > Roles > Create** a role, for example `meshrelay-directory-read`,
+   and give it the one **global** permission **Can view User**
+   (`authentik_core.view_user`). Nothing else, and not as a permission on a
+   single object.
+4. Give the service account that role: either assign the role to the account
+   directly (its **Roles** tab, where your Authentik version offers it), or
+   assign the role to a group and add the service account to that group.
+   With a group, check afterwards that the account is listed among the
+   group's users: the user picker hides service accounts unless you ask for
+   them, and a group with the role but without the account gives a 403.
+5. Check it: on the MeshRelay **Directory sync** page, **Test connection** reads
    the first page and reports how many users the directory holds. It changes
-   nothing. A 403 means the role is missing; a 401 means the token is wrong or
-   expired.
+   nothing. Authentik answers 403 in both failure cases, and its own text
+   tells them apart:
+   - `Token invalid/expired`: the token is not accepted. It is not an API
+     token (step 2), it expired, or it was not pasted whole.
+   - `You do not have permission to perform this action`: the token is
+     accepted but the role does not reach the account (steps 3 and 4).
 
 If the token expires, the sync fails safe (nothing changes) and super admins
 see a notice after 30 minutes of failures. Set a long expiry or none, and
@@ -198,7 +209,8 @@ Or on the server:
   "mass_change_min": 5,
   "delete_after_days": 7,
   "user_path": "",
-  "ca_file": ""
+  "ca_file": "",
+  "phone_callsigns": "login"
 }
 ```
 
@@ -278,6 +290,7 @@ page with its token needs no confirmation.
 | `mass_change_percent`, `mass_change_min` | 10, 5 | the mass-change guard, below |
 | `delete_after_days` | 7 | days a user may be missing before the account is deleted; 0 = never |
 | `user_path` | | read only users in this Authentik path and below it (e.g. `users/takportal`) |
+| `phone_callsigns` | `login` | the callsign offered to the phones of the accounts the sync manages: `login` (none, the phone keeps its login name) or `agency_name` (`ACFD-JSMITH`); see "Phone callsigns" below |
 
 The first pass runs 15 seconds after the start, then every interval. A pass
 in progress is shown on the page; **Sync now** starts one at once (refused
@@ -328,6 +341,12 @@ the next pass.
 | Off means off: nothing is read or changed | `TestDirSyncOffChangesNothing` |
 | A change that cannot be saved stops the pass (nothing further is changed) | `TestDirSyncFailedSaveStopsThePass` |
 | Settings are checked (address form, ranges, a new address needs the token again), all before the token file is written | `TestDirSyncSettingsRules`, `TestDirSyncTokenFilePermissionsAndSettingsOrder` |
+| Phone callsigns: the derivation (suffix, prefix, punctuation, no abbreviation, the 32-character cut, an abbreviation equal to the login) | `TestDerivePhoneCallsign` |
+| Phone callsigns: none for two accounts that would share one, one that is or looks like another account's login (also in a mutual-aid partner), another account's former login, a reserved name, an agency without an abbreviation; never for a gateway, a guest or an account the sync does not manage | `TestPhoneCallsignAssignments` |
+| Phone callsigns: every sign-in path (password, device key, one-time QR, setup invite) carries `callsign=`; nothing with the setting off or for an account without one; the field is left out rather than pass 512 bytes, and only `ABBR-NAME` is ever sent | `TestPhoneCallsignSignInPaths`, `TestPhoneCallsignFieldLimits` |
+| Phone callsigns: the account may JOIN with it and with its login (also on reconnect, and past the limit on new callsigns); another account is refused in any letter case and for a look-alike; with the setting off the name is free; a unit already online under it is not cut off | `TestPhoneCallsignJoinReservation`, `TestPhoneCallsignNotHeldBackAsNew` |
+| Phone callsigns: a new abbreviation in the directory changes the callsign and frees the old one; a login made later with the same name ends the assignment; a real pass assigns them | `TestPhoneCallsignFollowsTheAbbreviation`, `TestPhoneCallsignFromASyncPass` |
+| Phone callsigns: the setting is super admin only, checked, saved in `config.json` (the default is not written) and read back; the Users page shows the callsign or why there is none | `TestPhoneCallsignSettingAndUsersPage` |
 
 Every change goes through the server's own code paths (the same as the Users
 page), so it is in the activity log under "directory sync", with the same
@@ -354,6 +373,10 @@ units: a person whose ATAK reports under it is not shown twice, and an agency
 can name the relayed dots with it (docs/TAK_POSITIONS.md, "The directory's
 radio callsign").
 
+With **Phone callsigns** set to AGENCY-NAME (below), the same column (and
+Edit) also shows the callsign the server offers the account's phones, or why
+it offers none.
+
 Only a super admin can change the role of such an account (an agency admin
 gets 403): an account with a dashboard role is out of the sync's reach (it
 is never disabled or deleted by it). When such an account has a dashboard
@@ -368,6 +391,84 @@ check whether the directory still has the person deactivated: an agency admin
 still cannot enable such an account, but a **super admin can**: that is the
 way to let a person back in before the file is fixed. Then fix the file, or
 move it away (see "The sync's own file" below).
+
+## Phone callsigns
+
+An account the sync creates has the directory username as its login name
+(`jsmithacfd`), and a phone uses its login name as its callsign unless the
+person changes it in the app. With **Phone callsigns** on the Directory sync
+page (super admin; `phone_callsigns` in `directory_sync`) set to
+**AGENCY-NAME (for example ACFD-JSMITH)**, the server offers each account the
+sync manages a callsign made of its agency's abbreviation and its login name,
+in capitals. The login name does not change, and phones keep signing in with
+it. The default, **Login name**, offers nothing: phones behave as before.
+
+How the callsign is made:
+
+- the abbreviation is the one the directory holds for the TAK Portal agency
+  the account's MeshRelay agency is linked to (TAK Portal's
+  `agency_abbreviation`), in capitals, with only `A-Z` and `0-9` kept;
+- the name is the login name in capitals, with only `A-Z` and `0-9` kept. When
+  it ends with the abbreviation (and is longer), that end is removed;
+  otherwise, when it starts with it (and is longer), that start is removed;
+  otherwise it is used whole;
+- the callsign is `ABBR-NAME`, cut at the end of the name to 32 characters
+  (the phones' callsign field).
+
+| Login | Abbreviation | Phone callsign |
+|---|---|---|
+| `jsmithacfd` | `ACFD` | `ACFD-JSMITH` |
+| `acfd.jsmith` | `acfd` | `ACFD-JSMITH` |
+| `jsmith` | `ACFD` | `ACFD-JSMITH` |
+| `acfd` | `ACFD` | `ACFD-ACFD` |
+
+An account gets no callsign, and its phones keep their own, when its agency
+has no abbreviation (or none with a letter or digit), when nothing of the
+login is left, or when the callsign would be:
+
+- the same, in any letter case, as another account's callsign in the agency
+  or a mutual-aid partner (then none of those accounts gets it: nobody wins by
+  the order they were made in);
+- the same as, or look like, another account's login name in the agency or a
+  mutual-aid partner, or another account's former login name in the agency;
+- a reserved name (`SERVER-NOTICE`, `DISPATCH-CENTER`, ...), or refused by the
+  rules for new callsigns.
+
+Only accounts the sync manages get one: never an LMR bridge's gateway login,
+a guest, a guest event's login or an account made by hand. The Users page
+shows the callsign under the directory callsign, or "login name" and the
+reason. A rename in the directory changes the callsign with the login name; a
+new abbreviation in the directory changes it at the next pass that reads it.
+
+**At sign-in.** Every successful phone sign-in of such an account (password,
+device key, one-time QR code, setup invite) ends its reply with
+`|callsign=ACFD-JSMITH`, for example
+`Authenticated|domain=a1|devkey=<64 hex>|callsign=ACFD-JSMITH` after a QR
+code. The value only ever holds `A-Z`, `0-9` and one `-`; the field is left
+out rather than make the reply longer than 512 bytes. An app that knows the
+field takes the callsign before it JOINs. **Apps from before the version that
+understands `callsign=` ignore it and keep their current callsign**; they
+keep working unchanged.
+
+**At JOIN.** The callsign belongs to its account the way its login name does:
+another account that JOINs with it, in any letter case, is refused ("belongs
+to another account"), and so is a look-alike of it. The account's own phones
+may JOIN with it, with the login name, or with anything they could before;
+the switch from the login name to the callsign is not held back by the limit
+on new callsigns. A unit of another account that is online under the name
+when it becomes someone's callsign is not cut off: while it stays, the
+account's phone is refused ("in use by another account"), and its own next
+JOIN under the name is refused. With the setting back on **Login name**, or
+once an account has no callsign, the name is free again.
+
+**What starts again under the new name.** Things kept by callsign start fresh
+when a phone moves from its login name to its callsign: its unit status on
+the dispatch console, its message threads on other phones, and its dot in
+TAK (the uid is made from the callsign: the old dot is withdrawn once the old
+callsign's unit times out, about 30 seconds after the phone stopped using
+it, 75 in low-power mode). Its account, device keys, LMR transmit lists (kept by account) and
+everything else kept by account are unchanged; recordings and transcripts
+made before keep the name they were made under.
 
 ## Rename, disable and delete in detail
 

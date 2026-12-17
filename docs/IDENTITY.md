@@ -302,6 +302,16 @@ server does not rewrite the callsign itself: the app keys every later
 packet (audio, heartbeats, messages) by the callsign it joined with, so a
 silent server-side substitution would break the session.
 
+The server may **offer** a callsign instead. For an account the directory
+sync manages, with the sync's **Phone callsigns** setting on AGENCY-NAME,
+every successful sign-in reply carries `|callsign=<ABBR-NAME>`
+(docs/DIRECTORY_SYNC.md, "Phone callsigns"); an app that knows the field
+adopts it before it JOINs, so the session is keyed by it from the start. Apps
+from before the version that understands `callsign=` ignore it and keep their
+current callsign. That callsign belongs to its account at JOIN exactly as its
+login name does (any letter case, look-alikes refused); the account's phones
+may still JOIN with the login name.
+
 Not renamable (HTTP 409): an **LMR bridge's gateway login** (the bridge names
 its account and the gateway box or Pi bridge signs in with it; renaming it
 would cut the radio off), **guests** invited from the app and a **guest
@@ -319,6 +329,9 @@ the server holds a verifier of that device key for the current name, with:
 ```
 Authenticated[|domain=<d>]|login=<current name>|agency=<current agency id>
 ```
+
+(with `|callsign=<ABBR-NAME>` after the login hint for an account that has
+an assigned phone callsign, docs/DIRECTORY_SYNC.md "Phone callsigns").
 
 Existing apps (Android, iOS, ATAK plugins, Gateway) read the reply's `|key=value`
 parts by name and ignore unknown ones, so nothing changes for them. **Client

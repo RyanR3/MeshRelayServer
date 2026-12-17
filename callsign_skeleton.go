@@ -225,9 +225,11 @@ func loginSkeletons(name string) []string {
 
 // lookalikeOfLocked returns a protected name of agencyID or its partners
 // that name looks like (same skeleton, different text) and that is not
-// account's own, or "": an account's login name (also against name without
-// a trailing label or dots), or a callsign online under another account.
-// accountsOnly: compare with account login names only. Caller holds s.mu.
+// account's own, or "": an account's login name or assigned phone callsign
+// (phone_callsign.go; also against name without a trailing label or dots),
+// or a callsign online under another account.
+// accountsOnly: compare with account login names (and assigned phone
+// callsigns) only. Caller holds s.mu.
 func (s *Server) lookalikeOfLocked(agencyID, name, account string, accountsOnly bool) string {
 	logins := loginSkeletons(name)
 	agencies := s.mutualAidAgenciesLocked(agencyID)
@@ -241,6 +243,9 @@ func (s *Server) lookalikeOfLocked(agencyID, name, account string, accountsOnly 
 				return u.Username
 			}
 		}
+	}
+	if other := s.assignedLookalikeLocked(agencies, name, account, logins); other != "" {
+		return other
 	}
 	if accountsOnly {
 		return ""
@@ -265,6 +270,9 @@ func (s *Server) callsignRefusalLocked(agencyID, name, account string) string {
 	k := userKey(agencyID, name)
 	if _, ok := s.users[k]; ok {
 		return "" // an account's name: its owner (checked before)
+	}
+	if s.ownAssignedCallsignLocked(agencyID, name, account) {
+		return "" // the callsign the server offers this account (phone_callsign.go)
 	}
 	if why := s.reservedCallsignLocked(name, account); why != "" {
 		return why

@@ -9,7 +9,8 @@ package main
 //	GET  /api/directory-sync                            status, settings (never the token), agencies, paused change;
 //	                                                     settings.connection_ready, connection_source, enabled_env, suggested_url
 //	PUT  /api/directory-sync/settings                   {enabled, authentik_url, token, clear_token, interval_s,
-//	                                                     mass_change_percent, mass_change_min, delete_after_days, user_path}
+//	                                                     mass_change_percent, mass_change_min, delete_after_days, user_path,
+//	                                                     phone_callsigns ("login" or "agency_name", phone_callsign.go)}
 //	POST /api/directory-sync/test                       read page 1, report counts, change nothing
 //	POST /api/directory-sync/run                        a pass now ("Sync now")
 //	GET  /api/directory-sync/skipped?page=N&kind=K      users the last pass did not sync, and why
@@ -106,7 +107,7 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 	settings := map[string]interface{}{
 		"enabled": cfg.Enabled, "authentik_url": cfg.AuthentikURL, "interval_s": int(cfg.interval() / time.Second),
 		"mass_change_percent": cfg.percent(), "mass_change_min": cfg.minChanges(), "delete_after_days": cfg.deleteAfterDays(),
-		"user_path": cfg.UserPath, "ca_file": cfg.CAFile, "token_file": cfg.TokenFile,
+		"user_path": cfg.UserPath, "ca_file": cfg.CAFile, "token_file": cfg.TokenFile, "phone_callsigns": cfg.phoneCallsignMode(),
 		"token_set": tokenSet, "token_source": source, "locked": locked,
 	}
 	if tokErr != nil && !errors.Is(tokErr, errNoDirectoryToken) {
@@ -252,6 +253,7 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 		MassChangeMin     *int    `json:"mass_change_min"`
 		DeleteAfterDays   *int    `json:"delete_after_days"`
 		UserPath          *string `json:"user_path"`
+		PhoneCallsigns    *string `json:"phone_callsigns"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
@@ -348,6 +350,17 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		next.UserPath = p
 	}
+	if req.PhoneCallsigns != nil {
+		switch *req.PhoneCallsigns {
+		case phoneCSLogin:
+			next.PhoneCallsigns = "" // the default, not written
+		case phoneCSAgencyName:
+			next.PhoneCallsigns = phoneCSAgencyName
+		default:
+			bad("phone_callsigns must be \"" + phoneCSLogin + "\" or \"" + phoneCSAgencyName + "\"")
+			return
+		}
+	}
 
 	// Everything is checked before anything is written: the token file is
 	// written (or removed) only for settings that are then applied.
@@ -396,6 +409,7 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.config.DirectorySync = next
 	s.mu.Unlock()
+	s.phoneCallsignsChanged() // phone_callsign.go
 	saveErr := s.saveConfig()
 
 	by := dirSessionName(r, s)
@@ -405,6 +419,9 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if urlChanged {
 		what = append(what, "address set to "+next.AuthentikURL)
+	}
+	if cur.phoneCallsignMode() != next.phoneCallsignMode() {
+		what = append(what, map[bool]string{true: "phone callsigns AGENCY-NAME", false: "phone callsigns: login name"}[next.phoneCallsignMode() == phoneCSAgencyName])
 	}
 	if newToken != "" {
 		what = append(what, "API token replaced")
@@ -1278,6 +1295,7 @@ func (s *Server) directoryUserSummaryLocked(m map[string]interface{}, u *UserAcc
 			m["directory_callsign"] = r.Callsign
 		}
 	})
+	s.phoneCallsignSummaryLocked(m, u) // phone_callsign.go
 }
 
 // --- accounts linked by hand ------------------------------------------------------------

@@ -1601,3 +1601,19 @@ func TestDirSyncApplyRechecks(t *testing.T) {
 		t.Fatalf("account changed: %+v", u)
 	}
 }
+
+// Authentik answers 403 both to a token it refuses and to an account without
+// the view permission: the hint follows its own text.
+func TestAkDetailForbiddenHints(t *testing.T) {
+	bad := akDetail(403, []byte(`{"detail":"Token invalid/expired"}`))
+	if !strings.Contains(bad, "Token invalid/expired") || !strings.Contains(bad, akBadTokenHint) || strings.Contains(bad, akForbiddenHint) {
+		t.Fatalf("refused token: %s", bad)
+	}
+	perm := akDetail(403, []byte(`{"detail":"You do not have permission to perform this action."}`))
+	if !strings.Contains(perm, akForbiddenHint) || strings.Contains(perm, akBadTokenHint) {
+		t.Fatalf("missing permission: %s", perm)
+	}
+	if got := akDetail(403, []byte(`not json`)); got != akForbiddenHint {
+		t.Fatalf("no detail: %s", got)
+	}
+}

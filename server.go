@@ -498,6 +498,9 @@ type Server struct {
 	webNameHolds loginNameHolds
 	// dsync: the directory sync's state (directory_sync.go).
 	dsync directorySync
+	// phoneCS: the callsigns offered to directory-managed accounts'
+	// phones (phone_callsign.go).
+	phoneCS phoneCallsigns
 	// webGuests: browser guests of incident events, by client key
 	// (web_guest.go); under mu. wguest: their sign-in limits.
 	webGuests map[string]*webGuestConn
@@ -2411,9 +2414,11 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	if len(sessionEnds) > 0 {
 		client, exists = s.clients[ck] // the record may have left with its session
 	}
-	if !exists && ck != account && !s.newCallsignAllowedLocked(account, addr.String(), time.Now()) {
+	if !exists && ck != account && !s.ownAssignedCallsignLocked(agencyID, packet.Username, account) &&
+		!s.newCallsignAllowedLocked(account, addr.String(), time.Now()) {
 		// More new callsigns than any phone makes (last_channels.go).
-		// The account's own login name is never held back.
+		// The account's own login name, and the callsign the server
+		// offers it (phone_callsign.go), are never held back.
 		s.mu.Unlock()
 		s.finishAccountSessionEnds(sessionEnds)
 		if s.accountLimitNote.noteEvery("newcs#"+account, time.Now(), time.Minute) {
@@ -3711,6 +3716,7 @@ func (s *Server) loadUsers() {
 // It writes through (durable on return): for changes that matter for
 // security. Bookkeeping (last login) uses markUsersDirty (users_save.go).
 func (s *Server) saveUsers() error {
+	s.phoneCallsignsChanged() // phone_callsign.go
 	seq, users := s.usersSnapshotLocked()
 	return s.writeUsersSnapshot(seq, users)
 }
@@ -4580,7 +4586,8 @@ func (s *Server) loadAgencies() {
 }
 
 func (s *Server) saveAgencies() error {
-	s.catalogChanged() // catalogs are built from this (catalog.go)
+	s.catalogChanged()        // catalogs are built from this (catalog.go)
+	s.phoneCallsignsChanged() // so are phone callsigns (phone_callsign.go)
 	agencies := make([]*Agency, 0, len(s.agencies))
 	for _, agency := range s.agencies {
 		agencies = append(agencies, agency)
@@ -4897,7 +4904,8 @@ func (s *Server) loadMutualAid() {
 }
 
 func (s *Server) saveMutualAid() error {
-	s.catalogChanged() // catalogs are built from this (catalog.go)
+	s.catalogChanged()        // catalogs are built from this (catalog.go)
+	s.phoneCallsignsChanged() // and the look-alike checks of phone callsigns (phone_callsign.go)
 	links := make([]*MutualAidLink, 0, len(s.mutualAidLinks))
 	for _, link := range s.mutualAidLinks {
 		links = append(links, link)

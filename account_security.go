@@ -379,7 +379,8 @@ func validCallsign(name string) bool {
 
 // callsignOwnerLocked returns the account key that owns callsign in agencyID
 // ("" when it is nobody's account name): a PTT account with that username
-// (case-insensitive), which includes every LMR bridge gateway account.
+// (case-insensitive), which includes every LMR bridge gateway account, or
+// with that assigned phone callsign (phone_callsign.go, any letter case).
 // Caller holds s.mu.
 func (s *Server) callsignOwnerLocked(agencyID, callsign string) string {
 	if u := s.users[userKey(agencyID, callsign)]; u != nil {
@@ -389,6 +390,11 @@ func (s *Server) callsignOwnerLocked(agencyID, callsign string) string {
 		if u.AgencyID == agencyID && strings.EqualFold(u.Username, callsign) {
 			return userKey(agencyID, u.Username)
 		}
+	}
+	// A callsign the server offers an account's phones is that account's,
+	// as its login is.
+	if owner := s.assignedCallsignOwnerLocked(agencyID, callsign); owner != "" {
+		return owner
 	}
 	// A login name an account had before a rename stays that account's
 	// while its phones may still use it (identity.go): those phones keep

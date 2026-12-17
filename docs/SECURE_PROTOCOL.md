@@ -113,9 +113,14 @@ status[1] | session[4] | serverSig[32] | str message
 `status` 1 = signed in; anything else = refused (`message` says why,
 `session` and `serverSig` are zero). On success the client MUST check
 `serverSig == HMAC(ServerKey, authMessage)`; only then does it pin `S` on a
-first contact. `message` is `Authenticated[|domain=<d>][|devkey=<64 hex>]`.
+first contact. `message` is
+`Authenticated[|domain=<d>][|devkey=<64 hex>][|login=<name>|agency=<id>][|callsign=<ABBR-NAME>]`.
 `devkey` is a new device key after a QR sign-in: store it in place of the
-token; it is the credential from then on.
+token; it is the credential from then on. `login` and `agency` are the login
+hint (docs/IDENTITY.md). `callsign` is the callsign the server offers a
+directory-managed account (docs/DIRECTORY_SYNC.md, "Phone callsigns"): only
+`A-Z`, `0-9` and one `-`, at most 32 characters; an app that knows it uses it
+as its callsign before it JOINs. Unknown fields are ignored.
 
 The server keeps no state before step 3. If step 4 is lost, the client
 repeats step 3 unchanged and gets the same step 4 again, while the session
