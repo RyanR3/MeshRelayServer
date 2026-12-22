@@ -952,7 +952,7 @@ function renderLog() {
     body.innerHTML = rows.map((e, i) => {
         const live = [...talkState.values()].some(t => t.entry === e);
         const idx = radioLog.indexOf(e);
-        const replay = (e.pcmLen || e.recId) ? `<button class="replay-btn" onclick="replay(${idx})">▶ Replay</button>` : '';
+        const replay = (e.pcmLen || e.recId) ? playButton(logPlayKey(e), 'Replay') : '';
         const ch = `${escHtml(channelLabel(e.agency, e.channel))}${escHtml(agencySuffix(e.agency))}`;
         const what = e.note ? escHtml(e.note) : e.emergency ? (e.active ? WARN_ICON + 'EMERGENCY' : 'Emergency cleared') : (live ? 'talking…' : fmtDur(e.end - e.start));
         return `<tr class="${live ? 'live' : ''}${e.emergency ? ' emerg' : ''}">
@@ -962,22 +962,74 @@ function renderLog() {
     }).join('');
 }
 
+// ─── Playback of one transmission (radio log and History) ────────────────────
+//
+// One thing plays at a time. Its button reads "Stop" while it plays and
+// stops it; starting another stops the first.
+
 let replaySource = null;
-function replay(idx) {
-    const e = radioLog[idx];
-    if (!e) return;
-    if (!e.pcmLen && e.recId) return playRecording(e.recId);
+let playingKey = '';     // key of what is playing or being fetched, '' when idle
+let playSeq = 0, playToken = 0;
+
+// A log entry held in memory plays from that copy; one known only by its
+// recording plays the recording (same key as its History row).
+function logPlayKey(e) {
+    if (!e.pcmLen && e.recId) return 'rec:' + e.recId;
+    if (!e.playId) e.playId = ++playSeq;
+    return 'log:' + e.playId;
+}
+
+function playButton(key, label) {
+    const on = key === playingKey;
+    return `<button class="replay-btn${on ? ' playing' : ''}" data-play="${escAttr(key)}" data-label="${escAttr(label)}" onclick="togglePlay(this.dataset.play)">${on ? '■ Stop' : '▶ ' + escHtml(label)}</button>`;
+}
+
+function refreshPlayButtons() {
+    document.querySelectorAll('.replay-btn[data-play]').forEach(b => {
+        const on = b.dataset.play === playingKey;
+        b.classList.toggle('playing', on);
+        b.textContent = on ? '■ Stop' : '▶ ' + b.dataset.label;
+    });
+}
+
+function stopPlayback() {
+    playToken++;
+    const src = replaySource;
+    replaySource = null;
+    playingKey = '';
+    if (src) { src.onended = null; try { src.stop(); } catch (_) {} }
+    refreshPlayButtons();
+}
+
+function togglePlay(key) {
+    if (key === playingKey) return stopPlayback();
+    if (key.startsWith('rec:')) return playRecording(key.slice(4));
+    const e = radioLog.find(x => 'log:' + x.playId === key);
+    if (e) replayEntry(e, key);
+}
+
+// Play mono PCM (at the audio context's rate) as `key`.
+function startPlayback(key, pcm) {
+    const buf = audioCtx.createBuffer(1, pcm.length, audioCtx.sampleRate);
+    buf.getChannelData(0).set(pcm);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(playGain || audioCtx.destination);
+    src.onended = () => { if (replaySource === src) stopPlayback(); };
+    replaySource = src;
+    playingKey = key;
+    src.start();
+    refreshPlayButtons();
+}
+
+function replayEntry(e, key) {
     if (!e.pcmLen || !audioCtx) return;
     ensureAudio();
-    if (replaySource) { try { replaySource.stop(); } catch (_) {} }
-    const buf = audioCtx.createBuffer(1, e.pcmLen, audioCtx.sampleRate);
-    const data = buf.getChannelData(0);
+    stopPlayback();
+    const pcm = new Float32Array(e.pcmLen);
     let o = 0;
-    for (const p of e.pcm) { data.set(p, o); o += p.length; }
-    replaySource = audioCtx.createBufferSource();
-    replaySource.buffer = buf;
-    replaySource.connect(playGain || audioCtx.destination);
-    replaySource.start();
+    for (const p of e.pcm) { pcm.set(p, o); o += p.length; }
+    startPlayback(key, pcm);
 }
 
 function clearLog() { radioLog.length = 0; renderLog(); }
@@ -2130,7 +2182,7 @@ function renderHistory() {
         <td class="log-ch" title="${escHtml(recChannelLabel(r))}">${escHtml(recChannelLabel(r))}${r.shared ? '<span class="ch-kind">shared</span>' : escHtml(agencySuffix(r.agency))}</td>
         <td><span class="log-unit">${escHtml(recUserLabel(r))}</span></td>
         <td>${fmtDur(r.duration_ms)}</td>
-        <td><button class="replay-btn" onclick="playRecording('${escAttr(r.id)}')">▶ Play</button></td></tr>${transcriptRow(r.text, false, 6)}`).join('');
+        <td>${playButton('rec:' + r.id, 'Play')}</td></tr>${transcriptRow(r.text, false, 6)}`).join('');
     updateHistSelection();
 }
 
@@ -2187,19 +2239,19 @@ async function decodeRecording(buf, rate) {
 // Fetch a recording, decode its Opus frames, and play it (gaps preserved).
 async function playRecording(id) {
     if (!audioSupported()) return;
-    await ensureAudio();
-    let buf;
-    try { buf = await fetchRecording(id); } catch (e) { console.warn('[dispatch] recording fetch failed', e); return; }
-    const rate = audioCtx.sampleRate;
-    const out = await decodeRecording(buf, rate);
-    if (!out.length) return;
-    if (replaySource) { try { replaySource.stop(); } catch (_) {} }
-    const ab = audioCtx.createBuffer(1, out.length, rate);
-    ab.getChannelData(0).set(out);
-    replaySource = audioCtx.createBufferSource();
-    replaySource.buffer = ab;
-    replaySource.connect(playGain || audioCtx.destination);
-    replaySource.start();
+    const key = 'rec:' + id;
+    stopPlayback();
+    const token = playToken;
+    playingKey = key;          // shows Stop while it loads, so a second click cancels
+    refreshPlayButtons();
+    let out = null;
+    try {
+        await ensureAudio();
+        out = await decodeRecording(await fetchRecording(id), audioCtx.sampleRate);
+    } catch (e) { console.warn('[dispatch] recording playback failed', e); }
+    if (token !== playToken) return;   // stopped, or something else started
+    if (!out || !out.length) return stopPlayback();
+    startPlayback(key, out);
 }
 
 // ─── Download recordings as a zip ─────────────────────────────────────────────

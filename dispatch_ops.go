@@ -202,6 +202,8 @@ func (s *Server) setUnitStatus(agency, user string, code uint8, note, by string)
 	}
 	o.status[k] = &unitStatus{Code: code, Note: note, At: time.Now(), SetBy: by}
 	o.mu.Unlock()
+	// Out of service: its position is dropped and withdrawn (out_of_service.go).
+	s.withholdPositionIfOutOfService(agency, user)
 	// Logged when the status changes, not for every repeat of it, and at
 	// most once every 10 s per unit with a count (log_limit.go): a phone
 	// switching between two codes wrote a line per packet.

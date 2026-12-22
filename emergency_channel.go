@@ -362,6 +362,8 @@ func (s *Server) clearEmergency(agencyID, user, by string) bool {
 	}
 	log.Printf("Emergency of %q [%s] cleared %q", user, agencyID, who)
 	s.endEmergencyOnlyUnit(agencyID, user) // emergency_overflow.go
+	// Still Out of service: its position goes again (out_of_service.go).
+	s.withholdPositionIfOutOfService(agencyID, user)
 	return true
 }
 

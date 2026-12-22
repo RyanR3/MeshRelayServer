@@ -79,13 +79,19 @@ func (s *Server) handleLocationReport(p *LocationReport, addr *net.UDPAddr) {
 	}
 	s.mu.Lock()
 	c, _ := s.findClientByAddr(addr)
+	stored := false
 	if c != nil {
-		c.Loc = &UnitLocation{Lat: p.Lat, Lon: p.Lon, Accuracy: p.Accuracy, Speed: p.Speed,
-			Heading: p.Heading, Battery: p.Battery, At: time.Now()}
+		// Out of service (no emergency of its own): not kept, not passed on
+		// (out_of_service.go). The session is still alive.
+		if !s.positionWithheld(c.AgencyID, c.Username) {
+			c.Loc = &UnitLocation{Lat: p.Lat, Lon: p.Lon, Accuracy: p.Accuracy, Speed: p.Speed,
+				Heading: p.Heading, Battery: p.Battery, At: time.Now()}
+			stored = true
+		}
 		c.LastHeartbeat = time.Now()
 	}
 	s.mu.Unlock()
-	if c != nil {
+	if stored {
 		s.takPositionsChanged() // into TAK when the agency sends positions (tak_positions.go)
 	}
 }

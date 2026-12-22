@@ -236,6 +236,7 @@ kbd { background: var(--surface3); border: 1px solid var(--border2); border-radi
 .log-unit:hover { text-decoration: underline; }
 .replay-btn { background: none; border: 1px solid var(--border2); color: var(--text2); border-radius: 5px; padding: 1px 8px; cursor: pointer; font-size: 11px; }
 .replay-btn:hover { color: var(--text); border-color: var(--blue); }
+.replay-btn.playing { color: var(--text); border-color: var(--blue); background: rgba(31, 111, 235, .18); }
 .log-empty { color: var(--text3); padding: 18px 12px; font-size: 12px; }
 
 /* ── Right: transmit / emergencies / talking ────────────── */

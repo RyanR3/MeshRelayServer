@@ -538,6 +538,11 @@ counted, push-to-talk (press and release) always goes through, and a command ove
 is shown on the console as not done (a text message with its first words, so it can be sent
 again).
 
+While a unit's status is **Out of service** (set by the unit or by a console), the server
+keeps no position for it: the last one is dropped from the console map and withdrawn from
+TAK at once, and its location reports are ignored until the status changes. A unit in an
+emergency of its own is still placed as normal.
+
 One dashboard login (a shared console login included) can be signed in on at most 50
 browsers at once; signing in on one more signs out the one used least recently, and its
 sign-in page says why. A browser holds at most 16 dashboard and console tabs open, and one

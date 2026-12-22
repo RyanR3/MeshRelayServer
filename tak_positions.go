@@ -60,7 +60,8 @@ package main
 //     callsign, when that names nobody else in the agency
 //     (tak_dir_callsign.go has the exact rules);
 //   - a disabled account, a web guest whose event ended or who was taken off,
-//     a unit that left: withdrawn at once (stale-now copy plus t-x-d-d delete,
+//     a unit that left, a unit set Out of service with no emergency of its
+//     own (out_of_service.go): withdrawn at once (stale-now copy plus t-x-d-d delete,
 //     as markers are withdrawn);
 //   - nothing from TAK ever becomes a MeshRelay position here, and our dots
 //     coming back from TAK are ignored by every connection
@@ -336,6 +337,9 @@ func (s *Server) takPosCandidates(now time.Time) map[string][]takPosUnit {
 		}
 		if !validFix(c.Loc.Lat, c.Loc.Lon) {
 			continue
+		}
+		if s.positionWithheld(c.AgencyID, c.Username) {
+			continue // Out of service: withdrawn (out_of_service.go)
 		}
 		if isWebGuestAddr(c.Addr) {
 			// The guest's own live record, its event still on.

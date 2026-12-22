@@ -885,7 +885,8 @@ func (s *Server) webGuestLocation(g *webGuestConn, lat, lon, acc, speed, heading
 		return float32(math.Min(v, hi))
 	}
 	s.mu.Lock()
-	if c := s.webGuestCurrentLocked(g); c != nil {
+	// Out of service (no emergency of its own): not kept (out_of_service.go).
+	if c := s.webGuestCurrentLocked(g); c != nil && !s.positionWithheld(c.AgencyID, c.Username) {
 		c.Loc = &UnitLocation{Lat: lat, Lon: lon, Accuracy: clamp(acc, 1e6), Speed: clamp(speed, 1e3),
 			Heading: clamp(heading, 360), Battery: -1, At: now}
 	}

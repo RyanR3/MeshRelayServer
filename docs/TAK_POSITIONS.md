@@ -184,6 +184,8 @@ change is in the activity feed.
   channel with this agency.
 - Anything the agency's console map does not show: consoles, units without a
   position, an invalid position.
+- A unit whose status is Out of service, unless it is in an emergency of its
+  own: its dot is withdrawn as soon as the status is set.
 - Positions are never read from TAK into MeshRelay by this feature.
 
 Emergencies are not changed by this setting: the server's 911 alert goes to
