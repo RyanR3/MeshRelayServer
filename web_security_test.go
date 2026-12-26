@@ -194,7 +194,8 @@ func TestRolePolicyDispatchAllowListIsExact(t *testing.T) {
 	})
 	sort.Strings(got)
 	want := []string{
-		"GET /api/channel-image/{id}", // read-only: channel images its agency sees
+		"GET /api/channel-image/{id}",                                   // read-only: channel images its agency sees
+		"GET /api/dispatch/bodycam", "GET /api/dispatch/bodycam/stream", // read-only: a unit's body cam player, own agency only
 		"GET /api/dispatch/clients",
 		"GET /api/dispatch/maps",            // read-only: the console's map layers
 		"GET /api/dispatch/shared-channels", // read-only: the shared-channel picker, scoped to the caller's agency

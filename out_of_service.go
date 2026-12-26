@@ -54,6 +54,11 @@ func (s *Server) withholdPositionIfOutOfService(agency, user string) {
 		c.Loc = nil
 		dropped = true
 	}
+	// No position, no video: the body cam address goes too (handset_viewer.go).
+	if c := s.clients[userKey(agency, user)]; withheld && c != nil {
+		s.bodycamGoneLocked(c) // the console's flag and any relay go now
+
+	}
 	s.mu.Unlock()
 	if dropped {
 		s.logEvery("oospos#"+userKey(agency, user), "Position of %q [%s] dropped: out of service", clipUTF8(user, 64), agency)

@@ -80,9 +80,20 @@ func publiclyTrusted(cert *tls.Certificate) bool {
 // still use inline on*= handlers (every value placed in one is JSON-encoded
 // and attribute-escaped, see jsArg in app.js).
 func contentSecurityPolicyFor(https bool) string {
-	connect := "connect-src 'self' ws: wss:; "
+	return contentSecurityPolicyWith(https, nil)
+}
+
+// contentSecurityPolicyWith is the policy with extra exact origins the page
+// may connect to: the /command console's body cam media servers
+// (handset_viewer.go consoleViewerOrigins, validated https origins).
+func contentSecurityPolicyWith(https bool, connectOrigins []string) string {
+	extra := ""
+	for _, o := range connectOrigins {
+		extra += " " + o
+	}
+	connect := "connect-src 'self' ws: wss:" + extra + "; "
 	if https {
-		connect = "connect-src 'self' wss:; "
+		connect = "connect-src 'self' wss:" + extra + "; "
 	}
 	return "default-src 'self'; " +
 		"script-src 'self' 'unsafe-inline' blob:; " +

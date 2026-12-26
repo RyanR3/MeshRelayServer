@@ -77,6 +77,7 @@ func (s *Server) dropClientLocked(key string) {
 		s.countsClientGoneLocked(key, c)
 	}
 	if c := s.clients[key]; c != nil {
+		s.bodycamGoneLocked(c) // its body cam flag goes with it, now
 		s.seen.Delete(c)
 		s.forgetSSRC(key, c.Username)
 		s.unindexClientLocked(key, c) // agency_index.go

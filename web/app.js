@@ -96,6 +96,8 @@ function navigateTo(pageName) {
         fetchAgencyChannels();
     } else if (pageName === 'emergency') {
         fetchAgencyEmergency();
+    } else if (pageName === 'handsets') {
+        initHandsetsPage();
     } else if (pageName === 'guest-events') {
         fetchGuestEvents();
     } else if (pageName === 'zello-bridges') {
@@ -7185,6 +7187,427 @@ function clearAgencyEmergency(i, user) {
         showStatus('emergency-status', `${user}'s emergency cleared`, 'success');
     })
     .catch(err => showStatus('emergency-status', 'Failed to clear: ' + err.message, 'error'));
+}
+
+
+// --- Handsets (Siyata SD7 profile and device list, handsets.go) -------------
+// The profile every handset of the agency gets, and each handset's last
+// report. Values from handsets and admins are escaped (escapeHtml). The body
+// cam password and SRT passphrase are never read back: the server says only
+// whether one is set, and the page shows XX.
+
+const HS_SETTINGS = [
+    { id: 'top_display', label: 'Top display', type: 'bool', keys: 'display' },
+    { id: 'night_mode', label: 'Top display night mode', type: 'bool', keys: 'display' },
+    { id: 'side_shortcuts', label: 'Side button shortcuts', type: 'bool', keys: 'b1 b2' },
+    { id: 'key_button1_press', label: 'Button 1, press', type: 'action', keys: 'b1' },
+    { id: 'key_button1_hold', label: 'Button 1, hold', type: 'action', keys: 'b1' },
+    { id: 'key_button2_press', label: 'Button 2, press', type: 'action', keys: 'b2' },
+    { id: 'key_button2_hold', label: 'Button 2, hold', type: 'action', keys: 'b2' },
+    { id: 'key_front_press', label: 'Front button, press', type: 'action', keys: 'front' },
+    { id: 'key_front_hold', label: 'Front button, hold', type: 'action', keys: 'front' },
+    { id: 'key_knob_tap', label: 'Channel knob, tap', type: 'action', keys: 'knob' },
+    { id: 'channel_knob', label: 'Channel knob changes channel', type: 'bool', keys: 'knob' },
+    { id: 'sos_key', label: 'SOS key raises an emergency', type: 'bool', keys: 'sos' }
+];
+// Line drawing of the handset (top, left side, front) with its keys named as
+// in the rows above. Colours come from style.css (.hsd-*); each key is a
+// group (data-key) that lights up while its row is hovered or focused.
+const HS_DIAGRAM = `<svg class="hs-diagram" viewBox="0 0 760 440" role="img" aria-label="Siyata SD7 keys: top, left side and front">
+  <g class="hsd-outline">
+    <rect x="300" y="34" width="170" height="62" rx="10"/>
+    <rect x="84" y="158" width="62" height="262" rx="9"/>
+    <rect x="104" y="172" width="22" height="7" rx="3"/>
+    <rect x="312" y="128" width="26" height="30" rx="4"/>
+    <rect x="430" y="128" width="30" height="30" rx="4"/>
+    <rect x="300" y="158" width="170" height="262" rx="12"/>
+    <circle cx="328" cy="184" r="8"/>
+    <path d="M322 214h126M322 232h126M322 250h126M322 268h126M322 286h126M322 304h126" stroke-width="1"/>
+  </g>
+  <g class="hsd-k" data-key="display"><rect class="hsd-shape" x="352" y="46" width="66" height="38" rx="3"/><path class="hsd-lead" d="M385 84V108H520"/><text class="hsd-label" x="526" y="112">Top display</text></g>
+  <g class="hsd-k" data-key="volume"><circle class="hsd-shape" cx="325" cy="76" r="11"/><path class="hsd-lead" d="M314 76H250"/><text class="hsd-label" x="244" y="80" text-anchor="end">Volume / power knob</text></g>
+  <g class="hsd-k hsd-prog" data-key="sos"><rect class="hsd-shape" x="312" y="42" width="26" height="14" rx="3"/><path class="hsd-lead" d="M300 49H250"/><text class="hsd-label" x="244" y="53" text-anchor="end">SOS key</text></g>
+  <g class="hsd-k hsd-prog" data-key="knob"><circle class="hsd-shape" cx="445" cy="65" r="16"/><path class="hsd-lead" d="M461 65H520"/><text class="hsd-label" x="526" y="69">Channel knob</text>
+    <rect class="hsd-shape" x="96" y="128" width="26" height="30" rx="4"/><path class="hsd-shape hsd-thin" d="M100 136h18M100 143h18M100 150h18"/><path class="hsd-lead" d="M109 128V112H180"/><text class="hsd-label" x="186" y="116">Channel knob</text></g>
+  <g class="hsd-k hsd-prog" data-key="ptt"><rect class="hsd-shape" x="101" y="212" width="28" height="92" rx="12"/><path class="hsd-shape" d="M115 226v64"/><path class="hsd-lead" d="M129 258H180"/><text class="hsd-label" x="186" y="262">PTT</text></g>
+  <g class="hsd-k hsd-prog" data-key="b1"><rect class="hsd-shape" x="102" y="318" width="26" height="26" rx="5"/><path class="hsd-lead" d="M128 331H180"/><text class="hsd-label" x="186" y="335">Button 1</text></g>
+  <g class="hsd-k hsd-prog" data-key="b2"><rect class="hsd-shape" x="102" y="350" width="26" height="26" rx="5"/><path class="hsd-lead" d="M128 363H180"/><text class="hsd-label" x="186" y="367">Button 2</text></g>
+  <g class="hsd-k hsd-prog" data-key="front"><rect class="hsd-shape" x="352" y="334" width="82" height="34" rx="10"/><path class="hsd-lead" d="M434 351H520"/><text class="hsd-label" x="526" y="355">Front button</text></g>
+  <g class="hsd-caption"><text x="385" y="24" text-anchor="middle">Top</text><text x="115" y="436" text-anchor="middle">Left side</text><text x="385" y="436" text-anchor="middle">Front</text></g>
+</svg>`;
+const HS_ACTIONS = [
+    ['none', 'None'], ['night_mode', 'Night mode'], ['speak_channel', 'Speak channel'],
+    ['repeat_last', 'Repeat last transmission'], ['out_of_service', 'Out of service'],
+    ['always_listen', 'Always listen'], ['next_channel', 'Next channel'],
+    ['previous_channel', 'Previous channel'], ['flashlight', 'Flashlight'], ['body_cam', 'Body cam']
+];
+const HS_PORTS = { rtsp: 8554, rtsps: 8554, rtmp: 1935, srt: 8890 };
+const HS_NET = { wifi: 'Wi-Fi', lte: 'LTE', '5g': '5G', cell: 'Cellular', none: 'None' };
+const HS_CAM = { off: 'Off', starting: 'Starting', live: 'Live', reconnecting: 'Reconnecting', failed: 'Failed' };
+
+let hsProfile = null;      // the agency's profile as the server returned it
+let hsSecretAction = {};   // 'pass' / 'passphrase' -> 'clear' when the admin removed it
+let hsRefresh = null;
+
+function hsAgencyQuery() {
+    const sel = document.getElementById('hs-agency');
+    return (currentRole === 'super_admin' && sel && sel.value) ? '?agency=' + encodeURIComponent(sel.value) : '';
+}
+
+function initHandsetsPage() {
+    const sel = document.getElementById('hs-agency');
+    if (currentRole === 'super_admin' && sel) {
+        fetch('/api/agencies').then(r => r.json()).then(agencies => {
+            agenciesList = agencies || [];
+            const current = sel.value;
+            sel.innerHTML = agenciesList.filter(a => !String(a.id).startsWith('event-'))
+                .map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join('');
+            if (current && agenciesList.some(a => a.id === current)) sel.value = current;
+            fetchHandsetsPage();
+        }).catch(() => fetchHandsetsPage());
+    } else {
+        fetchHandsetsPage();
+    }
+    // Keep the device list current while the page is open.
+    if (!hsRefresh) {
+        hsRefresh = setInterval(() => {
+            const page = document.getElementById('page-handsets');
+            if (!page || !page.classList.contains('active')) { clearInterval(hsRefresh); hsRefresh = null; return; }
+            fetchHandsetList();
+        }, 15000);
+    }
+}
+
+function fetchHandsetsPage() {
+    fetchHandsetList();
+    const latest = latestLoad('handset-profile');
+    fetch('/api/my-agency/handset-profile' + hsAgencyQuery())
+        .then(r => r.json())
+        .then(data => {
+            if (!latest()) return;
+            if (data.error) { showStatus('handsets-status', data.error, 'error'); return; }
+            hsProfile = (data && data[0]) || null;
+            hsSecretAction = {};
+            renderHandsetProfile();
+        })
+        .catch(err => showStatus('handsets-status', 'Failed to load: ' + err.message, 'error'));
+}
+
+function fetchHandsetList() {
+    const latest = latestLoad('handset-list');
+    fetch('/api/my-agency/handsets' + hsAgencyQuery())
+        .then(r => r.json())
+        .then(data => {
+            if (!latest()) return;
+            if (data.error) { showStatus('handsets-status', data.error, 'error'); return; }
+            renderHandsetList((data && data[0]) || { handsets: [], version: 0 });
+        })
+        .catch(() => {});
+}
+
+function renderHandsetList(a) {
+    const body = document.getElementById('hs-table-body');
+    const empty = document.getElementById('hs-empty');
+    if (!body) return;
+    const list = a.handsets || [];
+    empty.style.display = list.length ? 'none' : '';
+    body.innerHTML = list.map(h => {
+        const user = escapeHtml(h.login) + (h.callsign && h.callsign !== h.login
+            ? `<div class="list-hint">${escapeHtml(h.callsign)}</div>` : '');
+        const model = escapeHtml([h.make, h.model].filter(Boolean).join(' ')) +
+            (h.android ? `<div class="list-hint">Android SDK ${escapeHtml(h.android)}</div>` : '');
+        const app = escapeHtml(h.app) + (h.vc ? ` <span class="list-hint">(${escapeHtml(h.vc)})</span>` : '');
+        const batt = `${escapeHtml(h.batt)}%${h.chg ? ' <span class="list-hint">charging</span>' : ''}`;
+        const net = escapeHtml(HS_NET[h.net] || h.net || '') +
+            (h.net && h.net !== 'none' ? ` <span class="list-hint">signal ${escapeHtml(h.sig)}/4</span>` : '');
+        const cam = escapeHtml(HS_CAM[h.cam] || h.cam || '');
+        let prof = h.profile ? 'Version ' + escapeHtml(h.profile) : 'None';
+        if (h.profile !== a.version) {
+            prof += ` <span class="hs-flag" title="The agency's profile is ${a.version ? 'version ' + escapeHtml(a.version) : 'removed'}; the handset gets it at its next report">not current</span>`;
+        }
+        const seen = h.last_seen ? new Date(h.last_seen) : null;
+        const seenText = seen ? `<span title="${escapeHtml(seen.toLocaleString())}">${escapeHtml(timeSince(seen))}</span>` : '';
+        const status = h.online ? '<span class="status-dot-online"></span> Online' : '<span class="status-dot-offline"></span> Offline';
+        return `<tr><td>${user}</td><td>${model}</td><td>${app}</td><td>${batt}</td><td>${net}</td><td>${cam}</td><td>${prof}</td><td>${seenText}</td><td>${status}</td></tr>`;
+    }).join('');
+}
+
+function hsSettingState(p, id) {
+    const values = (p.sd7 && p.sd7.values) || {};
+    const locked = (p.sd7 && p.sd7.locked) || [];
+    const has = Object.prototype.hasOwnProperty.call(values, id);
+    const lock = locked.includes(id);
+    if (has && lock) return 'locked';
+    if (has) return 'set';
+    if (lock) return 'lockonly';
+    return 'off';
+}
+
+function renderHandsetProfile() {
+    const box = document.getElementById('hs-profile');
+    if (!box) return;
+    const p = hsProfile;
+    if (!p) { box.innerHTML = '<div class="empty-state">No agency</div>'; return; }
+    const values = (p.sd7 && p.sd7.values) || {};
+    const rows = HS_SETTINGS.map(s => {
+        const state = hsSettingState(p, s.id);
+        const v = values[s.id];
+        const stateSel = `<select class="chn-input hs-state" id="hs-state-${s.id}" onchange="hsStateChanged('${s.id}')">
+                <option value="off"${state === 'off' ? ' selected' : ''}>Not managed</option>
+                <option value="set"${state === 'set' ? ' selected' : ''}>Set</option>
+                <option value="locked"${state === 'locked' ? ' selected' : ''}>Set and locked</option>
+                ${state === 'lockonly' ? '<option value="lockonly" selected>Locked at the handset\'s value</option>' : ''}
+            </select>`;
+        let valueSel;
+        if (s.type === 'bool') {
+            valueSel = `<select class="chn-input hs-value" id="hs-value-${s.id}">
+                <option value="true"${v === true ? ' selected' : ''}>On</option>
+                <option value="false"${v === false ? ' selected' : ''}>Off</option></select>`;
+        } else {
+            valueSel = `<select class="chn-input hs-value" id="hs-value-${s.id}">` + HS_ACTIONS.map(([id, label]) =>
+                `<option value="${id}"${v === id ? ' selected' : ''}>${label}</option>`).join('') + '</select>';
+        }
+        return `<div class="hs-row" data-keys="${s.keys}">
+                <span class="hs-label">${escapeHtml(s.label)}</span>
+                ${stateSel}
+                ${valueSel}
+            </div>`;
+    }).join('');
+
+    const b = p.bodycam || { enabled: false, protocol: 'rtsp', port: 8554, path: '{callsign}', quality: 'low', keep_copy: true, locked: true };
+    const proto = b.protocol || 'rtsp';
+    const v = p.viewer || {};
+    const secret = (key, set, label) => {
+        const cleared = hsSecretAction[key] === 'clear';
+        const shownSet = set && !cleared;
+        return `<div class="settings-field hs-field" id="hs-${key}-field">
+                <label class="modal-field-label" for="hs-${key}">${label}</label>
+                <div class="hs-inline">
+                    <input type="password" class="chn-input" id="hs-${key}" autocomplete="new-password" maxlength="${key === 'passphrase' ? 79 : 64}"
+                           placeholder="${shownSet ? 'XX (set: type to replace)' : 'Not set'}">
+                    ${shownSet ? `<button class="btn-secondary" type="button" onclick="hsClearSecret('${key}')">Remove</button>` : ''}
+                </div>
+            </div>`;
+    };
+    const sizeNote = p.has_profile ? `Profile version ${escapeHtml(p.version)}, ${escapeHtml(p.size)} of ${escapeHtml(p.max_size)} bytes.` : 'No profile: handsets keep their own settings.';
+
+    box.innerHTML = `
+        <div class="list-hint" style="margin-bottom: 12px;">${sizeNote}</div>
+        <h4 style="margin: 8px 0;">Keys and settings</h4>
+        <div class="hs-diagram-wrap">${HS_DIAGRAM}</div>
+        <div class="hs-grid" id="hs-grid">${rows}</div>
+        <div class="list-hint" style="margin-top: 6px;">A key action the handset doesn't offer on that key is ignored by the handset.</div>
+
+        <h4 style="margin: 20px 0 8px;">Body cam</h4>
+        <label class="hs-check"><input type="checkbox" id="hs-bc-enabled" ${b.enabled ? 'checked' : ''} onchange="hsBodycamToggle()"> Set up the body cam from the server</label>
+        <div id="hs-bc-fields">
+            <div class="hs-fields">
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-protocol">Protocol</label>
+                    <select class="chn-input" id="hs-bc-protocol" onchange="hsProtocolChanged()">
+                        ${['rtsp', 'rtsps', 'rtmp', 'srt'].map(x => `<option value="${x}"${proto === x ? ' selected' : ''}>${x.toUpperCase()}</option>`).join('')}
+                    </select>
+                </div>
+                <div class="settings-field hs-field hs-wide">
+                    <label class="modal-field-label" for="hs-bc-host">Server address</label>
+                    <input type="text" class="chn-input" id="hs-bc-host" maxlength="253" placeholder="media.example.org" value="${escapeHtml(b.host || '')}">
+                </div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-port">Port</label>
+                    <input type="number" class="chn-input" id="hs-bc-port" min="1" max="65535" value="${escapeHtml(b.port || HS_PORTS[proto])}" data-default="${HS_PORTS[proto]}">
+                </div>
+                <div class="settings-field hs-field hs-wide">
+                    <label class="modal-field-label" for="hs-bc-path">Stream path</label>
+                    <input type="text" class="chn-input" id="hs-bc-path" maxlength="128" placeholder="{callsign}" value="${escapeHtml(b.path || '{callsign}')}">
+                    <div class="list-hint">{callsign} becomes each handset's callsign (letters, digits, _ and - only), so every handset streams to its own path.</div>
+                </div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-user">Username</label>
+                    <input type="text" class="chn-input" id="hs-bc-user" maxlength="64" autocomplete="off" value="${escapeHtml(b.user || '')}">
+                </div>
+                ${secret('pass', b.pass_set, 'Password')}
+                <div id="hs-passphrase-wrap" style="display: ${proto === 'srt' ? '' : 'none'};">${secret('passphrase', b.passphrase_set, 'SRT passphrase (10-79 characters)')}</div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-quality">Quality</label>
+                    <select class="chn-input" id="hs-bc-quality">
+                        <option value="low"${b.quality === 'low' || !b.quality ? ' selected' : ''}>Low (480p)</option>
+                        <option value="medium"${b.quality === 'medium' ? ' selected' : ''}>Medium (720p)</option>
+                        <option value="high"${b.quality === 'high' ? ' selected' : ''}>High (720p, 30 fps)</option>
+                    </select>
+                </div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-watermark">Watermark</label>
+                    <select class="chn-input" id="hs-bc-watermark">
+                        <option value=""${b.watermark !== true && b.watermark !== false ? ' selected' : ''}>Handset decides</option>
+                        <option value="on"${b.watermark === true ? ' selected' : ''}>On</option>
+                        <option value="off"${b.watermark === false ? ' selected' : ''}>Off</option>
+                    </select>
+                    <div class="list-hint">Callsign, date/time and GPS position burned into the video</div>
+                </div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-audio">Audio</label>
+                    <select class="chn-input" id="hs-bc-audio">
+                        <option value=""${b.audio !== true && b.audio !== false ? ' selected' : ''}>Handset decides</option>
+                        <option value="on"${b.audio === true ? ' selected' : ''}>On</option>
+                        <option value="off"${b.audio === false ? ' selected' : ''}>Off</option>
+                    </select>
+                    <div class="list-hint">Includes the handset microphone in the stream. Check your agency's recording policy.</div>
+                </div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-bc-emergency">Start on emergency</label>
+                    <select class="chn-input" id="hs-bc-emergency">
+                        <option value=""${b.on_emergency !== true && b.on_emergency !== false ? ' selected' : ''}>Handset decides</option>
+                        <option value="on"${b.on_emergency === true ? ' selected' : ''}>On</option>
+                        <option value="off"${b.on_emergency === false ? ' selected' : ''}>Off</option>
+                    </select>
+                    <div class="list-hint">Starts the body cam when the user raises an emergency. It keeps running until they stop it.</div>
+                </div>
+            </div>
+            <label class="hs-check"><input type="checkbox" id="hs-bc-keep" ${b.keep_copy ? 'checked' : ''}> Keep a copy of the video on the handset</label>
+            <label class="hs-check"><input type="checkbox" id="hs-bc-locked" ${b.locked ? 'checked' : ''}> Lock the body cam setup on the handset</label>
+            <h4 style="margin: 16px 0 4px;">Viewing in the Command console</h4>
+            <div class="list-hint">Leave empty: the server relays RTSP streams to the console. Set an address only to play by WebRTC from
+                your media server. (RTMP and SRT streams are always played by WebRTC: without an address the console tries the stream
+                host on 443, then 8889.) It stays on this server; handsets never get it.</div>
+            <div class="hs-fields">
+                <div class="settings-field hs-field hs-wide">
+                    <label class="modal-field-label" for="hs-v-url">Viewer address (WebRTC, https)</label>
+                    <input type="text" class="chn-input" id="hs-v-url" maxlength="200" placeholder="Optional: https://webrtc.example.org" value="${escapeHtml(v.url || '')}">
+                </div>
+            </div>
+        </div>
+
+        <div class="chn-actions" style="gap: 10px;">
+            ${p.has_profile ? '<button class="btn-secondary" onclick="clearHandsetProfile()">Remove profile</button>' : ''}
+            <button class="btn-primary" onclick="saveHandsetProfile()">Save</button>
+        </div>`;
+    HS_SETTINGS.forEach(s => hsStateChanged(s.id));
+    hsBodycamToggle();
+    // Hovering or focusing a row lights up its key in the drawing.
+    const grid = document.getElementById('hs-grid');
+    const light = (row) => {
+        const keys = row ? (row.dataset.keys || '').split(' ') : [];
+        box.querySelectorAll('.hs-diagram .hsd-k').forEach(g => g.classList.toggle('on', keys.includes(g.dataset.key)));
+    };
+    grid.addEventListener('mouseover', e => light(e.target.closest('.hs-row')));
+    grid.addEventListener('mouseleave', () => light(null));
+    grid.addEventListener('focusin', e => light(e.target.closest('.hs-row')));
+    grid.addEventListener('focusout', () => light(null));
+}
+
+function hsStateChanged(id) {
+    const st = document.getElementById('hs-state-' + id);
+    const val = document.getElementById('hs-value-' + id);
+    if (st && val) val.disabled = (st.value === 'off' || st.value === 'lockonly');
+}
+
+function hsBodycamToggle() {
+    const on = document.getElementById('hs-bc-enabled');
+    const box = document.getElementById('hs-bc-fields');
+    if (on && box) box.classList.toggle('hs-disabled', !on.checked);
+}
+
+function hsProtocolChanged() {
+    const proto = document.getElementById('hs-bc-protocol').value;
+    const port = document.getElementById('hs-bc-port');
+    // A port still at the old protocol's default follows the new protocol.
+    if (!port.value || port.value === port.dataset.default) port.value = HS_PORTS[proto];
+    port.dataset.default = HS_PORTS[proto];
+    document.getElementById('hs-passphrase-wrap').style.display = proto === 'srt' ? '' : 'none';
+}
+
+function hsClearSecret(key) {
+    hsSecretAction[key] = 'clear';
+    const field = document.getElementById(`hs-${key}-field`);
+    const input = document.getElementById('hs-' + key);
+    if (input) { input.value = ''; input.placeholder = 'Not set (removed when you save)'; }
+    if (field) { const btn = field.querySelector('button'); if (btn) btn.remove(); }
+}
+
+function saveHandsetProfile() {
+    const p = hsProfile;
+    if (!p) return;
+    const values = {};
+    const locked = [];
+    HS_SETTINGS.forEach(s => {
+        const st = document.getElementById('hs-state-' + s.id).value;
+        const v = document.getElementById('hs-value-' + s.id).value;
+        if (st === 'set' || st === 'locked') values[s.id] = s.type === 'bool' ? v === 'true' : v;
+        if (st === 'locked' || st === 'lockonly') locked.push(s.id);
+    });
+    const bodycam = {
+        enabled: document.getElementById('hs-bc-enabled').checked,
+        protocol: document.getElementById('hs-bc-protocol').value,
+        host: document.getElementById('hs-bc-host').value.trim(),
+        port: parseInt(document.getElementById('hs-bc-port').value, 10) || 0,
+        path: document.getElementById('hs-bc-path').value.trim(),
+        user: document.getElementById('hs-bc-user').value.trim(),
+        quality: document.getElementById('hs-bc-quality').value,
+        keep_copy: document.getElementById('hs-bc-keep').checked,
+        locked: document.getElementById('hs-bc-locked').checked
+    };
+    // Watermark: "" = left out (the handset decides).
+    const wm = document.getElementById('hs-bc-watermark').value;
+    if (wm === 'on') bodycam.watermark = true;
+    else if (wm === 'off') bodycam.watermark = false;
+    // Audio: the same.
+    const au = document.getElementById('hs-bc-audio').value;
+    if (au === 'on') bodycam.audio = true;
+    else if (au === 'off') bodycam.audio = false;
+    // Start on emergency: the same.
+    const oe = document.getElementById('hs-bc-emergency').value;
+    if (oe === 'on') bodycam.on_emergency = true;
+    else if (oe === 'off') bodycam.on_emergency = false;
+    const viewer = { url: document.getElementById('hs-v-url').value.trim() };
+    // Write-only secrets: typed = new value, removed = "", untouched = left out (kept).
+    ['pass', 'passphrase'].forEach(key => {
+        const typed = document.getElementById('hs-' + key).value;
+        if (typed) bodycam[key] = typed;
+        else if (hsSecretAction[key] === 'clear') bodycam[key] = '';
+    });
+    const body = { sd7: { values, locked }, bodycam, viewer };
+    if (currentRole === 'super_admin') body.agency_id = p.agency_id;
+    fetch('/api/my-agency/handset-profile', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.error) { showStatus('handsets-status', data.error, 'error'); return; }
+        const unchanged = p.has_profile && data.version === p.version;
+        hsProfile = data;
+        hsSecretAction = {};
+        renderHandsetProfile();
+        fetchHandsetList();
+        showStatus('handsets-status', unchanged
+            ? `${data.agency_name}: saved. Nothing the handsets get changed, so nothing was sent.`
+            : `${data.agency_name}: profile version ${data.version} saved and sent to its handsets`, 'success');
+    })
+    .catch(err => showStatus('handsets-status', 'Failed to save: ' + err.message, 'error'));
+}
+
+function clearHandsetProfile() {
+    const p = hsProfile;
+    if (!p) return;
+    if (!confirm(`Remove the handset profile of ${p.agency_name}? Its handsets get their settings unlocked and stop using the server's body cam setup. Their current settings stay as they are.`)) return;
+    const body = {};
+    if (currentRole === 'super_admin') body.agency_id = p.agency_id;
+    fetch('/api/my-agency/handset-profile/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.error) { showStatus('handsets-status', data.error, 'error'); return; }
+        hsProfile = data;
+        hsSecretAction = {};
+        renderHandsetProfile();
+        fetchHandsetList();
+        showStatus('handsets-status', `${data.agency_name}: profile removed; its handsets are unlocked`, 'success');
+    })
+    .catch(err => showStatus('handsets-status', 'Failed to remove: ' + err.message, 'error'));
 }
 
 

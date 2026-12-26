@@ -59,6 +59,52 @@ One example, an app user with speed and battery known (time 14:05:00):
   Units relayed by another MeshRelay server on the same TAK server are
   ignored the same way.
 
+- Body cam: while a Siyata handset's body cam is live over RTSP or RTSPS,
+  its dot also carries a `<__video>` link to the stream, **login included**:
+  anyone who sees the dot can watch it. RTMP and SRT streams get none.
+  Details in docs/HANDSETS.md, "The body cam on TAK maps". The dot also shows
+  a field-of-view cone (next section).
+
+## The body cam's cone
+
+While a unit's dot carries that video link it also carries a `<sensor>`
+detail, which ATAK draws as a cone on the dot, showing where the camera
+points. There is no separate camera marker:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?><event version="2.0" uid="MeshRelay-PLI-d83c5613f1d624ea639f954a" type="a-f-G-U-C" how="m-g" time="2026-12-01T14:05:00.000Z" start="2026-12-01T14:05:00.000Z" stale="2026-12-01T14:07:30.000Z"><point lat="41.5" lon="-74.5" hae="9999999.0" ce="8.0" le="9999999.0"/><detail><contact callsign="medic"/><__group name="Cyan" role="Team Member"/><precisionlocation geopointsrc="GPS" altsrc="???"/><status battery="77"/><sensor azimuth="90" fov="44" range="50" elevation="0" vfov="0" roll="0" displayMagneticReference="0" fovRed="0.1216" fovGreen="0.4353" fovBlue="0.9216" fovAlpha="0.3" strokeColor="-14716949" strokeWeight="0.55" rangeLines="25" rangeLineStrokeColor="-14716949" rangeLineStrokeWeight="1.0"/><__video uid="MR-medic" url="rtsp://cam:example%20pass@media.example.org:8554/medic" sensor="MeshRelay-PLI-d83c5613f1d624ea639f954a"><ConnectionEntry uid="MR-medic" alias="medic" address="cam:example%20pass@media.example.org" port="8554" roverPort="-1" path="/medic" protocol="rtsp" networkTimeout="5000" bufferTime="-1" rtspReliable="0" ignoreEmbeddedKLV="false"/></__video><__meshrelay kind="position"/><remarks>Position relayed by MeshRelay. Not a TAK user: reach this unit on MeshRelay.</remarks></detail></event>
+```
+
+- The cone is 44 degrees wide and 50 m long, in blue.
+- `azimuth` (degrees true) is, in this order: where the app says the camera
+  points (`facing` in its location report, below); the GPS course while the
+  unit moves faster than 1 m/s; the last direction sent since the camera came
+  on. While none is known the cone is collapsed (below).
+- The dot is sent again at once when the camera comes on or goes off. While it
+  is on, also when the unit moved or the camera turned by 5 degrees or more,
+  at most every 2 s.
+- **Camera off** (or failed, no longer RTSP or RTSPS, or the unit signed in
+  anew): the dot is sent again without the link and with the cone collapsed,
+  and so is every later copy of it:
+
+```xml
+<sensor azimuth="0" fov="0" range="0" elevation="0" vfov="0" roll="0" displayMagneticReference="0" fovRed="0.1216" fovGreen="0.4353" fovBlue="0.9216" fovAlpha="0.0" strokeColor="-14716949" strokeWeight="0.0" rangeLines="0" rangeLineStrokeColor="-14716949" rangeLineStrokeWeight="0.0"/>
+```
+
+  ATAK acts only on the details an event has, so a copy that merely leaves
+  `<sensor>` out would leave the cone on the map.
+- A dot that has carried a cone is deleted from TAK once it would be stale
+  (a unit that stopped reporting), like one in contact form, so that no cone
+  stays on the map. If the TAK connection is down then, that happens once it is
+  back (for up to 24 hours).
+
+The direction comes at the end of the app's location report (packet 0x2E,
+big-endian): lat f64, lon f64, then, each optional and in this order, accuracy
+f32 (m), speed f32 (m/s), heading f32 (degrees), battery i8 (percent, -1
+unknown) and **facing f32**: where the body cam points, degrees true, 0 to 360.
+Negative, not a number, above 360 or left out: not known. Older servers ignore
+it.
+
 ## Listed as TAK contacts
 
 With **List these units in TAK contacts** on, each unit is sent in contact
@@ -98,12 +144,15 @@ endpoint), and the duplicate rule below is unchanged.
 |---|---|
 | A new fix is sent | at once, at most once every 5 s per unit |
 | Unchanged fix, sent again | every 60 s while the fix is fresh |
+| Body cam on or off | at once |
+| Body cam on, the unit moved or the camera turned 5 degrees | at once, at most once every 2 s per unit |
 | Stale time | 150 s after each send |
 | A fix counts as fresh | up to 5 minutes old (the console marks a unit stale at the same age) |
 | After a TAK reconnect | every fresh position is sent again at once |
 
 A unit that stops reporting is not sent again once its fix is 5 minutes old,
-so its dot goes stale on TAK maps 150 s after the last send. A unit that
+so its dot goes stale on TAK maps 150 s after the last send (one that carried a
+body cam cone or is in contact form is deleted then). A unit that
 leaves MeshRelay, is disabled, is taken off, or a web guest whose event ends
 (or the switch is turned off, or the agency leaves the master) is withdrawn at
 once: a copy with stale = now, then the standard delete (`t-x-d-d`).

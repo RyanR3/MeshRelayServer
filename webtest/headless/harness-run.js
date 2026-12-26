@@ -16,6 +16,13 @@
       ok(shown() && cards().length === 2, 'reload: both active emergencies re-shown from the server re-send');
       fakeAudio = true; await wait(400);
       ok(plays >= 1, 'reload: alarm runs once audio is allowed');
+      ok(bc && bc.user === 'Medic5' && $('bc-panel').style.display === '' && window.__relaySockets.length === 1 && $('bc-video').muted,
+         'reload: an emergency with its body cam on opens the viewer, muted');
+      const s0 = __server.sockets[__server.sockets.length - 1];
+      s0.push(window.__UPDATE_FOR_TEST);
+      for (const m of window.__server.active.values()) s0.push(m);
+      await wait(300);
+      ok(window.__relaySockets.length === 1, 'reload: opened once, not again on the next update');
       return;
     }
     ok(!shown(), 'no banner with no emergency');
@@ -288,6 +295,404 @@
     ok(directTarget && directTarget.user === QNAME && r.user === QNAME, 'Reply selects that unit');
     ok(!window.__xss, 'no script from names');
     talkOnChannelAgain();
+    await bodycamChecks(rowOf, QNAME);
+  }
+
+  // Body cam viewer: a unit flagged by the server can be watched over WHEP.
+  async function bodycamChecks(rowOf, QNAME) {
+    const sock = __server.sockets[__server.sockets.length - 1];
+    const withCam = (cam) => {
+      const upd = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+      upd.data.clients.forEach(c => { if (cam && (c.username === 'Medic5' || c.username === QNAME)) c.bodycam = cam; });
+      return upd;
+    };
+    sock.push(withCam(null));
+    await wait(50);
+    ok(!document.querySelector('#units-list .bc-btn'), 'body cam: no button without the flag');
+    sock.push(withCam('live'));
+    await wait(50);
+    const btn = rowOf('Medic5') && rowOf('Medic5').querySelector('.bc-btn');
+    ok(btn && btn.textContent === 'Body cam' && !rowOf('Engine1').querySelector('.bc-btn'), 'body cam: button on the flagged unit only');
+    const pop = document.createElement('div'); pop.innerHTML = unitPopup('ag|Medic5');
+    ok(pop.querySelector('.bc-btn'), 'body cam: in the unit popup');
+    btn.click();
+    await wait(300);
+    const post = window.__bc.posts[window.__bc.posts.length - 1];
+    const auth = post && post.opts.headers.Authorization;
+    let login = '';
+    try { login = new TextDecoder().decode(Uint8Array.from(atob(auth.replace(/^Basic /, '')), c => c.charCodeAt(0))); } catch (_) {}
+    ok(post && post.url === 'https://media.example.org/units/medic5/whep' && post.opts.method === 'POST' &&
+       post.opts.headers['Content-Type'] === 'application/sdp' && post.opts.body === 'v=0 offer' && post.opts.credentials === 'omit',
+       'body cam: WHEP offer posted: ' + (post && post.url));
+    ok(login === 'cam:pa@ss: w0rd', 'body cam: Basic login is the decoded one: ' + login);
+    ok(window.__bc.pc && window.__bc.pc.kinds.join() === 'video:recvonly,audio:recvonly', 'body cam: receive-only transceivers');
+    ok($('bc-panel').style.display !== 'none' && $('bc-title').textContent === 'Body cam: Medic5', 'body cam: panel open with the callsign');
+    ok($('bc-state').textContent === 'Live', 'body cam: state Live: ' + $('bc-state').textContent);
+    ok($('bc-proto').textContent === 'Publishing over RTSP, shown here over WebRTC', 'body cam: protocol line: ' + $('bc-proto').textContent);
+    ok($('bc-addr').textContent === 'rtsp://cam:XX@media.example.org:8554/units/medic5', 'body cam: address masked: ' + $('bc-addr').textContent);
+    ok(!document.body.innerHTML.includes('w0rd') && !document.body.innerHTML.includes('pa%40ss'), 'body cam: the password is nowhere on the page');
+    ok($('bc-open').href === 'https://media.example.org/units/medic5/' && !$('bc-open').href.includes('@'), 'body cam: open in new tab, no login: ' + $('bc-open').href);
+    ok($('bc-video').muted && $('bc-mute').style.display === 'none', 'body cam: muted, no mute button without audio');
+    $('bc-copy').click();
+    await wait(50);
+    ok(window.__clip[0] === 'rtsp://cam:pa%40ss%3A%20w0rd@media.example.org:8554/units/medic5', 'body cam: Copy copies the real address');
+    // Camera off: the session resource is deleted, the panel says so.
+    sock.push(withCam(null));
+    await wait(100);
+    const del = window.__bc.deletes[window.__bc.deletes.length - 1];
+    ok(del && del.url === 'https://media.example.org/units/medic5/whep/session-1' && del.opts.credentials === 'omit', 'body cam: DELETE on camera off: ' + (del && del.url));
+    ok($('bc-state').textContent === 'Stream ended' && window.__bc.pc.closed, 'body cam: Stream ended: ' + $('bc-state').textContent);
+    closeBodycam();
+    ok($('bc-panel').style.display === 'none', 'body cam: Close hides the panel');
+    // Login refused: says so, no retry.
+    sock.push(withCam('live'));
+    await wait(50);
+    window.__bc.mode = '401';
+    let n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(5000);
+    ok(window.__bc.posts.length === n + 1 && $('bc-state').textContent === 'Could not connect: login refused by the media server', 'body cam: 401 refused, no retry, no next address: ' + $('bc-state').textContent);
+    // Not streaming yet on the media server: retried with backoff.
+    window.__bc.mode = '404';
+    n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(200);
+    ok(/Trying again in 2 s/.test($('bc-state').textContent), 'body cam: 404 retried: ' + $('bc-state').textContent);
+    await wait(2500);
+    ok(window.__bc.posts.length === n + 4 && window.__bc.posts.slice(n).map(p => p.url.includes(':8889') ? 8889 : 443).join() === '443,8889,443,8889',
+       'body cam: 404 on both addresses, second try after 2 s, both again');
+    // A media server the page's policy did not name: reload, no retry.
+    window.__bc.mode = 'blocked';
+    openBodycam('ag', 'Medic5');
+    await wait(600);
+    n = window.__bc.posts.length;
+    ok($('bc-state').textContent === 'Reload the console to view this stream', 'body cam: blocked origin says reload: ' + $('bc-state').textContent);
+    await wait(5000);
+    ok(window.__bc.posts.length === n, 'body cam: blocked origin not retried');
+    closeBodycam();
+    // A name with quotes and markup: asked for exactly.
+    window.__bc.mode = 'ok';
+    rowOf(QNAME).querySelector('.bc-btn').click();
+    await wait(300);
+    const ask = window.__bc.infoAsks[window.__bc.infoAsks.length - 1];
+    ok(ask.unit === QNAME && ask.agency === 'ag' && $('bc-title').textContent === 'Body cam: ' + QNAME && !$('bc-title').querySelector('b'), 'body cam: exact name, shown as text');
+    // Leaving the page ends the session.
+    const d0 = window.__bc.deletes.length;
+    window.dispatchEvent(new Event('pagehide'));
+    await wait(50);
+    ok(window.__bc.deletes.length === d0 + 1 && bc.closed, 'body cam: pagehide hangs up');
+    closeBodycam();
+    // The 443 address down: the 8889 one is used, its relative Location
+    // resolved against it, and it is tried first from then on.
+    window.__bc.host = 'cam2.example.org'; window.__bc.first = 'down';
+    n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    let urls = window.__bc.posts.slice(n).map(p => p.url);
+    ok(urls.join() === 'https://cam2.example.org/units/medic5/whep,https://cam2.example.org:8889/units/medic5/whep' && $('bc-state').textContent === 'Live',
+       'body cam: 443 down, 8889 used: ' + urls.join() + ' ' + $('bc-state').textContent);
+    ok($('bc-open').href === 'https://cam2.example.org:8889/units/medic5/', 'body cam: open in new tab follows the address used: ' + $('bc-open').href);
+    let d1 = window.__bc.deletes.length;
+    closeBodycam();
+    ok(window.__bc.deletes[d1] && window.__bc.deletes[d1].url === 'https://cam2.example.org:8889/units/medic5/whep/session-1',
+       'body cam: session resource relative to the address used: ' + (window.__bc.deletes[d1] && window.__bc.deletes[d1].url));
+    n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(300);
+    ok(window.__bc.posts.length === n + 1 && window.__bc.posts[n].url.includes(':8889/') && $('bc-state').textContent === 'Live',
+       'body cam: the address that worked is tried first next time');
+    closeBodycam();
+    // The 443 address hangs: given up after 4 s, then 8889.
+    window.__bc.host = 'cam3.example.org'; window.__bc.first = 'hang';
+    n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(3000);
+    ok(window.__bc.posts.length === n + 1 && $('bc-state').textContent === 'Connecting', 'body cam: waiting on the 443 address: ' + $('bc-state').textContent);
+    await wait(2000);
+    ok(window.__bc.posts.length === n + 2 && window.__bc.posts[n + 1].url.includes(':8889/') && $('bc-state').textContent === 'Live',
+       'body cam: 443 timed out, 8889 used: ' + $('bc-state').textContent);
+    closeBodycam();
+    // The 443 address refuses the login: no fall through to 8889.
+    window.__bc.host = 'cam4.example.org'; window.__bc.first = '401';
+    n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(5000);
+    ok(window.__bc.posts.length === n + 1 && $('bc-state').textContent === 'Could not connect: login refused by the media server',
+       'body cam: 401 on 443 does not fall through: ' + $('bc-state').textContent);
+    closeBodycam();
+    // 404 on 443 (another server answering there): 8889 tried.
+    window.__bc.host = 'cam5.example.org'; window.__bc.first = '404';
+    n = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    ok(window.__bc.posts.length === n + 2 && $('bc-state').textContent === 'Live', 'body cam: 404 on 443, 8889 used');
+    closeBodycam();
+    window.__bc.host = 'media.example.org'; window.__bc.first = '';
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+    ok(!window.__xss, 'body cam: no script from names');
+    await relayChecks();
+    await emergencyCamChecks();
+    await duckChecks();
+  }
+
+  // No double voice: radio audio played from the watched unit pauses the
+  // viewer's sound (dispatch.js bcRadioFrom).
+  async function duckChecks() {
+    const sock = __server.sockets[__server.sockets.length - 1];
+    const realCtx = audioCtx, realNode = playerNode, realDecoder = window.AudioDecoder;
+    audioCtx = { state: 'running', sampleRate: 48000 };
+    playerNode = { port: { postMessage() {} } };
+    window.AudioDecoder = class { configure() {} decode() {} close() {} };
+    const frame = (user, channel) => {
+      const enc = new TextEncoder(), s = enc.encode(user), a = enc.encode('ag');
+      const buf = new ArrayBuffer(1 + 4 + 2 + s.length + 2 + a.length + 3), v = new DataView(buf);
+      let o = 0; v.setUint8(o++, 0xA0); v.setUint32(o, channel); o += 4;
+      v.setUint16(o, s.length); o += 2; new Uint8Array(buf, o, s.length).set(s); o += s.length;
+      v.setUint16(o, a.length); o += 2; new Uint8Array(buf, o, a.length).set(a); o += a.length;
+      new Uint8Array(buf, o, 3).set([0xfc, 0xff, 0xfe]);
+      return buf;
+    };
+    const talk = async (user, channel, ms) => { for (let t = 0; t < ms; t += 20) { onAudioFrame(frame(user, channel)); await wait(20); } };
+    const video = $('bc-video'), duckLine = () => $('bc-duck').style.display !== 'none';
+    window.__bc.relay = 'ok';
+    const u = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+    u.data.clients.forEach(c => { if (c.username === 'Medic5' || c.username === 'Engine1') c.bodycam = 'live'; });
+    sock.push(u);
+    await wait(100);
+    openBodycam('ag', 'Medic5');
+    await wait(300);
+    if (video.muted) toggleBodycamMute();
+    ok(!video.muted && bcSound, 'no double voice: viewer unmuted to start');
+    await talk('Medic5', 2, 300);
+    ok(video.muted && bcSound && duckLine() && $('bc-mute').textContent === 'Mute', 'no double voice: the unit on the radio pauses the viewer sound, the choice kept');
+    await wait(600);
+    ok(video.muted, 'no double voice: still paused just after the radio audio (viewer delay)');
+    await wait(600);
+    ok(!video.muted && !duckLine(), 'no double voice: sound back after the hold');
+    await talk('Engine1', 2, 200);
+    ok(!video.muted, 'no double voice: another unit on the radio does not pause it');
+    for (let i = 0; i < 10; i++) { sock.push({ type: 'talk', agency: 'ag', channel: 3, user: 'Medic5' }); await wait(20); }
+    ok(!video.muted, 'no double voice: the unit talking where this console does not hear it: not paused');
+    audioCtx.state = 'suspended';
+    await talk('Medic5', 2, 200);
+    ok(!video.muted, 'no double voice: console sound not running: not paused');
+    audioCtx.state = 'running';
+    const vol0 = volumeLevel;
+    setVolume(0);
+    await talk('Medic5', 2, 200);
+    ok(!video.muted, 'no double voice: console volume at zero: not paused');
+    setVolume(vol0);
+    await talk('Medic5', EMERGENCY_CHANNEL, 200);
+    ok(video.muted && duckLine(), 'no double voice: EMERGENCY channel audio from the unit pauses it');
+    toggleBodycamMute();   // the dispatcher mutes during the pause
+    ok(video.muted && !bcSound && !duckLine() && $('bc-mute').textContent === 'Unmute', 'no double voice: Mute during the pause is the new choice');
+    await wait(1200);
+    ok(video.muted, 'no double voice: stays muted after the pause (their choice)');
+    await talk('Medic5', 2, 200);
+    ok(video.muted && !duckLine(), 'no double voice: muted by choice stays muted, no pause shown');
+    toggleBodycamMute();   // Unmute while the unit is still on the radio
+    await talk('Medic5', 2, 100);
+    ok(video.muted && bcSound && duckLine(), 'no double voice: Unmute during radio audio waits for the pause to end');
+    await wait(1200);
+    ok(!video.muted && bcSound, 'no double voice: then plays');
+    toggleBodycamMute();
+    closeBodycam();
+    audioCtx = realCtx; playerNode = realNode; window.AudioDecoder = realDecoder;
+    window.__bc.relay = '';
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+  }
+
+  // A unit's emergency opens its body cam (once per emergency).
+  async function emergencyCamChecks() {
+    const sock = __server.sockets[__server.sockets.length - 1];
+    for (const m of [...window.__server.active.values()]) __emit(Object.assign({}, m, { active: false }));
+    closeBodycam();
+    window.__bc.relay = 'ok';
+    const withCam = (names, cam) => {
+      const u = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+      u.data.clients.forEach(c => { if (names.includes(c.username)) c.bodycam = cam || 'live'; });
+      return u;
+    };
+    let T = Date.now();
+    // Emergency first, the camera a moment later.
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: true, at: T });
+    await wait(100);
+    ok(!bc, 'emergency cam: nothing opens before the camera is on');
+    sock.push(withCam(['Medic5']));
+    await wait(300);
+    ok(bc && bc.user === 'Medic5' && $('bc-panel').style.display === '' && $('bc-video').muted, 'emergency cam: emergency then camera opens the viewer, muted');
+    const row = [...document.querySelectorAll('#emerg-list .emerg-item')].find(r => /Medic5/.test(r.textContent));
+    ok(row && row.querySelector('.bc-btn svg.cam-icon'), 'emergency cam: Body cam button on the emergency row');
+    ok(card('Medic5') && card('Medic5').querySelector('.eb-cam svg.cam-icon'), 'emergency cam: Body cam button on the banner card');
+    // Closed by the dispatcher: not again for this emergency.
+    closeBodycam();
+    sock.push(withCam(['Medic5']));
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: true, at: T });
+    await wait(300);
+    ok(!bc, 'emergency cam: closed stays closed for the same emergency');
+    // A new emergency of the same unit: opens again.
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: false });
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: true, at: T + 5000 });
+    await wait(300);
+    ok(bc && bc.user === 'Medic5', 'emergency cam: a new emergency opens it again');
+    // Emergency cleared: the viewer stays.
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: false });
+    await wait(100);
+    ok(bc && bc.user === 'Medic5' && $('bc-panel').style.display === '', 'emergency cam: the viewer stays when the emergency clears');
+    closeBodycam();
+    // Camera first, then the emergency.
+    sock.push(withCam(['Medic5', 'Engine1']));
+    await wait(100);
+    ok(!bc, 'emergency cam: a camera alone opens nothing');
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Engine1', active: true, at: Date.now() });
+    await wait(300);
+    ok(bc && bc.user === 'Engine1', 'emergency cam: camera then emergency opens the viewer');
+    // Another emergency while one emergency's video shows: not stolen.
+    const n = window.__relaySockets.length;
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: true, at: Date.now() });
+    await wait(300);
+    ok(bc && bc.user === 'Engine1' && window.__relaySockets.length === n, 'emergency cam: another emergency does not take the video');
+    const camBtn = card('Medic5') && card('Medic5').querySelector('.eb-cam');
+    ok(camBtn, 'emergency cam: its banner card offers the video');
+    camBtn.click();
+    await wait(300);
+    ok(bc && bc.user === 'Medic5', 'emergency cam: the banner button opens it');
+    // A viewer on a unit with no emergency is switched.
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Engine1', active: false });
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: false });
+    openBodycam('ag', 'Engine1');
+    await wait(200);
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: true, at: Date.now() + 1 });
+    await wait(300);
+    ok(bc && bc.user === 'Medic5', 'emergency cam: a viewer on a unit without an emergency switches to it');
+    closeBodycam();
+    // Units this console does not see (no flag) and TAK alerts: nothing.
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Ladder9', active: true, at: Date.now() });
+    __emit({ type: 'emergency', agency: 'ag', channel: -1, user: 'Bravo (TAK)', active: true, tak: true, alert: '911 Alert', at: Date.now() });
+    await wait(300);
+    ok(!bc && !card('Ladder9').querySelector('.eb-cam') && !card('Bravo (TAK)').querySelector('.eb-cam'), 'emergency cam: a unit not seen, or a TAK alert, opens nothing');
+    for (const m of [...window.__server.active.values()]) __emit(Object.assign({}, m, { active: false }));
+    window.__bc.relay = '';
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+  }
+
+  // An RTSP stream with no WebRTC address: played through this server.
+  async function relayChecks() {
+    const sock = __server.sockets[__server.sockets.length - 1];
+    const upd = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+    upd.data.clients.forEach(c => { if (c.username === 'Medic5') c.bodycam = 'live'; });
+    sock.push(upd);
+    await wait(50);
+    window.__bc.relay = 'ok';
+    let posts = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    const rs = window.__relaySockets[window.__relaySockets.length - 1];
+    ok(rs && rs.url === (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/api/dispatch/bodycam/stream?agency=ag&unit=Medic5',
+       'relay: socket on this page\'s own address: ' + (rs && rs.url));
+    ok(window.__bc.posts.length === posts, 'relay: no WebRTC request');
+    ok($('bc-proto').textContent === 'Publishing over RTSP, shown here through this server', 'relay: protocol line: ' + $('bc-proto').textContent);
+    ok(window.__mse.mimes[window.__mse.mimes.length - 1] === 'video/mp4; codecs="avc1.42c028"', 'relay: source buffer type: ' + window.__mse.mimes.join());
+    ok(window.__mse.appended >= 3 && $('bc-state').textContent === 'Live', 'relay: init and fragments appended, Live: ' + window.__mse.appended + ' ' + $('bc-state').textContent);
+    ok($('bc-open').style.display === 'none' && $('bc-addr').textContent === 'rtsp://cam:XX@media.example.org:8554/units/medic5', 'relay: no media server link, address masked');
+    ok($('bc-mute').style.display === 'none' && $('bc-video').muted, 'relay: no sound, no Unmute button');
+    // Camera off: the socket is closed.
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+    ok(rs.closed && $('bc-state').textContent === 'Stream ended', 'relay: camera off closes the socket');
+    closeBodycam();
+    sock.push(upd);
+    await wait(50);
+    // A reason no retry helps: shown, not retried.
+    window.__bc.relay = 'The media server refused the stream login';
+    let n = window.__relaySockets.length;
+    openBodycam('ag', 'Medic5');
+    await wait(5000);
+    ok(window.__relaySockets.length === n + 1 && $('bc-state').textContent === 'Could not connect: The media server refused the stream login',
+       'relay: login refused, no retry: ' + $('bc-state').textContent);
+    // The stream ended: retried while the camera is on.
+    window.__bc.relay = 'The stream ended';
+    n = window.__relaySockets.length;
+    openBodycam('ag', 'Medic5');
+    await wait(200);
+    ok(/the stream ended\. Trying again in 2 s/.test($('bc-state').textContent), 'relay: ended, retried: ' + $('bc-state').textContent);
+    window.__bc.relay = 'ok';
+    await wait(2500);
+    ok(window.__relaySockets.length === n + 2 && $('bc-state').textContent === 'Live', 'relay: back after the retry: ' + $('bc-state').textContent);
+    // Close: socket closed.
+    const last = window.__relaySockets[window.__relaySockets.length - 1];
+    closeBodycam();
+    ok(last.closed, 'relay: Close closes the socket');
+    // With sound: both codecs in the type, muted, Unmute shown.
+    window.__bc.relayAudio = 'mp4a.40.2';
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    const video = $('bc-video');
+    ok(window.__mse.mimes[window.__mse.mimes.length - 1] === 'video/mp4; codecs="avc1.42c028, mp4a.40.2"' && $('bc-state').textContent === 'Live',
+       'relay sound: source buffer type: ' + window.__mse.mimes[window.__mse.mimes.length - 1]);
+    ok(!/audio=0/.test(window.__relaySockets[window.__relaySockets.length - 1].url), 'relay sound: sound asked for');
+    ok(video.muted && $('bc-mute').style.display === '' && $('bc-mute').textContent === 'Unmute', 'relay sound: muted, Unmute shown');
+    toggleBodycamMute();
+    ok(!video.muted && $('bc-mute').textContent === 'Mute', 'relay sound: Unmute plays the sound');
+    closeBodycam();
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    ok(!video.muted && $('bc-mute').textContent === 'Mute' && $('bc-mute').style.display === '', 'relay sound: unmuted stays for the page session');
+    toggleBodycamMute();
+    closeBodycam();
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    ok(video.muted && $('bc-mute').textContent === 'Unmute', 'relay sound: muted again stays muted');
+    closeBodycam();
+    // A browser that cannot play the sound: video only, asked again at once.
+    window.__mseNoAudio = true;
+    n = window.__relaySockets.length;
+    openBodycam('ag', 'Medic5');
+    await wait(500);
+    const vo = window.__relaySockets[window.__relaySockets.length - 1];
+    ok(window.__relaySockets.length === n + 2 && window.__relaySockets[n].closed && /&audio=0$/.test(vo.url),
+       'relay sound: unsupported sound -> audio=0: ' + vo.url);
+    ok(window.__mse.mimes[window.__mse.mimes.length - 1] === 'video/mp4; codecs="avc1.42c028"' && $('bc-state').textContent === 'Live'
+       && $('bc-mute').style.display === 'none', 'relay sound: video only plays, no Unmute: ' + $('bc-state').textContent);
+    closeBodycam();
+    window.__mseNoAudio = false;
+    window.__bc.relayAudio = '';
+    // The map marker's body cam badge follows the pushed unit list.
+    const medic = () => { const m = markers.get(unitKey({ agency_id: 'ag', username: 'Medic5' })); return m && m.marker.getElement(); };
+    const badge = () => { const el = medic(); return el && el.querySelector('.unit-cam'); };
+    ok(badge() && !badge().classList.contains('dim') && badge().querySelector('svg.cam-icon') && !/[^\x00-\x7F]/.test(badge().textContent),
+       'map badge: shown while live, an inline icon');
+    ok(medic().querySelector('.unit-dot') && medic().querySelector('.unit-marker').classList.contains('cam-live'), 'map badge: the marker itself is kept');
+    const listBtn = document.querySelector('#units-list .bc-btn, .unit-right .bc-btn');
+    ok(listBtn && listBtn.querySelector('svg.cam-icon') && listBtn.textContent.trim() === 'Body cam', 'unit list: the same icon on its button');
+    const rec = JSON.parse(JSON.stringify(upd));
+    rec.data.clients.forEach(c => { if (c.username === 'Medic5') c.bodycam = 'reconnecting'; });
+    sock.push(rec);
+    await wait(50);
+    ok(badge() && badge().classList.contains('dim'), 'map badge: dimmed while reconnecting');
+    sock.push(upd);
+    await wait(50);
+    ok(badge() && !badge().classList.contains('dim'), 'map badge: back to full when live again');
+    map.closePopup();
+    n = window.__relaySockets.length;
+    badge().click();
+    await wait(400);
+    ok(bc && bc.user === 'Medic5' && $('bc-panel').style.display === '' && window.__relaySockets.length === n + 1,
+       'map badge: a click opens the viewer');
+    ok(!document.querySelector('.leaflet-popup'), 'map badge: the click does not open the popup');
+    // Camera off: pushed list without the flag -> badge gone, viewer ends.
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+    ok(!badge() && medic() && $('bc-state').textContent === 'Stream ended', 'map badge: gone with the camera, viewer ended');
+    closeBodycam();
+    sock.push(upd);
+    await wait(50);
+    window.__bc.relay = '';
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
   }
   run().catch(e => { out.push('FAIL exception ' + e.stack); fail++; }).finally(() => {
     const pre = document.createElement('pre'); pre.id = 'harness-result';

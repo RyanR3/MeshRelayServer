@@ -611,6 +611,98 @@
     const f = window.__imgForms[0] || {};
     ok(f.kind === 'talkgroup' && f.channel === '1' && f.agency_id === 'fire' && f.image === 'file:shield.png', 'Upload sends multipart with the target: ' + JSON.stringify(f));
 
+    // Handsets: device list and the SD7 profile editor.
+    navigateTo('handsets'); await wait(400);
+    const hsRows = [...document.querySelectorAll('#hs-table-body tr')];
+    ok(hsRows.length === 2 && /charging/.test(hsRows[0].textContent) && /Wi-Fi/.test(hsRows[0].textContent) && /Live/.test(hsRows[0].textContent),
+       'handsets: rows with battery, network, body cam: ' + hsRows.length);
+    ok(/not current/.test(hsRows[0].textContent) && !/not current/.test(hsRows[1].textContent) && /Online/.test(hsRows[0].textContent) && /Offline/.test(hsRows[1].textContent),
+       'handsets: old profile flagged, online/offline');
+    ok(!document.querySelector('#page-handsets img[src="x"]') && window.__xssHs === undefined && window.__xssHs2 === undefined
+       && !document.querySelector('#hs-table-body i'), 'handsets: values from handsets and admins are escaped');
+    ok(/\?agency=fire$/.test(window.__hsURL || ''), 'handsets: super admin asks for the chosen agency: ' + window.__hsURL);
+    ok(document.querySelectorAll('#hs-profile .hs-row').length === 12, 'handsets: 12 settings');
+    const dia = document.querySelector('#hs-profile svg.hs-diagram');
+    const diaLabels = dia ? [...dia.querySelectorAll('.hsd-prog .hsd-label')].map(t => t.textContent) : [];
+    ok(dia && !dia.querySelector('rect[fill]') && ['Button 1', 'Button 2', 'Front button', 'Channel knob', 'SOS key', 'PTT'].every(n => diaLabels.includes(n)),
+       'handsets: key drawing with the row names, no background: ' + diaLabels.join(','));
+    const rowNames = [...document.querySelectorAll('#hs-profile .hs-label')].map(e => e.textContent);
+    ok(['Button 1', 'Button 2', 'Front button', 'Channel knob', 'SOS key'].every(n => rowNames.some(r => r.startsWith(n))), 'handsets: rows use the drawing names');
+    const b1row = [...document.querySelectorAll('#hs-profile .hs-row')].find(r => /^Button 1, press/.test(r.textContent.trim()));
+    b1row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    ok(dia.querySelector('[data-key="b1"]').classList.contains('on') && !dia.querySelector('[data-key="b2"]').classList.contains('on'), 'handsets: hovering a row lights its key');
+    $('hs-grid').dispatchEvent(new MouseEvent('mouseleave'));
+    ok(!dia.querySelector('.hsd-k.on'), 'handsets: leaving the rows clears it');
+    const dr = dia.getBoundingClientRect(), pr = $('hs-profile').getBoundingClientRect();
+    ok(dr.width > 0 && dr.right <= pr.right + 1, 'handsets: drawing fits the panel: ' + Math.round(dr.width) + ' of ' + Math.round(pr.width));
+    ok($('hs-v-url').value === 'https://media.example.org:8889' && !$('hs-vpass') && !$('hs-v-user'), 'handsets: viewer address only, no viewer login');
+    ok(/Leave empty: the server relays RTSP streams to the console\. Set an address only to play by WebRTC from/.test(document.getElementById('page-handsets').textContent), 'handsets: viewer address hint says it is optional');
+    const st = (id) => $('hs-state-' + id).value;
+    ok(st('top_display') === 'locked' && st('key_front_press') === 'set' && st('sos_key') === 'lockonly' && st('night_mode') === 'off'
+       && $('hs-value-night_mode').disabled && !$('hs-value-key_front_press').disabled && $('hs-value-key_front_press').value === 'flashlight',
+       'handsets: three states per setting');
+    ok(![...$('hs-value-key_button1_press').options].some(o => /^handset_/.test(o.value)) && $('hs-value-key_button1_press').options.length === 10,
+       'handsets: key slots offer the ten actions, no hidden ones');
+    ok(/XX/.test($('hs-pass').placeholder) && $('hs-pass').value === '' && $('hs-passphrase-wrap').style.display !== 'none',
+       'handsets: password shows XX, never a value; SRT passphrase shown for SRT');
+    window.__hsBodies = [];
+    $('hs-state-night_mode').value = 'set'; hsStateChanged('night_mode'); $('hs-value-night_mode').value = 'false';
+    saveHandsetProfile(); await wait(200);
+    let hb = JSON.parse(window.__hsBodies[0] || '{}');
+    ok(hb.agency_id === 'fire' && hb.sd7 && hb.sd7.values.top_display === true && hb.sd7.values.night_mode === false
+       && hb.sd7.values.key_front_press === 'flashlight' && !('sos_key' in hb.sd7.values)
+       && hb.sd7.locked.includes('sos_key') && hb.sd7.locked.includes('top_display') && hb.sd7.locked.length === 2,
+       'handsets: save sends values and locks: ' + window.__hsBodies[0]);
+    ok(hb.bodycam && !('pass' in hb.bodycam) && !('passphrase' in hb.bodycam) && hb.bodycam.port === 8890 && hb.bodycam.quality === 'medium',
+       'handsets: untouched password left out (kept)');
+    const wmSel = $('hs-bc-watermark');
+    ok(wmSel && wmSel.value === '' && [...wmSel.options].map(o => o.textContent).join('|') === 'Handset decides|On|Off'
+       && /Callsign, date\/time and GPS position burned into the video/.test(wmSel.parentElement.textContent) && !('watermark' in hb.bodycam),
+       'handsets: watermark row, Handset decides leaves it out');
+    const auSel = $('hs-bc-audio');
+    ok(auSel && auSel.value === 'on' && [...auSel.options].map(o => o.textContent).join('|') === 'Handset decides|On|Off'
+       && auSel.parentElement.textContent.includes("Includes the handset microphone in the stream. Check your agency's recording policy.")
+       && auSel.parentElement.previousElementSibling === wmSel.parentElement && hb.bodycam.audio === true,
+       'handsets: audio row next to watermark, stored On shown and sent');
+    const oeSel = $('hs-bc-emergency');
+    ok(oeSel && oeSel.value === '' && [...oeSel.options].map(o => o.textContent).join('|') === 'Handset decides|On|Off'
+       && oeSel.parentElement.textContent.includes('Starts the body cam when the user raises an emergency. It keeps running until they stop it.')
+       && oeSel.parentElement.previousElementSibling === auSel.parentElement && !('on_emergency' in hb.bodycam),
+       'handsets: start on emergency row after audio, Handset decides leaves it out');
+    ok(hb.viewer && hb.viewer.url === 'https://media.example.org:8889' && Object.keys(hb.viewer).length === 1,
+       'handsets: viewer address sent, nothing else');
+    $('hs-bc-protocol').value = 'rtsp'; hsProtocolChanged();
+    ok($('hs-bc-port').value === '8554' && $('hs-passphrase-wrap').style.display === 'none', 'handsets: protocol change moves the default port, hides the passphrase');
+    window.__hsBodies = [];
+    hsClearSecret('pass'); saveHandsetProfile(); await wait(200);
+    hb = JSON.parse(window.__hsBodies[0] || '{}');
+    ok(hb.bodycam && hb.bodycam.pass === '' && hb.bodycam.protocol === 'rtsp', 'handsets: Remove sends an empty password');
+    for (const [v, want] of [['on', true], ['off', false]]) {
+      window.__hsBodies = [];
+      $('hs-bc-watermark').value = v; saveHandsetProfile(); await wait(200);
+      hb = JSON.parse(window.__hsBodies[0] || '{}');
+      ok(hb.bodycam && hb.bodycam.watermark === want, 'handsets: watermark ' + v + ' sent as ' + want);
+    }
+    for (const [v, want] of [['off', false], ['', undefined]]) {
+      window.__hsBodies = [];
+      $('hs-bc-audio').value = v; saveHandsetProfile(); await wait(200);
+      hb = JSON.parse(window.__hsBodies[0] || '{}');
+      ok(hb.bodycam && hb.bodycam.audio === want && (want !== undefined || !('audio' in hb.bodycam)),
+         'handsets: audio ' + (v || 'Handset decides') + ' sent as ' + want);
+    }
+    for (const [v, want] of [['on', true], ['off', false]]) {
+      window.__hsBodies = [];
+      $('hs-bc-emergency').value = v; saveHandsetProfile(); await wait(200);
+      hb = JSON.parse(window.__hsBodies[0] || '{}');
+      ok(hb.bodycam && hb.bodycam.on_emergency === want, 'handsets: start on emergency ' + v + ' sent as ' + want);
+    }
+    window.__hsBodies = [];
+    const hsConfirm = window.confirm; let asked = '';
+    window.confirm = (t) => { asked = t; return true; };
+    clearHandsetProfile(); await wait(200);
+    window.confirm = hsConfirm;
+    ok(/unlocked/.test(asked) && window.__hsBodies[0] === 'CLEAR {"agency_id":"fire"}', 'handsets: Remove profile asks, then clears: ' + window.__hsBodies[0]);
+
     // Mutual aid, super admin: the same list pattern.
     navigateTo('mutual-aid'); await wait(200);
     const maCards = () => document.querySelectorAll('#ma-patches .ma-patch-existing').length;

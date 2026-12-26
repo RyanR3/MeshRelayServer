@@ -98,6 +98,17 @@ type Client struct {
 	r2 r2Client
 	// indexedAgency: the agency it is filed under in s.byAgency.
 	indexedAgency string
+	// HandsetReported: this session has sent a HANDSET_REPORT, so it is sent
+	// the agency's handset profile when it changes (handsets.go); handsetAt:
+	// when its last report was accepted. Cleared by a new sign-in.
+	HandsetReported bool
+	handsetAt       time.Time
+	handsetCam      string // "cam" of its last report (handset_viewer.go)
+	// handsetChanges: body cam changes taken inside the report spacing
+	// since handsetChangesAt (handsets.go).
+	handsetChanges   int
+	handsetChangesAt time.Time
+	handsetURL       string // its stream address while the camera is on; memory only, never logged
 }
 
 type Channel struct {
@@ -221,6 +232,13 @@ type Agency struct {
 	// (identity.go): set by a super admin, never sent to phones or TAK.
 	ExternalID     string `json:"external_id,omitempty"`
 	ExternalSource string `json:"external_source,omitempty"`
+
+	// The handset profile (handsets.go): the settings, locks and body cam
+	// setup every handset of the agency gets (nil = none), and the counter
+	// that rises by one on every save or clear. The profile is replaced,
+	// never changed in place; it holds the body cam password.
+	HandsetProfile        *HandsetProfile `json:"handset_profile,omitempty"`
+	HandsetProfileVersion uint32          `json:"handset_profile_version,omitempty"`
 }
 
 // Floor modes kept in Server.floorOn (lock-free, read per audio packet).
@@ -363,6 +381,10 @@ type DispatchConn struct {
 	done     chan struct{}
 	doneOnce sync.Once
 	doneWhy  string
+	// scope: the agency whose units it sees ("" = every agency); refresh
+	// wakes its send loop for a unit list now (handset_viewer.go).
+	scope   string
+	refresh chan struct{}
 }
 
 // end asks the connection to close, telling the browser why ("superseded":
@@ -532,6 +554,7 @@ type Server struct {
 	dirPubOnce             sync.Once
 	takPos                 *takPosRelay // MeshRelay positions into TAK (tak_positions.go)
 	takPosOnce             sync.Once
+	bodycamRelays          bcRelayHub     // console body cam relays (bodycam_relay.go)
 	lastChannel            map[string]int // userKey -> channel of the last JOIN, for re-registration
 	lastChannelSavePending bool
 	authSessions           map[string]authSession // addr string -> how it signed in (account_security.go)
@@ -624,6 +647,8 @@ type Server struct {
 
 	monTag monitorTagger // RTP numbering for channel-tagged monitor copies (monitor_tag.go)
 	counts countsState   // listener counts for phones that asked (channel_counts.go)
+	// handsets: the last report of each handset, memory only (handsets.go).
+	handsets handsetStore
 
 	// When each last-channel entry was used and by whom (memory only), and
 	// new callsign records per account (last_channels.go).
@@ -1470,6 +1495,8 @@ func (s *Server) handlePlainPacket(data []byte, addr *net.UDPAddr) {
 		s.handleImageTableRequest(payload.(*ImageTableRequest), addr) // channel_images.go
 	case PacketTypeImageRequest:
 		s.handleImageRequest(payload.(*ImageRequest), addr)
+	case PacketTypeHandsetReport:
+		s.handleHandsetReport(payload.(*HandsetReport), addr) // handsets.go
 	}
 }
 
@@ -2580,6 +2607,10 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		// again (with a FULL) at its first heartbeat that declares it.
 		client.Roster2 = false
 		client.r2 = r2Client{}
+		client.HandsetReported = false // handsets.go: until it reports again
+		client.handsetAt = time.Time{}
+		s.bodycamGoneLocked(client) // a new sign-in starts with no body cam
+
 	}
 
 	// Listener counts (channel_counts.go): the channels left and joined, and
@@ -3143,7 +3174,7 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 
 	clients := make([]map[string]interface{}, 0, len(s.clients))
 	for _, client := range s.clients {
-		if agencyFilter != "" && client.AgencyID != agencyFilter {
+		if !consoleSeesUnit(agencyFilter, client) {
 			continue
 		}
 		// The login account can differ from the callsign shown on the air.
@@ -3179,6 +3210,9 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 		}
 		if st := s.statusFor(client.AgencyID, client.Username); st != nil {
 			clients[len(clients)-1]["status"] = st
+		}
+		if cam := s.bodycamViewableLocked(client); cam != "" {
+			clients[len(clients)-1]["bodycam"] = cam // handset_viewer.go: the console may play it
 		}
 		if kind := s.clientKindLocked(client); kind != clientUnknown {
 			withTak = append(withTak, known{clients[len(clients)-1], client.AgencyID, client.Username, kind, client.Loc})

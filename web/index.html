@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=39">
+    <link rel="stylesheet" href="style.css?v=41">
     <script src="vendor/qrcodejs/qrcode.min.js"></script>
     <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
@@ -55,6 +55,10 @@
                 <li class="nav-item admin-only" data-page="emergency">
                     <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
                     <span class="nav-label">Emergency Alerts</span>
+                </li>
+                <li class="nav-item admin-only" data-page="handsets">
+                    <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="10" y1="5" x2="14" y2="5"/><rect x="9.5" y="8" width="5" height="4" rx="0.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg></span>
+                    <span class="nav-label">Handsets</span>
                 </li>
                 <li class="nav-item admin-only" data-page="maps">
                     <span class="nav-icon"><svg viewBox="0 0 24 24"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg></span>
@@ -615,6 +619,44 @@
                 </p>
                 <div id="emergency-status" class="status-message" style="display: none;"></div>
                 <div id="emergency-agencies"></div>
+            </div>
+
+            <div class="page" id="page-handsets">
+                <div class="page-header">
+                    <h2>Handsets</h2>
+                </div>
+                <p class="page-intro" style="color: var(--text-secondary, #8b949e); margin: -8px 0 16px; max-width: 760px;">
+                    Set up your agency's Siyata SD7 handsets from here. Every handset of the agency picks up the profile when it
+                    signs in and whenever you save it. A setting you lock can't be changed on the handset. Settings you leave
+                    "Not managed" stay as each user has them. The list shows each handset's last report.
+                </p>
+                <div id="handsets-status" class="status-message" style="display: none;"></div>
+                <div class="settings-row super-admin-only" style="margin-bottom: 16px;">
+                    <div class="settings-info">
+                        <div class="settings-label">Agency</div>
+                        <div class="settings-description">Super admins choose which agency to manage</div>
+                    </div>
+                    <select id="hs-agency" onchange="fetchHandsetsPage()" style="margin-bottom: 0; width: auto; min-width: 200px;"></select>
+                </div>
+
+                <div class="panel" style="margin-bottom: 20px;">
+                    <h3>Devices</h3>
+                    <table class="data-table" id="hs-table">
+                        <thead>
+                            <tr><th>User</th><th>Model</th><th>App</th><th>Battery</th><th>Network</th><th>Body cam</th><th>Profile</th><th>Last seen</th><th>Status</th></tr>
+                        </thead>
+                        <tbody id="hs-table-body"></tbody>
+                    </table>
+                    <div id="hs-empty" class="empty-state" style="display: none;">
+                        <div>No handsets have reported yet</div>
+                        <div style="font-size:13px;color:#888;margin-top:8px;">A handset shows here once it signs in with a MeshRelay version that reports its status</div>
+                    </div>
+                </div>
+
+                <div class="panel" style="margin-bottom: 20px;">
+                    <h3>Siyata SD7 profile</h3>
+                    <div id="hs-profile"></div>
+                </div>
             </div>
 
             <div class="page" id="page-maps">
@@ -1989,7 +2031,7 @@
         </div>
     </div>
 
-    <script src="app.js?v=84"></script>
+    <script src="app.js?v=90"></script>
     <script src="notices.js?v=6"></script>
     <script src="directory_sync.js?v=8"></script>
     <script src="enroll-settings.js?v=3"></script>

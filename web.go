@@ -224,6 +224,11 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/emergency/clear", s.requireAdmin(s.handleClearAgencyEmergency)).Methods("POST")
 	api.HandleFunc("/my-agency/floor-control", s.requireAdmin(s.handleGetFloorControl)).Methods("GET")
 	api.HandleFunc("/my-agency/floor-control", s.requireAdmin(s.handleUpdateFloorControl)).Methods("PUT")
+	// Handset management (handsets.go): profile and device list.
+	api.HandleFunc("/my-agency/handset-profile", s.requireAdmin(s.handleGetHandsetProfile)).Methods("GET")
+	api.HandleFunc("/my-agency/handset-profile", s.requireAdmin(s.handleUpdateHandsetProfile)).Methods("PUT")
+	api.HandleFunc("/my-agency/handset-profile/clear", s.requireAdmin(s.handleClearHandsetProfile)).Methods("POST")
+	api.HandleFunc("/my-agency/handsets", s.requireAdmin(s.handleGetHandsets)).Methods("GET")
 	api.HandleFunc("/recordings", s.requireDispatchOrAdmin(s.handleListRecordings)).Methods("GET")
 	api.HandleFunc("/recordings/{id}/audio", s.requireDispatchOrAdmin(s.handleRecordingAudio)).Methods("GET")
 	api.HandleFunc("/my-agency/tak/groups", s.requireAdmin(s.handleGetTakGroups)).Methods("GET")
@@ -342,6 +347,8 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/dispatch/maps", s.requireDispatchOrAdmin(s.handleDispatchMapLayers)).Methods("GET")
 	api.HandleFunc("/dispatch/channel", s.requireDispatchOrAdmin(s.handleDispatchSetChannel)).Methods("POST")
 	api.HandleFunc("/dispatch/shared-channels", s.requireDispatchOrAdmin(s.handleDispatchSharedChannels)).Methods("GET")
+	api.HandleFunc("/dispatch/bodycam", s.requireDispatchOrAdmin(s.handleDispatchBodycam)).Methods("GET")              // handset_viewer.go
+	api.HandleFunc("/dispatch/bodycam/stream", s.requireDispatchOrAdmin(s.handleDispatchBodycamStream)).Methods("GET") // bodycam_relay.go
 	// Channel images (channel_images.go): set/remove by whoever may edit the
 	// channel; the image itself to anyone whose agency sees it.
 	api.HandleFunc("/channel-images", s.requireAdmin(s.handleSetChannelImage)).Methods("POST")
@@ -367,6 +374,11 @@ func (s *Server) webRouter() *mux.Router {
 	// The dispatch console lives at /command; older addresses forward there
 	// so existing bookmarks keep working.
 	r.HandleFunc("/command", func(w http.ResponseWriter, r *http.Request) {
+		// The console plays body cams straight from the media servers of the
+		// agencies it sees (handset_viewer.go): their exact origins only.
+		if origins := s.consoleViewerOrigins(s.sessionFor(sessionToken(r))); len(origins) > 0 {
+			w.Header().Set("Content-Security-Policy", contentSecurityPolicyWith(s.requestIsHTTPS(r), origins))
+		}
 		http.ServeFile(w, r, filepath.Join(s.config.webDir(), "dispatch.html"))
 	})
 	toCommand := func(w http.ResponseWriter, r *http.Request) {
@@ -3634,7 +3646,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	defer conn.Close()
 
 	key := userKey(session.AgencyID, session.Username)
-	dc := &DispatchConn{Send: make(chan []byte, 256), Text: make(chan []byte, 256), token: token, done: make(chan struct{})}
+	dc := &DispatchConn{Send: make(chan []byte, 256), Text: make(chan []byte, 256), token: token, done: make(chan struct{}),
+		scope: session.AgencyID, refresh: make(chan struct{}, 1)}
 	// The largest message a console sends: a "read" list of 300 message
 	// ids or a 2,000-character message (JSON-escaped), well under 64 KB;
 	// an audio frame is at most 1,501 bytes.
@@ -3890,6 +3903,12 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		case text := <-dc.Text:
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := conn.WriteMessage(websocket.TextMessage, text); err != nil {
+				return
+			}
+		case <-dc.refresh:
+			// A unit's body cam came on or went off: the list now, not at the
+			// next tick (consolesRefreshLocked).
+			if err := s.sendDispatchUpdate(conn, key, session.AgencyID); err != nil {
 				return
 			}
 		case <-ticker.C:

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay Command</title>
     <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
-    <link rel="stylesheet" href="dispatch.css?v=29">
+    <link rel="stylesheet" href="dispatch.css?v=33">
 </head>
 <body>
     <!-- Click-to-enable-audio banner (browsers block autoplay until a user gesture) -->
@@ -197,7 +197,25 @@
         </div>
     </div>
 
+    <!-- Body cam viewer (dispatch.js openBodycam; server handset_viewer.go): WebRTC from the media server -->
+    <div id="bc-panel" class="bc-panel panel" role="dialog" aria-labelledby="bc-title" style="display:none;">
+        <div class="panel-title"><span id="bc-title">Body cam</span>
+            <span class="bc-tools">
+                <button class="mini-btn" id="bc-mute" style="display:none;" onclick="toggleBodycamMute()">Unmute</button>
+                <a class="mini-btn" id="bc-open" target="_blank" rel="noopener noreferrer" title="The media server's own page for this stream">Open in new tab</a>
+                <button class="mini-btn" onclick="closeBodycam()">Close</button>
+            </span></div>
+        <video id="bc-video" class="bc-video" autoplay playsinline muted></video>
+        <div class="bc-state" id="bc-state"></div>
+        <div class="bc-duck" id="bc-duck" style="display:none;">Sound paused while this unit is on the radio</div>
+        <div class="bc-info" id="bc-info" style="display:none;">
+            <div id="bc-proto"></div>
+            <div class="bc-addr-row"><span class="bc-addr" id="bc-addr"></span>
+                <button class="mini-btn" id="bc-copy" onclick="copyBodycamAddress()" title="Copies the address with its login">Copy address</button></div>
+        </div>
+    </div>
+
     <script src="vendor/leaflet/leaflet.js"></script>
-    <script src="dispatch.js?v=42"></script>
+    <script src="dispatch.js?v=49"></script>
 </body>
 </html>

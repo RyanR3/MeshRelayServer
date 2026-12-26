@@ -408,6 +408,18 @@ func checkImportAgency(a *Agency) (*Agency, error) {
 		return nil, errors.New("too many trusted agencies")
 	}
 	cp := *a
+	// The handset profile goes with the agency (handsets.go), checked like
+	// a save from the dashboard.
+	if a.HandsetProfile != nil {
+		p, err := normalizeHandsetProfile(a.HandsetProfile)
+		if err != nil {
+			return nil, fmt.Errorf("handset profile: %v", err)
+		}
+		cp.HandsetProfile = p
+		if cp.HandsetProfileVersion == 0 {
+			cp.HandsetProfileVersion = 1
+		}
+	}
 	// Sharing with the master TAK server is this server's setting, like the
 	// TAK connections (not moved): an imported agency starts with it off.
 	cp.ShareMasterTAK = false

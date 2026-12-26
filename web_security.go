@@ -176,6 +176,8 @@ var apiRolePolicy = map[string]int{
 	"GET /api/dispatch/maps":            allowAll,
 	"POST /api/dispatch/channel":        allowAll,
 	"GET /api/dispatch/shared-channels": allowAll, // dispatch_shared.go: scoped to the caller's agency
+	"GET /api/dispatch/bodycam":         allowAll, // handset_viewer.go: the unit's own agency only
+	"GET /api/dispatch/bodycam/stream":  allowAll, // bodycam_relay.go: same rule
 	"GET /api/channel-image/{id}":       allowAll, // channel_images.go: only images the caller's agency sees
 	"POST /api/channel-images":          allowAdmins,
 	"POST /api/channel-images/remove":   allowAdmins,
@@ -219,6 +221,10 @@ var apiRolePolicy = map[string]int{
 	"PUT /api/my-agency/channels":                    allowAdmins,
 	"GET /api/my-agency/floor-control":               allowAdmins,
 	"PUT /api/my-agency/floor-control":               allowAdmins,
+	"GET /api/my-agency/handset-profile":             allowAdmins, // handsets.go: scoped to the agency
+	"PUT /api/my-agency/handset-profile":             allowAdmins,
+	"POST /api/my-agency/handset-profile/clear":      allowAdmins,
+	"GET /api/my-agency/handsets":                    allowAdmins,
 	"GET /api/my-agency/tak/groups":                  allowAdmins,
 	"PUT /api/my-agency/tak/groups":                  allowAdmins,
 	"GET /api/my-agency/tak":                         allowAdmins,

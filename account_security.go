@@ -215,6 +215,13 @@ func (s *Server) recordAuthLocked(addr string, agencyID, key, cred string) {
 
 // forgetAddrAuthLocked removes every sign-in record for addr.
 func (s *Server) forgetAddrAuthLocked(addr string) {
+	// A handset's body cam goes with its sign-in: a killed app or a Log Out
+	// never reports the camera off (handset_viewer.go).
+	s.eachClientAtLocked(addr, func(c *Client) {
+		if c.Addr != nil && c.Addr.String() == addr {
+			s.bodycamGoneLocked(c)
+		}
+	})
 	s.secCloseAddr(addr) // its secure session ends with the sign-in
 	s.authMirror.Delete(addr)
 	delete(s.authenticatedAddrs, addr)

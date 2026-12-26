@@ -21,7 +21,7 @@ PY
 FAIL=0
 for h in "" "#reload"; do
   OUT=$("$CHROME" --headless=new --disable-gpu --no-first-run --window-size=1600,1000 \
-    --user-data-dir="$TMP/prof" --allow-file-access-from-files --virtual-time-budget=60000 \
+    --user-data-dir="$TMP/prof" --allow-file-access-from-files --virtual-time-budget=120000 \
     --dump-dom "file://$TMP/site/harness.html$h" 2>/dev/null | sed -n '/===RESULT===/,/===END===/p')
   echo "$OUT"
   echo "$OUT" | grep -q "ALL PASSED" || FAIL=1

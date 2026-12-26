@@ -201,6 +201,18 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   is disabled, deleted, renamed, moved, has its password reset or its phones signed out, and
   after 20 failed sign-ins for the login name.
 
+- **Handset management (docs/HANDSETS.md)**: the dashboard's **Handsets** page sets a profile
+  for an agency's Siyata SD7 handsets (top display, key actions, channel knob, SOS key, each
+  not managed, set, or set and locked) and their body cam stream setup, sent to every handset
+  of the agency inside its secure session. The body cam password is write-only (shown as XX).
+  The page also lists each handset's last report: model, app version, battery, network, body
+  cam state, applied profile version and whether it is online.
+- **Body cam viewer (docs/HANDSETS.md)**: while a handset's body cam is on, the Command console can
+  watch it (same access as the unit's position): an RTSP stream is relayed by the server itself
+  (no media server setting, the stream login never reaches the browser; AAC sound too, muted
+  until the dispatcher unmutes it; the profile can turn the handset microphone on or off), RTMP/SRT or a set viewer
+  address play over WebRTC from the media server; an RTSP stream's TAK position carries a video link.
+
 - **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the
   phones enrolled by QR code signing in with their old name, with their device key only; the old
   name stays reserved until no phone uses it (shown and releasable in the user's Edit dialog).

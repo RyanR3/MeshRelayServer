@@ -111,6 +111,17 @@ window.__chans = [{ agency_id: 'fire', agency_name: 'Fire Dept', count: 3, limit
 // could send (web_csrf.go): every JSON body the dashboard sends must say
 // application/json; file uploads go as FormData.
 window.__ctViolations = [];
+window.__hsBodies = [];
+window.__hsProfile = { agency_id: 'fire', agency_name: 'Fire <b>Dept</b>', version: 3, has_profile: true, size: 412, max_size: 1100,
+  sd7: { values: { top_display: true, key_front_press: 'flashlight' }, locked: ['top_display', 'sos_key'] },
+  bodycam: { enabled: true, protocol: 'srt', host: 'media.example.org', port: 8890, path: '{callsign}',
+    user: '"><img src=x onerror=window.__xssHs=1>', pass_set: true, passphrase_set: false, quality: 'medium', keep_copy: true, audio: true, locked: true },
+  viewer: { url: 'https://media.example.org:8889' } };
+window.__hsList = [
+  { login: 'alice', callsign: '<img src=x onerror=window.__xssHs2=1>', make: 'Siyata', model: 'SD7', android: 34, app: '4.4.44', vc: 139,
+    batt: 87, chg: true, net: 'wifi', sig: 3, cam: 'live', profile: 2, last_seen: new Date().toISOString(), online: true },
+  { login: 'bob', callsign: 'bob', make: 'Siyata', model: 'SD7 <i>x</i>', android: 34, app: '4.4.44', vc: 139,
+    batt: 40, chg: false, net: 'lte', sig: 1, cam: 'off', profile: 3, last_seen: new Date(Date.now() - 3600e3).toISOString(), online: false }];
 window.__adhoc = [
   { agency_id: 'fire', channel: 52, name: 'Car <b>wash</b>', created_by: 'unit7', created_at: '2026-12-02T10:00:00Z', members: 3 },
   { agency_id: 'ems', channel: 51, name: 'Ambulance 2', created_by: 'medic1', created_at: '2026-12-02T09:00:00Z', members: 1 }
@@ -177,6 +188,17 @@ window.fetch = async (url, opts) => {
     return json({ status: 'ok' });
   }
   if (url === '/api/my-agency/channels' && method === 'GET') return json(window.__chans);
+  // Handsets (handsets.go): the profile (write-only password) and the device list.
+  if (url.startsWith('/api/my-agency/handset-profile/clear') && method === 'POST') {
+    window.__hsBodies.push('CLEAR ' + opts.body);
+    return json(Object.assign({}, window.__hsProfile, { version: 0, has_profile: false, sd7: null, bodycam: null, size: 0 }));
+  }
+  if (url.startsWith('/api/my-agency/handset-profile') && method === 'PUT') {
+    window.__hsBodies.push(opts.body);
+    return json(Object.assign({}, window.__hsProfile, { version: window.__hsProfile.version + 1 }));
+  }
+  if (url.startsWith('/api/my-agency/handset-profile')) { window.__hsURL = url; return json([window.__hsProfile]); }
+  if (url.startsWith('/api/my-agency/handsets')) return json([{ agency_id: 'fire', agency_name: 'Fire Dept', version: 3, handsets: window.__hsList }]);
   if (url === '/api/channel-images' && method === 'POST') {
     const f = {}; for (const [k, v] of opts.body.entries()) f[k] = typeof v === 'string' ? v : 'file:' + v.name;
     window.__imgForms.push(f);

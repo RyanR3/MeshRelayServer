@@ -39,12 +39,17 @@ import (
 // PacketTypeLocationReport: client -> server
 //
 //	[f64 lat][f64 lon][f32 accuracy m][f32 speed m/s][f32 heading deg][i8 battery %, -1 unknown]
+//	[f32 facing deg true, -1 unknown]
+//
+// Everything after lat/lon is optional, in this order. facing is where the
+// handset's body cam points; older apps do not send it.
 const PacketTypeLocationReport byte = 0x2E
 
 type LocationReport struct {
 	Lat, Lon                 float64
 	Accuracy, Speed, Heading float32
 	Battery                  int8
+	Facing                   float32 // 0 to below 360, -1 unknown
 }
 
 func ParseLocationReport(data []byte) (*LocationReport, error) {
@@ -62,7 +67,26 @@ func ParseLocationReport(data []byte) (*LocationReport, error) {
 	binary.Read(r, binary.BigEndian, &p.Speed)
 	binary.Read(r, binary.BigEndian, &p.Heading)
 	binary.Read(r, binary.BigEndian, &p.Battery)
+	p.Facing = -1
+	var facing float32
+	if binary.Read(r, binary.BigEndian, &facing) == nil {
+		if deg, ok := validBearing(facing); ok {
+			p.Facing = deg
+		}
+	}
 	return &p, nil
+}
+
+// validBearing: a bearing of 0 to 360 degrees, 360 as 0 (false: anything
+// else, NaN included).
+func validBearing(deg float32) (float32, bool) {
+	if !(deg >= 0 && deg <= 360) {
+		return 0, false
+	}
+	if deg == 360 {
+		return 0, true
+	}
+	return deg, true
 }
 
 func validFix(lat, lon float64) bool {
@@ -86,6 +110,9 @@ func (s *Server) handleLocationReport(p *LocationReport, addr *net.UDPAddr) {
 		if !s.positionWithheld(c.AgencyID, c.Username) {
 			c.Loc = &UnitLocation{Lat: p.Lat, Lon: p.Lon, Accuracy: p.Accuracy, Speed: p.Speed,
 				Heading: p.Heading, Battery: p.Battery, At: time.Now()}
+			if p.Facing >= 0 {
+				c.Loc.Facing, c.Loc.FacingKnown = p.Facing, true
+			}
 			stored = true
 		}
 		c.LastHeartbeat = time.Now()
@@ -101,7 +128,11 @@ type UnitLocation struct {
 	Lat, Lon                 float64
 	Accuracy, Speed, Heading float32
 	Battery                  int8
-	At                       time.Time
+	// Facing: where the unit's body cam points, degrees true, when
+	// FacingKnown (only for the cone on its TAK dot, tak_positions.go).
+	Facing      float32
+	FacingKnown bool
+	At          time.Time
 }
 
 func (l *UnitLocation) json() map[string]interface{} {

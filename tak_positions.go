@@ -67,6 +67,15 @@ package main
 //     coming back from TAK are ignored by every connection
 //     (isMeshRelayMarker: the <__meshrelay> detail and the uid prefix).
 //
+// Body cam: while a unit's camera streams over rtsp/rtsps (bodycamStreamLocked)
+// its dot also carries the video link and a <sensor> detail, which ATAK draws
+// as a field-of-view cone on any marker. The cone points where the app says
+// the camera faces, else along the course while the unit moves, else where it
+// last pointed (camAzimuths). ATAK acts only on details that are present, so a
+// dot sent without <sensor> would keep its cone: once a dot has carried one,
+// every later copy carries a collapsed one instead (takSensorDetail), and the
+// dot is withdrawn rather than left to go stale (takPosItem.lingers).
+//
 // Emergencies are untouched: the 911 alert path (takEmergency) runs as before
 // and does not depend on this switch.
 //
@@ -86,6 +95,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -129,6 +139,20 @@ const (
 	// server" (what ATAK itself announces over a streaming connection). ATAK
 	// lists only items with an endpoint as contacts.
 	takPosEndpoint = "*:-1:stcp"
+
+	// takCamFOV: the body cam's horizontal field of view, degrees (the
+	// handset's main camera, upright, as its stream is cropped).
+	takCamFOV = 44
+	// takCamRange: the length of the cone on the map, metres.
+	takCamRange = 50
+	// takCamMinGap: the dot of a unit whose camera is on is sent again at most
+	// this often when it moved or turned.
+	takCamMinGap = 2 * time.Second
+	// takCamTurn: a turn smaller than this many degrees waits for the next
+	// regular send.
+	takCamTurn = 5
+	// takCamCourseSpeed: above this speed (m/s) the GPS course is a direction.
+	takCamCourseSpeed = 1
 )
 
 // takTeamColors: the team colours ATAK offers (its __group names).
@@ -187,6 +211,36 @@ type takPosItem struct {
 	Loc                  UnitLocation
 	// Contact: the contact form (takPosEndpoint, takPosContactRemarks).
 	Contact bool
+	// Video: the unit's body cam address while it streams over rtsp/rtsps
+	// ("" none), sent as a <__video> link (takVideoDetail); VideoName: the
+	// unit's callsign for it. Never logged.
+	Video, VideoName string
+	// Cone: carries a <sensor> detail, pointing to Azimuth when AzimuthKnown,
+	// else collapsed (no direction known, or the camera is off again).
+	Cone         bool
+	Azimuth      float32
+	AzimuthKnown bool
+}
+
+// lingers: ATAK keeps something of the item when it goes stale (a contact in
+// its list, a cone on the map), so it is always withdrawn, even long after
+// its link went down.
+func (it *takPosItem) lingers() bool { return it.Contact || it.Cone }
+
+// takSensorDetail is the cone: ATAK's whole attribute set (some clients ignore
+// a shorter one) in the accent blue. Not known: collapsed (no range, no angle,
+// transparent), which takes a cone drawn before off the map. Not ATAK's
+// hideFov: it stays on the marker once set, so a cone could not come back.
+func takSensorDetail(azimuth float32, known bool) string {
+	az, fov, length, lines, alpha, stroke, lineStroke := 0, 0, 0, 0, "0.0", "0.0", "0.0"
+	if known {
+		az = int(azimuth+0.5) % 360
+		fov, length, lines, alpha, stroke, lineStroke = takCamFOV, takCamRange, 25, "0.3", "0.55", "1.0"
+	}
+	return fmt.Sprintf(`<sensor azimuth="%d" fov="%d" range="%d" elevation="0" vfov="0" roll="0" displayMagneticReference="0" `+
+		`fovRed="0.1216" fovGreen="0.4353" fovBlue="0.9216" fovAlpha="%s" strokeColor="-14716949" strokeWeight="%s" `+
+		`rangeLines="%d" rangeLineStrokeColor="-14716949" rangeLineStrokeWeight="%s"/>`,
+		az, fov, length, alpha, stroke, lines, lineStroke)
 }
 
 // takPositionCoT builds the dot's event (stale == 0: the withdraw copy).
@@ -203,6 +257,12 @@ func takPositionCoT(it takPosItem, now time.Time, stale time.Duration) string {
 	}
 	if it.Loc.Battery >= 0 && it.Loc.Battery <= 100 {
 		extra += fmt.Sprintf(`<status battery="%d"/>`, it.Loc.Battery)
+	}
+	if it.Cone {
+		extra += takSensorDetail(it.Azimuth, it.AzimuthKnown)
+	}
+	if it.Video != "" {
+		extra += takVideoDetail(it.Video, it.VideoName, it.UID)
 	}
 	endpoint, remarks := "", takPosRemarks
 	if it.Contact {
@@ -222,6 +282,7 @@ func takPositionCoT(it takPosItem, now time.Time, stale time.Duration) string {
 // takPositionWithdrawCoT: the stale-now copy (so the TAK server's latest-copy
 // cache stops handing it out) and the delete that takes it off maps now.
 func takPositionWithdrawCoT(it takPosItem, now time.Time) string {
+	it.Video, it.AzimuthKnown = "", false // no video link, no cone
 	return takPositionCoT(it, now, 0) + cotDeleteCoT(it.UID, now)
 }
 
@@ -256,6 +317,7 @@ type takPosRelay struct {
 	sent    map[string]map[string]*takPosSent   // target -> unit key -> last sent
 	pending map[string]map[string]takPosPending // target -> uid -> withdrawal not yet delivered
 	since   map[string]time.Time                // target -> connection's session start, last seen
+	camDir  map[string]float32                  // unit key -> where its live camera last pointed
 
 	statMu sync.Mutex
 	stats  map[string]*takPosStat // agency -> counters
@@ -265,7 +327,7 @@ func (s *Server) takPositions() *takPosRelay {
 	s.takPosOnce.Do(func() {
 		s.takPos = &takPosRelay{s: s, kick: make(chan struct{}, 1), deliver: s.takDeliver, now: time.Now,
 			sent: map[string]map[string]*takPosSent{}, pending: map[string]map[string]takPosPending{},
-			since: map[string]time.Time{}, stats: map[string]*takPosStat{}}
+			since: map[string]time.Time{}, camDir: map[string]float32{}, stats: map[string]*takPosStat{}}
 	})
 	return s.takPos
 }
@@ -310,9 +372,45 @@ type takPosUnit struct {
 	// aged: the fix is older than takPosFresh: nothing more is sent, but a
 	// dot already out is left to go stale rather than deleted.
 	aged bool
+	// video: the body cam address while it streams over rtsp/rtsps.
+	video string
 }
 
 func takPosKey(agency, user string) string { return agency + "\x00" + callsignKey(user) }
+
+// camAzimuths brings camDir up to date: where each live camera points (the
+// reported facing, else the course while moving, else as before; no entry:
+// not known). A camera no longer live is forgotten.
+func (p *takPosRelay) camAzimuths(cands map[string][]takPosUnit) {
+	live := map[string]bool{}
+	for agency, units := range cands {
+		for _, u := range units {
+			if u.video == "" {
+				continue
+			}
+			key := takPosKey(agency, u.user)
+			live[key] = true
+			if u.loc.FacingKnown {
+				p.camDir[key] = u.loc.Facing
+			} else if course, ok := validBearing(u.loc.Heading); ok && u.loc.Speed > takCamCourseSpeed {
+				p.camDir[key] = course
+			}
+		}
+	}
+	for key := range p.camDir {
+		if !live[key] {
+			delete(p.camDir, key)
+		}
+	}
+}
+
+// takCamMoved: b shows the unit somewhere else than a, or its camera turned
+// by takCamTurn or more.
+func takCamMoved(a, b takPosItem) bool {
+	turn := math.Abs(float64(a.Azimuth - b.Azimuth))
+	return a.Loc.Lat != b.Loc.Lat || a.Loc.Lon != b.Loc.Lon || a.AzimuthKnown != b.AzimuthKnown ||
+		math.Min(turn, 360-turn) >= takCamTurn
+}
 
 // takPosCandidates: the units whose positions may go to TAK now, by agency
 // (rules in the header). Takes s.mu for reading.
@@ -357,9 +455,13 @@ func (s *Server) takPosCandidates(now time.Time) map[string][]takPosUnit {
 			}
 			needDir = needDir || dirManaged(u) || dirManaged(s.users[c.Account])
 		}
+		video := ""
+		if v := s.bodycamStreamLocked(c); v != nil && (v.Scheme == "rtsp" || v.Scheme == "rtsps") {
+			video = v.Raw
+		}
 		out[c.AgencyID] = append(out[c.AgencyID], takPosUnit{agency: c.AgencyID, user: c.Username,
 			agencyName: nonEmpty(s.agencies[c.AgencyID].Name, c.AgencyID), color: set.color(), contact: set.Contacts, loc: *c.Loc,
-			aged: now.Sub(c.Loc.At) > takPosFresh})
+			aged: now.Sub(c.Loc.At) > takPosFresh, video: video})
 	}
 	if needDir {
 		names := s.takDirNamesLocked(func(a string) bool { return on[a] != nil })
@@ -414,6 +516,7 @@ func (p *takPosRelay) pass() {
 	now := p.now()
 	server := s.lmrServerID()
 	cands := s.takPosCandidates(now)
+	p.camAzimuths(cands)
 
 	// Wanted, per target: unit key -> item.
 	type wantUnit struct {
@@ -447,9 +550,14 @@ func (p *takPosRelay) pass() {
 				if want[target] == nil {
 					want[target] = map[string]wantUnit{}
 				}
-				want[target][takPosKey(agency, u.user)] = wantUnit{agency: agency, fixAt: u.loc.At, aged: u.aged,
-					item: takPosItem{UID: takPosUID(server, agency, u.user), Callsign: label, Color: u.color, Loc: u.loc,
-						Contact: u.contact}}
+				key := takPosKey(agency, u.user)
+				it := takPosItem{UID: takPosUID(server, agency, u.user), Callsign: label, Color: u.color, Loc: u.loc,
+					Contact: u.contact, Video: u.video, VideoName: u.user}
+				if u.video != "" {
+					it.Cone = true
+					it.Azimuth, it.AzimuthKnown = p.camDir[key]
+				}
+				want[target][key] = wantUnit{agency: agency, fixAt: u.loc.At, aged: u.aged, item: it}
 			}
 		}
 	}
@@ -496,11 +604,11 @@ func (p *takPosRelay) pass() {
 			// Down or gone: what it carried is stale on every map after
 			// takPosStale, so it is forgotten then (and sent afresh if the
 			// link comes back). A contact stays in ATAK's list when stale,
-			// so it waits to be withdrawn instead.
+			// so it (and a dot with a cone) waits to be withdrawn instead.
 			for key, st := range p.sent[target] {
 				if now.Sub(st.sentAt) > takPosStale {
 					delete(p.sent[target], key)
-					if st.item.Contact {
+					if st.item.lingers() {
 						if p.pending[target] == nil {
 							p.pending[target] = map[string]takPosPending{}
 						}
@@ -509,19 +617,28 @@ func (p *takPosRelay) pass() {
 				}
 			}
 		}
+		// A dot that has carried a cone keeps a <sensor>, collapsed while its
+		// camera is off: leaving it out would leave the cone on the map.
+		for key, w := range want[target] {
+			st := p.sent[target][key]
+			if !w.item.Cone && ((st != nil && st.item.Cone) || p.pending[target][w.item.UID].item.Cone) {
+				w.item.Cone = true
+				want[target][key] = w
+			}
+		}
 		var b strings.Builder
 		var withdrawn []string
 
 		// No longer wanted: withdraw (now, or when the link is back). A unit
 		// whose fix only aged is left to go stale and then forgotten; in
 		// contact form it is withdrawn then, as ATAK keeps a stale contact
-		// (greyed) in its list rather than dropping it.
+		// (greyed) in its list rather than dropping it; so is a dot with a cone.
 		for key, st := range p.sent[target] {
 			if w, ok := want[target][key]; ok {
 				if !w.aged || !(st.sentAt.IsZero() || now.Sub(st.sentAt) > takPosStale) {
 					continue
 				}
-				if !st.item.Contact {
+				if !st.item.lingers() {
 					delete(p.sent[target], key)
 					continue
 				}
@@ -538,10 +655,11 @@ func (p *takPosRelay) pass() {
 		}
 		for uid, pd := range p.pending[target] {
 			switch {
+			case now.Sub(pd.since) > takPosStale && (!pd.item.lingers() || now.Sub(pd.since) > takPosContactKeep):
+				delete(p.pending[target], uid) // stale on every map by now (one that lingers: given up)
 			case wantUID[uid]:
-				delete(p.pending[target], uid) // sent again below
-			case now.Sub(pd.since) > takPosStale && (!pd.item.Contact || now.Sub(pd.since) > takPosContactKeep):
-				delete(p.pending[target], uid) // stale on every map by now (a contact: given up)
+				// Wanted again: dropped once it is sent below, not before, so
+				// it is still withdrawn if that never happens.
 			case up:
 				b.WriteString(takPositionWithdrawCoT(pd.item, now))
 				withdrawn = append(withdrawn, uid)
@@ -549,7 +667,10 @@ func (p *takPosRelay) pass() {
 		}
 
 		// Due: never sent, a new fix after the minimum gap, the keep-alive,
-		// or what is shown changed (name, colour, contact form).
+		// what is shown changed (name, colour, contact form), or the body
+		// cam came on or went off (at once). While the camera is on also when
+		// the unit moved, the camera turned or its link changed, after
+		// takCamMinGap.
 		type due struct {
 			key    string
 			sentAt time.Time
@@ -559,13 +680,16 @@ func (p *takPosRelay) pass() {
 			for key, w := range want[target] {
 				st := p.sent[target][key]
 				switch {
-				case w.aged:
-					// No fresh fix: nothing new.
+				case w.aged && (st == nil || st.item.Video == "" || w.item.Video != ""):
+					// No fresh fix: nothing new (but a camera gone off is told).
 				case st == nil, st.sentAt.IsZero(),
 					w.fixAt.After(st.fixAt) && now.Sub(st.sentAt) >= takPosMinGap,
 					now.Sub(st.sentAt) >= takPosKeepAlive,
 					st.item.Callsign != w.item.Callsign || st.item.Color != w.item.Color,
-					st.item.Contact != w.item.Contact:
+					st.item.Contact != w.item.Contact,
+					(st.item.Video == "") != (w.item.Video == ""),
+					w.item.Video != "" && now.Sub(st.sentAt) >= takCamMinGap &&
+						(st.item.Video != w.item.Video || takCamMoved(st.item, w.item)):
 					d := due{key: key}
 					if st != nil {
 						d.sentAt = st.sentAt
@@ -590,13 +714,20 @@ func (p *takPosRelay) pass() {
 				// its map item, so delete and send it again as a plain dot.
 				b.WriteString(cotDeleteCoT(w.item.UID, now))
 			}
-			b.WriteString(takPositionCoT(w.item, now, takPosStale))
+			stale := takPosStale
+			if w.aged { // the camera went off: the old fix is not made fresh
+				stale = p.sent[target][d.key].sentAt.Add(takPosStale).Sub(now)
+			}
+			b.WriteString(takPositionCoT(w.item, now, stale))
 		}
 		if b.Len() == 0 || !p.deliver(target, b.String()) {
 			continue // not connected: kept as is; a reconnect sends it all
 		}
 		for _, uid := range withdrawn {
 			delete(p.pending[target], uid)
+		}
+		for _, d := range dues {
+			delete(p.pending[target], want[target][d.key].item.UID)
 		}
 		if len(p.pending[target]) == 0 {
 			delete(p.pending, target)
@@ -612,7 +743,11 @@ func (p *takPosRelay) pass() {
 			if p.sent[target][d.key] == nil {
 				log.Printf("TAK positions: %q [%q] now sent to %q", w.item.Callsign, w.agency, lmrTargetName(target))
 			}
-			p.sent[target][d.key] = &takPosSent{item: w.item, agency: w.agency, fixAt: w.fixAt, sentAt: now}
+			sentAt := now
+			if w.aged {
+				sentAt = d.sentAt
+			}
+			p.sent[target][d.key] = &takPosSent{item: w.item, agency: w.agency, fixAt: w.fixAt, sentAt: sentAt}
 			sentNow[w.agency]++
 		}
 	}

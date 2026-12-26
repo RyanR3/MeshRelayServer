@@ -393,6 +393,9 @@ func ParsePacket(data []byte) (byte, interface{}, error) {
 			pkt.WireLen = len(data)
 		}
 		return packetType, pkt, err
+	case PacketTypeHandsetReport:
+		pkt, err := ParseHandsetReport(payload) // handsets.go
+		return packetType, pkt, err
 	default:
 		return packetType, nil, errors.New("unknown packet type")
 	}
