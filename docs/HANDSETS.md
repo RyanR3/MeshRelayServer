@@ -272,10 +272,28 @@ state (Connecting, Live, Stream ended, Could not connect and why),
 SRT, read over RTSP and shown here through this server", or "..., shown here
 over WebRTC"; see below), the address the handset publishes to
 with the password as XX and a **Copy address** button (which copies it with
-its login), **Open in new tab** (WebRTC only: the media server's own page for
+its login), **Pop out** (relayed streams, below) or **Open in new tab**
+(WebRTC only: the media server's own page for
 the stream, no login in the link) and **Close**. Sound starts muted; **Unmute** appears
 when the stream has audio (relayed or WebRTC), and the choice lasts until the page is
-reloaded. One unit at a time.
+reloaded. One unit at a time in the panel.
+
+**Pop out** opens a relayed stream (published over RTSP, SRT or RTMP) in a
+browser window of its own, one per unit, that can be moved to another
+monitor, resized and maximized: the video fills the window, with the
+callsign, the state and Mute/Unmute under it, and **Try again** when it has
+stopped. The panel closes, so the stream and its sound play once. While that
+window plays, the unit's **Body cam** buttons bring it to the front, and an
+emergency of that unit does not open the panel; once it has stopped or is
+closed they use the panel again. The sound pause during the unit's radio
+audio works there too while a console is open in the same browser. The
+panel's sound choice comes along, but some browsers start the window muted
+until **Unmute** is pressed in it. The window
+(`/bodycam?agency=<id>&unit=<callsign>`) is only the viewer: no radio audio,
+no map, no second console. It uses the same session, checks and limits as the
+panel (it counts as one console watching the unit) and stays open when the
+console is closed, until the session ends. If the browser blocks it, the
+panel says so: allow pop-ups for this site.
 
 How it plays: browsers cannot play RTSP, RTMP or SRT, so the console uses
 one of two ways, chosen by the server (`mode` in the API below):

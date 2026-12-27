@@ -41,6 +41,7 @@ window.fetch = async (url, opts) => {
   if (String(url).startsWith('/api/dispatch/bodycam')) {
     const q = new URLSearchParams(String(url).split('?')[1] || '');
     window.__bc.infoAsks.push({ agency: q.get('agency'), unit: q.get('unit') });
+    if (window.__bc.refuse) return new Response(JSON.stringify({ error: "the unit's body cam is not on" }), { status: window.__bc.refuse });
     return new Response(JSON.stringify(window.__bcInfo(q.get('unit'))), { status: 200 });
   }
   if (/^https:\/\/[a-z0-9]+\.example\.org/.test(String(url))) {

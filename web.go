@@ -381,6 +381,11 @@ func (s *Server) webRouter() *mux.Router {
 		}
 		http.ServeFile(w, r, filepath.Join(s.config.webDir(), "dispatch.html"))
 	})
+	// One relayed body cam in a window of its own, opened by the console
+	// (web/bodycam.html). The page holds nothing; its API calls are checked.
+	r.HandleFunc("/bodycam", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, filepath.Join(s.config.webDir(), "bodycam.html"))
+	})
 	toCommand := func(w http.ResponseWriter, r *http.Request) {
 		target := "/command"
 		if r.URL.RawQuery != "" {
@@ -426,6 +431,12 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)
 				w.Write([]byte(`{"error":"unauthorized"}`))
+				return
+			}
+			// The body cam window: signing in there would open a second
+			// console in it.
+			if path == "/bodycam" {
+				http.Error(w, "Signed out. Sign in on the Command console, then press Pop out again.", http.StatusUnauthorized)
 				return
 			}
 			// Page requests get redirected to login

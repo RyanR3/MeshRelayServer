@@ -1108,3 +1108,32 @@ func TestBodycamRelayEndsWithSession(t *testing.T) {
 		t.Fatalf("error %q", e)
 	}
 }
+
+// The body cam window (Pop out): its own page for a signed-in browser, with
+// the site's policy and nothing inline; signed out it says so instead of
+// opening the sign-in page (and so a second console) in that window.
+func TestBodycamWindowPage(t *testing.T) {
+	s := newWebTestServer(t)
+	addTestSession(s, "disp", "disp", "dispatch", "ag")
+	h := s.webHandler()
+	rec := doReq(h, "GET", "/bodycam?agency=ag&unit=UNIT-1", "disp", "")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `src="bodycam.js?v=`) || !strings.Contains(body, `src="bodycam-player.js?v=`) {
+		t.Fatalf("/bodycam: %d %s", rec.Code, body)
+	}
+	if strings.Contains(body, "<script>") || strings.Contains(body, "onclick=") || strings.Contains(body, "dispatch.js") {
+		t.Error("the body cam window must have no inline script and not load the console")
+	}
+	if got, want := rec.Header().Get("Content-Security-Policy"), contentSecurityPolicyFor(false); got != want {
+		t.Errorf("policy: %s", got)
+	}
+	for _, p := range []string{"/bodycam.js", "/bodycam-player.js"} {
+		if rec := doReq(h, "GET", p, "disp", ""); rec.Code != http.StatusOK {
+			t.Errorf("%s: %d", p, rec.Code)
+		}
+	}
+	rec = doReq(h, "GET", "/bodycam?agency=ag&unit=UNIT-1", "", "")
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "Signed out") {
+		t.Errorf("signed out: %d %s", rec.Code, rec.Body.String())
+	}
+}

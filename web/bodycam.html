@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Body cam</title>
+    <link rel="stylesheet" href="dispatch.css?v=34">
+</head>
+<!-- One unit's body cam in a window of its own (bodycam.js), opened by the Command console's Pop out -->
+<body class="bc-window">
+    <video id="bc-video" class="bc-video" autoplay playsinline muted></video>
+    <div class="bc-window-bar">
+        <span id="bc-title">Body cam</span>
+        <span class="bc-state" id="bc-state" role="status"></span>
+        <span class="bc-duck" id="bc-duck" style="display:none;">Sound paused while this unit is on the radio</span>
+        <span class="bc-tools">
+            <button class="mini-btn" id="bc-again" style="display:none;">Try again</button>
+            <button class="mini-btn" id="bc-mute" style="display:none;">Unmute</button>
+        </span>
+    </div>
+    <script src="bodycam-player.js?v=1"></script>
+    <script src="bodycam.js?v=1"></script>
+</body>
+</html>

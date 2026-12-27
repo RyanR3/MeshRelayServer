@@ -331,6 +331,7 @@
     ok($('bc-proto').textContent === 'Publishing over RTSP, shown here over WebRTC', 'body cam: protocol line: ' + $('bc-proto').textContent);
     ok($('bc-addr').textContent === 'rtsp://cam:XX@media.example.org:8554/units/medic5', 'body cam: address masked: ' + $('bc-addr').textContent);
     ok(!document.body.innerHTML.includes('w0rd') && !document.body.innerHTML.includes('pa%40ss'), 'body cam: the password is nowhere on the page');
+    ok($('bc-pop').style.display === 'none' && $('bc-open').style.display === '', 'body cam: WebRTC keeps Open in new tab, no Pop out');
     ok($('bc-open').href === 'https://media.example.org/units/medic5/' && !$('bc-open').href.includes('@'), 'body cam: open in new tab, no login: ' + $('bc-open').href);
     ok($('bc-video').muted && $('bc-mute').style.display === 'none', 'body cam: muted, no mute button without audio');
     $('bc-copy').click();
@@ -434,6 +435,81 @@
     await relayChecks();
     await emergencyCamChecks();
     await duckChecks();
+    await popOutChecks();
+  }
+
+  // Pop out: the relayed stream in a window of its own (dispatch.js
+  // popOutBodycam). window.open is replaced; the window itself is checked by
+  // bodycam-run.js.
+  async function popOutChecks() {
+    const QNAME = `Unit 'Q" 7<b>`;
+    const sock = __server.sockets[__server.sockets.length - 1];
+    const upd = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+    upd.data.clients.forEach(c => { if (c.username === 'Medic5' || c.username === QNAME) c.bodycam = 'live'; });
+    sock.push(upd);
+    window.__bc.relay = 'ok'; window.__bc.srt = true; window.__bc.relayAudio = 'mp4a.40.2';
+    const realOpen = window.open, opened = [], wins = new Map();
+    let blocked = true;
+    window.open = (url, name, features) => {
+      opened.push({ url, name, features });
+      if (blocked) return null;
+      if (!wins.has(name)) wins.set(name, { closed: false, focused: 0, urls: [], starts: 0, focus() { this.focused++; }, location: { replace: (u) => wins.get(name).urls.push(u) } });
+      return wins.get(name);
+    };
+    openBodycam('ag', 'Medic5');
+    await wait(300);
+    const btn = $('bc-pop');
+    ok(btn.style.display === '' && btn.textContent === 'Pop out' && btn.closest('.bc-tools') && $('bc-open').style.display === 'none', 'pop out: button for a relayed (SRT) stream');
+    btn.click();
+    ok(bc && $('bc-panel').style.display === '' && /blocked the window/.test($('bc-state').textContent), 'pop out: blocked, said in the panel, which stays: ' + $('bc-state').textContent);
+    blocked = false;
+    const rs = window.__relaySockets[window.__relaySockets.length - 1];
+    btn.click();
+    const o = opened[opened.length - 1], w = wins.get(o.name);
+    ok(w.urls.join() === '/bodycam?agency=ag&unit=Medic5' && /width=960,height=560/.test(o.features) && w.focused === 1, 'pop out: a sized window at ' + w.urls.join() + ' ' + o.features);
+    ok(!bc && rs.closed && $('bc-panel').style.display === 'none', 'pop out: the panel closes and stops playing');
+    // The window is up and playing.
+    w.active = true; w.bcWatching = () => w.active; w.bcStart = () => { w.starts++; w.active = true; };
+    let n = window.__relaySockets.length;
+    openBodycam('ag', 'Medic5');
+    await wait(100);
+    ok(!bc && w.focused === 2 && w.urls.length === 1 && window.__relaySockets.length === n, 'pop out: Body cam brings the window to the front, no second player');
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: true, at: Date.now() });
+    await wait(100);
+    ok(!bc && window.__relaySockets.length === n, 'pop out: an emergency does not play it twice');
+    __emit({ type: 'emergency', agency: 'ag', channel: 2, user: 'Medic5', active: false, at: Date.now() });
+    // Radio audio from the unit: the window is told, not for every frame.
+    const heard = [], ch = new BroadcastChannel('meshrelay-bodycam');
+    const first = new Promise(r => { ch.onmessage = (e) => { heard.push(e.data); r(); }; });
+    for (let i = 0; i < 10; i++) { bcRadioFrom('ag', 'Medic5'); await wait(20); }
+    await first;
+    await wait(100);
+    ok(heard.length >= 1 && heard.length <= 3 && heard[0].type === 'radio' && heard[0].agency === 'ag' && heard[0].user === 'Medic5', 'pop out: the window is told of radio audio: ' + heard.length);
+    ch.close();
+    // The window stopped (stream ended): the panel is used again, and Pop
+    // out starts the same window again.
+    w.active = false;
+    openBodycam('ag', 'Medic5');
+    await wait(300);
+    ok(bc && bc.user === 'Medic5', 'pop out: a stopped window does not keep the panel shut');
+    if (!bcSound) toggleBodycamMute();
+    btn.click();
+    ok(w.starts === 1 && w.urls.length === 1 && w.focused === 3 && !bc, 'pop out: the same window plays again');
+    w.closed = true;
+    openBodycam('ag', 'Medic5');
+    ok(!!bc, 'pop out: after closing the window the panel opens');
+    closeBodycam();
+    // Another unit: its own window, the name escaped, the sound choice kept.
+    openBodycam('ag', QNAME);
+    await wait(300);
+    btn.click();
+    const o2 = opened[opened.length - 1], w2 = wins.get(o2.name), q = new URLSearchParams(w2.urls[0].split('?')[1]);
+    ok(o2.name !== o.name && q.get('unit') === QNAME && q.get('sound') === '1' && [...q.keys()].length === 3, 'pop out: another unit has its own window: ' + w2.urls[0]);
+    toggleBodycamMute();
+    window.open = realOpen;
+    window.__bc.relay = ''; window.__bc.srt = false; window.__bc.relayAudio = '';
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
   }
 
   // No double voice: radio audio played from the watched unit pauses the

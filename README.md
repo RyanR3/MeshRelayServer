@@ -212,7 +212,7 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   (no media server setting, the stream login never reaches the browser; AAC sound too, muted
   until the dispatcher unmutes it; the profile can turn the handset microphone on or off); one
   published over SRT or RTMP is read back over RTSP from the same media server (read port and TLS set in the
-  profile). A set viewer address plays over WebRTC from the media server instead. The unit's TAK position carries
+  profile), in a panel or popped out into a window of its own. A set viewer address plays over WebRTC from the media server instead. The unit's TAK position carries
   the RTSP video link and a cone showing where the camera points.
 
 - **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the

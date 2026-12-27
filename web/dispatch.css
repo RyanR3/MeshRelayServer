@@ -464,3 +464,10 @@ kbd { background: var(--surface3); border: 1px solid var(--border2); border-radi
 .bc-info { padding: 0 10px 8px; font-size: 12px; color: var(--text2); }
 .bc-addr-row { display: flex; gap: 6px; align-items: center; margin-top: 3px; }
 .bc-addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
+
+/* The body cam in a window of its own (bodycam.html): the video fills it. */
+.bc-window { background: #000; }
+.bc-window .bc-video { flex: 1; min-height: 0; aspect-ratio: auto; object-fit: contain; }
+.bc-window-bar { display: flex; align-items: center; gap: 10px; padding: 5px 10px; background: var(--surface); border-top: 1px solid var(--border); }
+.bc-window-bar #bc-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bc-window-bar .bc-state, .bc-window-bar .bc-duck { padding: 0; min-width: 0; }
