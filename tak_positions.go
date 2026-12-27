@@ -67,8 +67,8 @@ package main
 //     coming back from TAK are ignored by every connection
 //     (isMeshRelayMarker: the <__meshrelay> detail and the uid prefix).
 //
-// Body cam: while a unit's camera streams over rtsp/rtsps (bodycamStreamLocked)
-// its dot also carries the video link and a <sensor> detail, which ATAK draws
+// Body cam: while a unit's camera streams (bodycamReadLocked: its address, in
+// rtsp form when it is published over srt or rtmp) its dot also carries the video link and a <sensor> detail, which ATAK draws
 // as a field-of-view cone on any marker. The cone points where the app says
 // the camera faces, else along the course while the unit moves, else where it
 // last pointed (camAzimuths). ATAK acts only on details that are present, so a
@@ -211,7 +211,7 @@ type takPosItem struct {
 	Loc                  UnitLocation
 	// Contact: the contact form (takPosEndpoint, takPosContactRemarks).
 	Contact bool
-	// Video: the unit's body cam address while it streams over rtsp/rtsps
+	// Video: the rtsp/rtsps address of the unit's body cam while it streams
 	// ("" none), sent as a <__video> link (takVideoDetail); VideoName: the
 	// unit's callsign for it. Never logged.
 	Video, VideoName string
@@ -372,7 +372,7 @@ type takPosUnit struct {
 	// aged: the fix is older than takPosFresh: nothing more is sent, but a
 	// dot already out is left to go stale rather than deleted.
 	aged bool
-	// video: the body cam address while it streams over rtsp/rtsps.
+	// video: the rtsp/rtsps address of the body cam while it streams.
 	video string
 }
 
@@ -456,7 +456,7 @@ func (s *Server) takPosCandidates(now time.Time) map[string][]takPosUnit {
 			needDir = needDir || dirManaged(u) || dirManaged(s.users[c.Account])
 		}
 		video := ""
-		if v := s.bodycamStreamLocked(c); v != nil && (v.Scheme == "rtsp" || v.Scheme == "rtsps") {
+		if v := s.bodycamReadLocked(c); v != nil {
 			video = v.Raw
 		}
 		out[c.AgencyID] = append(out[c.AgencyID], takPosUnit{agency: c.AgencyID, user: c.Username,

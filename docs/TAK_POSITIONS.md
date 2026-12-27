@@ -59,9 +59,10 @@ One example, an app user with speed and battery known (time 14:05:00):
   Units relayed by another MeshRelay server on the same TAK server are
   ignored the same way.
 
-- Body cam: while a Siyata handset's body cam is live over RTSP or RTSPS,
-  its dot also carries a `<__video>` link to the stream, **login included**:
-  anyone who sees the dot can watch it. RTMP and SRT streams get none.
+- Body cam: while a Siyata handset's body cam is live, its dot also carries a `<__video>` link to the stream, **login included**:
+  anyone who sees the dot can watch it. The link is always RTSP or RTSPS: a
+  stream published over SRT or RTMP is linked at the RTSP address the media
+  server serves it on (the profile's read port, 8554 by default).
   Details in docs/HANDSETS.md, "The body cam on TAK maps". The dot also shows
   a field-of-view cone (next section).
 
@@ -83,7 +84,7 @@ points. There is no separate camera marker:
 - The dot is sent again at once when the camera comes on or goes off. While it
   is on, also when the unit moved or the camera turned by 5 degrees or more,
   at most every 2 s.
-- **Camera off** (or failed, no longer RTSP or RTSPS, or the unit signed in
+- **Camera off** (or failed, or the unit signed in
   anew): the dot is sent again without the link and with the cone collapsed,
   and so is every later copy of it:
 

@@ -2500,8 +2500,9 @@ function logout() {
 // ─── Body cam viewer ───────────────────────────────────────────────────────
 // A unit whose handset reports its body cam on (server handset_viewer.go sets
 // "bodycam" on the unit) can be watched here. Browsers cannot play RTSP, RTMP
-// or SRT, so the video comes over WebRTC (WHEP) straight from the media
-// server; this server only says where, and with which login (the one the
+// or SRT, so the video comes through this server (the relay player below) or,
+// with a viewer address set, over WebRTC (WHEP) straight from the media
+// server: this server then only says where, and with which login (the one the
 // handset publishes with). One unit at a time. The login stays in memory and
 // goes only in the Authorization header; the address is shown masked (XX),
 // and Copy copies it whole. The page may connect only to the media servers
@@ -2751,8 +2752,10 @@ async function bcConnect(s) {
     const open = document.getElementById('bc-open');
     if (/^https:\/\//.test(info.page_url || '')) { open.href = info.page_url; open.style.display = ''; }
     const relay = info.mode === 'relay';
+    // Published over SRT or RTMP: this server reads it back over RTSP.
+    const via = info.read_protocol && info.read_protocol !== info.protocol ? `read over ${info.read_protocol} and ` : '';
     document.getElementById('bc-proto').textContent = relay
-        ? `Publishing over ${info.protocol || 'RTSP'}, shown here through this server`
+        ? `Publishing over ${info.protocol || 'RTSP'}, ${via}shown here through this server`
         : `Publishing over ${info.protocol || 'its own protocol'}, shown here over WebRTC`;
     document.getElementById('bc-addr').textContent = info.display_url || '';
     document.getElementById('bc-addr').title = info.display_url || '';
@@ -2847,7 +2850,7 @@ async function bcConnect(s) {
 }
 
 // ─── Relay player ──────────────────────────────────────────────────────────
-// An RTSP stream with no WebRTC address set is read by this server
+// A stream with no WebRTC address set is read by this server over RTSP
 // (bodycam_relay.go) and sent here as fragmented MP4 over a WebSocket on
 // this page's own address: a text message {codec, width, height, and audio
 // when the stream has sound}, the init segment, then the fragments. Played

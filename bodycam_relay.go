@@ -6,16 +6,17 @@ package main
 // The console's body cam relay (docs/HANDSETS.md).
 //
 // A media server that publishes its streams over RTSP only (WebRTC kept on
-// the host, or behind a sign-in) cannot be played by a browser directly. For
-// an rtsp/rtsps stream, and no viewer address set by the agency, this server
-// reads the stream the way any RTSP client does (gortsplib, over TCP) with
-// the login the handset reported, repackages its H.264 video into fragmented
+// the host, or behind a sign-in) cannot be played by a browser directly.
+// With no viewer address set by the agency, this server reads the stream the
+// way any RTSP client does (gortsplib, over TCP) with the login the handset
+// reported (one published over SRT or RTMP is read back over RTSP from the
+// same media server: streamURL.readURL), repackages its H.264 video into fragmented
 // MP4 without decoding it, and sends that to the console over a WebSocket on
 // this server's own address. The stream login never reaches the browser.
 //
 // Who may watch: the same rule as the position (consoleSeesUnit), checked at
 // open and every bodycamRecheck after. The only address ever read is the one
-// the unit's handset reported; addresses on this host itself (loopback,
+// the unit's handset reported, or its RTSP form on the same host; addresses on this host itself (loopback,
 // link-local, unspecified, multicast) are refused at dial time.
 //
 // One upstream session per unit, shared by every console watching it; it is
@@ -126,7 +127,7 @@ type bcRelay struct {
 	key      string
 	agency   string
 	callsign string
-	raw      string // the reported address (with its login): never logged
+	raw      string // the address read (with its login): never logged
 
 	mu      sync.Mutex
 	viewers map[*bcViewer]bool
@@ -182,7 +183,7 @@ func (h *bcRelayHub) join(s *Server, agency, callsign, raw string, audio bool) (
 	key := bcRelayKey(agency, callsign)
 	r := h.relays[key]
 	if r != nil && r.raw != raw {
-		// The unit reports another address now: the old relay ends.
+		// The stream is read from another address now: the old relay ends.
 		r.fail(bcErrEnded)
 		r = nil
 	}
@@ -823,12 +824,12 @@ func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
 
 // --- the console's WebSocket ----------------------------------------------------
 
-// bodycamRelayed: the unit's stream when the console plays it through this
-// server (rtsp/rtsps, and no viewer address for its agency). Caller holds
-// s.mu.
+// bodycamRelayed: the address this server reads the unit's stream from when
+// the console plays it through this server (no viewer address for its
+// agency). Caller holds s.mu.
 func (s *Server) bodycamRelayed(c *Client) *streamURL {
-	u := s.bodycamStreamLocked(c)
-	if u == nil || (u.Scheme != "rtsp" && u.Scheme != "rtsps") {
+	u := s.bodycamReadLocked(c)
+	if u == nil {
 		return nil
 	}
 	if a := s.agencies[c.AgencyID]; a != nil && a.HandsetProfile != nil && a.HandsetProfile.Viewer != nil {

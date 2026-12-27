@@ -19,8 +19,15 @@ window.__bc = { mode: 'ok', first: '', host: 'media.example.org', posts: [], del
 window.__bcInfo = (unit) => {
   const host = window.__bc.mode === 'blocked' ? 'new.example.org' : window.__bc.host;
   const candidates = ['https://' + host, 'https://' + host + ':8889'].map(b => ({ whep_url: b + '/units/medic5/whep', page_url: b + '/units/medic5/' }));
+  if (window.__bc.relay && window.__bc.srt) {   // published over SRT, read back over RTSP
+    return { agency_id: 'ag', callsign: unit, cam: 'live', protocol: 'SRT', mode: 'relay', read_protocol: 'RTSP',
+      stream_url: 'srt://' + host + ':8890?streamid=publish:units/medic5:cam:pa%40ss%3A%20w0rd&passphrase=phrase-012345',
+      display_url: 'srt://' + host + ':8890?streamid=publish:units/medic5:cam:XX&passphrase=XX',
+      read_url: 'rtsp://cam:XX@' + host + ':8554/units/medic5' };
+  }
   if (window.__bc.relay) {   // played through the server (bodycam_relay.go): no WebRTC fields, no login
-    return { agency_id: 'ag', callsign: unit, cam: 'live', protocol: 'RTSP', mode: 'relay',
+    return { agency_id: 'ag', callsign: unit, cam: 'live', protocol: 'RTSP', mode: 'relay', read_protocol: 'RTSP',
+      read_url: 'rtsp://cam:XX@' + host + ':8554/units/medic5',
       stream_url: 'rtsp://cam:pa%40ss%3A%20w0rd@' + host + ':8554/units/medic5',
       display_url: 'rtsp://cam:XX@' + host + ':8554/units/medic5' };
   }

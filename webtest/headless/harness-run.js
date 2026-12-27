@@ -606,6 +606,17 @@
     closeBodycam();
     sock.push(upd);
     await wait(50);
+    // Published over SRT: the same player, the label says how it is read.
+    window.__bc.srt = true;
+    posts = window.__bc.posts.length;
+    openBodycam('ag', 'Medic5');
+    await wait(400);
+    ok($('bc-proto').textContent === 'Publishing over SRT, read over RTSP and shown here through this server'
+       && $('bc-state').textContent === 'Live' && window.__bc.posts.length === posts, 'relay: SRT stream: ' + $('bc-proto').textContent + ' / ' + $('bc-state').textContent);
+    ok($('bc-addr').textContent === 'srt://media.example.org:8890?streamid=publish:units/medic5:cam:XX&passphrase=XX'
+       && !/w0rd|phrase-0/.test($('bc-panel').innerHTML), 'relay: SRT address masked: ' + $('bc-addr').textContent);
+    closeBodycam();
+    window.__bc.srt = false;
     // A reason no retry helps: shown, not retried.
     window.__bc.relay = 'The media server refused the stream login';
     let n = window.__relaySockets.length;

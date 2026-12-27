@@ -116,7 +116,7 @@ window.__hsProfile = { agency_id: 'fire', agency_name: 'Fire <b>Dept</b>', versi
   sd7: { values: { top_display: true, key_front_press: 'flashlight' }, locked: ['top_display', 'sos_key'] },
   bodycam: { enabled: true, protocol: 'srt', host: 'media.example.org', port: 8890, path: '{callsign}',
     user: '"><img src=x onerror=window.__xssHs=1>', pass_set: true, passphrase_set: false, quality: 'medium', keep_copy: true, audio: true, locked: true },
-  viewer: { url: 'https://media.example.org:8889' } };
+  viewer: { url: 'https://media.example.org:8889', read_protocol: 'rtsp', read_port: 8554 } };
 window.__hsList = [
   { login: 'alice', callsign: '<img src=x onerror=window.__xssHs2=1>', make: 'Siyata', model: 'SD7', android: 34, app: '4.4.44', vc: 139,
     batt: 87, chg: true, net: 'wifi', sig: 3, cam: 'live', profile: 2, last_seen: new Date().toISOString(), online: true },

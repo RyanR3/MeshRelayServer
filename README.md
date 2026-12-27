@@ -208,10 +208,12 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   The page also lists each handset's last report: model, app version, battery, network, body
   cam state, applied profile version and whether it is online.
 - **Body cam viewer (docs/HANDSETS.md)**: while a handset's body cam is on, the Command console can
-  watch it (same access as the unit's position): an RTSP stream is relayed by the server itself
+  watch it (same access as the unit's position): the stream is relayed by the server itself
   (no media server setting, the stream login never reaches the browser; AAC sound too, muted
-  until the dispatcher unmutes it; the profile can turn the handset microphone on or off), RTMP/SRT or a set viewer
-  address play over WebRTC from the media server; an RTSP stream's TAK position carries a video link.
+  until the dispatcher unmutes it; the profile can turn the handset microphone on or off); one
+  published over SRT or RTMP is read back over RTSP from the same media server (read port and TLS set in the
+  profile). A set viewer address plays over WebRTC from the media server instead. The unit's TAK position carries
+  the RTSP video link and a cone showing where the camera points.
 
 - **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the
   phones enrolled by QR code signing in with their old name, with their device key only; the old

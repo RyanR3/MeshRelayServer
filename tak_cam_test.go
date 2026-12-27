@@ -244,14 +244,13 @@ func TestTakConeThrottle(t *testing.T) {
 
 func TestTakConeEnds(t *testing.T) {
 	// The dot stays, without its cone.
-	stays := map[string]bool{"camera off": true, "camera failed": true, "now rtmp": true, "now srt": true,
+	stays := map[string]bool{"camera off": true, "camera failed": true, "no read address": true,
 		"new sign-in": true, "signed out": true}
 	cases := map[string]func(r *posRig){
 		"camera off":    func(r *posRig) { r.tvVideo("alpha", "medic", "off", "") },
 		"camera failed": func(r *posRig) { r.tvVideo("alpha", "medic", "failed", "") },
-		"now rtmp":      func(r *posRig) { r.tvVideo("alpha", "medic", "live", "rtmp://media.example.org/units/medic") },
-		"now srt": func(r *posRig) {
-			r.tvVideo("alpha", "medic", "live", "srt://media.example.org:8890?streamid=publish:a")
+		"no read address": func(r *posRig) { // too long once rewritten
+			r.tvVideo("alpha", "medic", "live", "srt://media.example.org:8890?streamid=publish:a:u:"+strings.Repeat("!", 300))
 		},
 		"out of service": func(r *posRig) { r.s.setUnitStatus("alpha", "medic", unitStatusOutOfService, "", "") },
 		"app units off":  func(r *posRig) { r.on("alpha", TakPositions{NoApp: true}) },
@@ -404,13 +403,13 @@ func TestTakConeNoOrphan(t *testing.T) {
 func TestTakConeNotSent(t *testing.T) {
 	for what, set := range map[string]func(r *posRig){
 		"positions off": func(r *posRig) { r.tvVideo("alpha", "medic", "live", tvURL) },
-		"rtmp": func(r *posRig) {
+		"rtmp, failed": func(r *posRig) {
 			r.on("alpha", TakPositions{})
-			r.tvVideo("alpha", "medic", "live", "rtmp://media.example.org/units/medic")
+			r.tvVideo("alpha", "medic", "failed", "rtmp://media.example.org/units/medic")
 		},
-		"srt": func(r *posRig) {
+		"srt, off": func(r *posRig) {
 			r.on("alpha", TakPositions{})
-			r.tvVideo("alpha", "medic", "live", "srt://media.example.org:8890?streamid=publish:units/medic")
+			r.tvVideo("alpha", "medic", "off", "srt://media.example.org:8890?streamid=publish:units/medic")
 		},
 		"starting": func(r *posRig) {
 			r.on("alpha", TakPositions{})

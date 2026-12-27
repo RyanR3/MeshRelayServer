@@ -136,16 +136,46 @@ func TestTakVideoLinkOnPosition(t *testing.T) {
 		v.CE.Address != "media.example.org" {
 		t.Fatalf("camera on again: %s", s[0].raw)
 	}
-	// Starting (not yet publishing): no link; rtmp and srt: none ever.
-	for _, raw := range []string{"rtmp://media.example.org/units/medic?user=cam&pass=x",
-		"srt://media.example.org:8890?streamid=publish:units/medic:cam:x"} {
-		r.tvVideo("alpha", "medic", "live", raw)
-		r.step(5 * time.Second)
-		s, _ = posEvents(t, own.take(t))
-		if len(s) == 1 && tvVideoOf(t, s[0]) != nil {
-			t.Fatalf("%s got a link", raw)
+	// Published over rtmp or srt: the RTSP address it is read back from, on
+	// the default port, then as the agency's profile says.
+	const srtPass = "p%40ss%3A%20x"
+	for _, c := range []struct {
+		raw    string
+		viewer *HandsetViewer
+		url    string
+		port   string
+	}{
+		{"rtmp://media.example.org/units/medic?user=cam&pass=" + srtPass, nil, "rtsp://cam:" + srtPass + "@media.example.org:8554/units/medic", "8554"},
+		{"srt://media.example.org:8890?streamid=publish:units/medic:cam:" + srtPass + "&passphrase=top-secret-phrase",
+			&HandsetViewer{ReadPort: 18554}, "rtsp://cam:" + srtPass + "@media.example.org:18554/units/medic", "18554"},
+		// A viewer address is for the console only.
+		{"srt://media.example.org:8890?streamid=publish:units/medic:cam:" + srtPass + "&passphrase=top-secret-phrase",
+			&HandsetViewer{URL: "https://webrtc.example.org", ReadProtocol: "rtsps"}, "rtsps://cam:" + srtPass + "@media.example.org:8322/units/medic", "8322"},
+	} {
+		r.s.mu.Lock()
+		r.s.agencies["alpha"].HandsetProfile = &HandsetProfile{Viewer: c.viewer}
+		r.s.mu.Unlock()
+		r.tvVideo("alpha", "medic", "live", c.raw)
+		r.step(2 * time.Second)
+		g = own.take(t)
+		s, _ = posEvents(t, g)
+		if len(s) != 1 {
+			t.Fatalf("%s: %d dots", c.url, len(s))
+		}
+		scheme, _, _ := strings.Cut(c.url, ":")
+		if v := tvVideoOf(t, s[0]); v == nil || v.URL != c.url || v.Sensor != s[0].UID || v.CE.Port != c.port || v.CE.Protocol != scheme ||
+			v.CE.Path != "/units/medic" || v.CE.Address != "cam:"+srtPass+"@media.example.org" || v.CE.Reliable != "0" ||
+			!strings.Contains(s[0].raw, `<sensor azimuth="90" fov="44"`) {
+			t.Fatalf("want %s: %s", c.url, s[0].raw)
+		}
+		if strings.Contains(g, "top-secret") || strings.Contains(g, "srt:") || strings.Contains(g, "rtmp:") {
+			t.Fatalf("publish address or passphrase in TAK: %s", g)
 		}
 	}
+	r.s.mu.Lock()
+	r.s.agencies["alpha"].HandsetProfile = nil
+	r.s.mu.Unlock()
+	// Starting (not yet publishing): no link.
 	r.tvVideo("alpha", "medic", "starting", tvURL)
 	r.step(5 * time.Second)
 	if s, _ = posEvents(t, own.take(t)); len(s) == 1 && tvVideoOf(t, s[0]) != nil {
@@ -167,7 +197,7 @@ func TestTakVideoLinkOnPosition(t *testing.T) {
 	if r.s.clients[userKey("alpha", "medic")].handsetURL != "" {
 		t.Fatal("address kept while out of service")
 	}
-	if strings.Contains(logs.String(), tvPassEnc) || strings.Contains(logs.String(), "media.example.org") {
+	if strings.Contains(logs.String(), tvPassEnc) || strings.Contains(logs.String(), srtPass) || strings.Contains(logs.String(), "media.example.org") {
 		t.Fatalf("the address was logged: %s", logs.String())
 	}
 }

@@ -115,8 +115,8 @@ var handsetQualities = map[string]bool{"low": true, "medium": true, "high": true
 type HandsetProfile struct {
 	SD7     *HandsetSD7     `json:"sd7,omitempty"`
 	Bodycam *HandsetBodycam `json:"bodycam,omitempty"`
-	// Viewer: where the dispatch console plays the body cam from
-	// (handset_viewer.go). Server-side only: never in the 0x4A packet.
+	// Viewer: where the dispatch console plays the body cam from and how the
+	// stream is read back (handset_viewer.go). Server-side only: never in the 0x4A packet.
 	Viewer *HandsetViewer `json:"viewer,omitempty"`
 }
 
@@ -716,7 +716,8 @@ func handsetProfileOf(a *Agency) handsetProfileJSON {
 				OnEmergency: b.OnEmergency, Locked: b.Locked}
 		}
 		if v := p.Viewer; v != nil {
-			out.Viewer = &handsetViewerJSON{URL: v.URL}
+			proto, port := v.read()
+			out.Viewer = &handsetViewerJSON{URL: v.URL, ReadProtocol: proto, ReadPort: port}
 		}
 		out.Size = len(handsetWireJSON(p))
 	}
@@ -776,7 +777,9 @@ func (s *Server) handleUpdateHandsetProfile(w http.ResponseWriter, r *http.Reque
 			Locked      bool    `json:"locked"`
 		} `json:"bodycam"`
 		Viewer *struct {
-			URL string `json:"url"`
+			URL          string `json:"url"`
+			ReadProtocol string `json:"read_protocol"` // "" = rtsp
+			ReadPort     int    `json:"read_port"`     // 0 = the protocol's default
 		} `json:"viewer"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
@@ -811,7 +814,7 @@ func (s *Server) handleUpdateHandsetProfile(w http.ResponseWriter, r *http.Reque
 		in.Bodycam = b
 	}
 	if rv := req.Viewer; rv != nil {
-		in.Viewer = &HandsetViewer{URL: rv.URL}
+		in.Viewer = &HandsetViewer{URL: rv.URL, ReadProtocol: rv.ReadProtocol, ReadPort: rv.ReadPort}
 	}
 	p, err := normalizeHandsetProfile(in)
 	if err != nil {
@@ -833,6 +836,7 @@ func (s *Server) handleUpdateHandsetProfile(w http.ResponseWriter, r *http.Reque
 	if !s.saveHandsetProfile(w, agencyID, prevP, prevV) {
 		return
 	}
+	s.takPositionsChanged() // the video link follows the read settings (tak_positions.go)
 	if same {
 		log.Printf("Handset profile for agency %s saved (version %d, unchanged for handsets: nothing sent)", agencyID, result.Version)
 	} else {

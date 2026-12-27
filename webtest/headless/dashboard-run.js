@@ -636,7 +636,10 @@
     const dr = dia.getBoundingClientRect(), pr = $('hs-profile').getBoundingClientRect();
     ok(dr.width > 0 && dr.right <= pr.right + 1, 'handsets: drawing fits the panel: ' + Math.round(dr.width) + ' of ' + Math.round(pr.width));
     ok($('hs-v-url').value === 'https://media.example.org:8889' && !$('hs-vpass') && !$('hs-v-user'), 'handsets: viewer address only, no viewer login');
-    ok(/Leave empty: the server relays RTSP streams to the console\. Set an address only to play by WebRTC from/.test(document.getElementById('page-handsets').textContent), 'handsets: viewer address hint says it is optional');
+    ok(/Leave empty to play through this server\. Set an address only to play by WebRTC from/.test($('page-handsets').textContent), 'handsets: viewer address hint says it is optional');
+    ok(/A stream published over SRT or RTMP is read back on the read port below/.test($('page-handsets').textContent)
+       && $('hs-v-read-proto').value === 'rtsp' && $('hs-v-read-port').value === '8554'
+       && [...$('hs-v-read-proto').options].map(o => o.value).join() === 'rtsp,rtsps', 'handsets: read security and port, defaults');
     const st = (id) => $('hs-state-' + id).value;
     ok(st('top_display') === 'locked' && st('key_front_press') === 'set' && st('sos_key') === 'lockonly' && st('night_mode') === 'off'
        && $('hs-value-night_mode').disabled && !$('hs-value-key_front_press').disabled && $('hs-value-key_front_press').value === 'flashlight',
@@ -669,8 +672,21 @@
        && oeSel.parentElement.textContent.includes('Starts the body cam when the user raises an emergency. It keeps running until they stop it.')
        && oeSel.parentElement.previousElementSibling === auSel.parentElement && !('on_emergency' in hb.bodycam),
        'handsets: start on emergency row after audio, Handset decides leaves it out');
-    ok(hb.viewer && hb.viewer.url === 'https://media.example.org:8889' && Object.keys(hb.viewer).length === 1,
-       'handsets: viewer address sent, nothing else');
+    ok(hb.viewer && hb.viewer.url === 'https://media.example.org:8889' && hb.viewer.read_protocol === 'rtsp' && hb.viewer.read_port === 8554
+       && Object.keys(hb.viewer).length === 3 && !('read_port' in hb.bodycam), 'handsets: viewer address and read settings sent, nothing else');
+    $('hs-v-read-proto').value = 'rtsps'; hsReadProtocolChanged();
+    ok($('hs-v-read-port').value === '8322', 'handsets: RTSPS moves the default read port');
+    $('hs-v-read-port').value = '18554'; $('hs-v-read-proto').value = 'rtsp'; hsReadProtocolChanged();
+    ok($('hs-v-read-port').value === '18554', 'handsets: a read port of its own stays');
+    $('hs-v-read-proto').value = 'rtsps';
+    window.__hsBodies = [];
+    saveHandsetProfile(); await wait(200);
+    hb = JSON.parse(window.__hsBodies[0] || '{}');
+    ok(hb.viewer && hb.viewer.read_protocol === 'rtsps' && hb.viewer.read_port === 18554, 'handsets: read settings saved: ' + JSON.stringify(hb.viewer));
+    const hsKept = hsProfile;   // a profile from before these settings
+    hsProfile = Object.assign({}, hsKept, { viewer: null }); renderHandsetProfile();
+    ok($('hs-v-url').value === '' && $('hs-v-read-proto').value === 'rtsp' && $('hs-v-read-port').value === '8554', 'handsets: a profile without read settings shows the defaults');
+    hsProfile = hsKept; renderHandsetProfile();
     $('hs-bc-protocol').value = 'rtsp'; hsProtocolChanged();
     ok($('hs-bc-port').value === '8554' && $('hs-passphrase-wrap').style.display === 'none', 'handsets: protocol change moves the default port, hides the passphrase');
     window.__hsBodies = [];

@@ -17,17 +17,19 @@ package main
 // and a unit whose position is withheld has no viewable video.
 //
 // A browser cannot play RTSP, RTMP or SRT. The media server re-serves every
-// stream over WebRTC (WHEP) whatever protocol it was published with, so the
-// console plays it from there: the video goes straight from the media server
-// to the browser, never through this server. The WHEP address is the
-// agency's "Viewer address" when its handset profile sets one; else the
-// console tries https://<host of the reported address> (443: a web server
-// publishing the media server's WebRTC, as infra-TAK does) and then
-// https://<host>:8889 (MediaMTX's own port), in that order. The login is the
-// one in the reported address.
+// stream on all its protocols, whichever it was published with, so a stream
+// published over srt or rtmp is read back over RTSP from the same host, path
+// and login (readURL; port and TLS from the agency's handset profile). This
+// server reads that address, or the reported one when it is rtsp/rtsps
+// already, and plays it to the console (bodycam_relay.go). The TAK position
+// of the unit carries the same address as a video link (tak_positions.go).
 //
-// The TAK position of the unit carries the same address as a video link
-// (tak_positions.go), for rtsp and rtsps only.
+// With a "Viewer address" in the agency's handset profile the console plays
+// the stream over WebRTC (WHEP) from there instead: the video then goes
+// straight from the media server to the browser. A stream with no read
+// address (too long once rewritten) falls back to the console trying
+// https://<host of the reported address> and then https://<host>:8889
+// (MediaMTX's own port). The login is the one in the reported address.
 
 import (
 	"encoding/json"
@@ -51,15 +53,43 @@ const (
 	whepDefaultPort = 8889
 )
 
-// HandsetViewer: the media server's WebRTC base URL (https), an override of
-// the address derived from what the handset reports. Server-side only:
-// never in the 0x4A packet.
+// readDefaultPorts: the port a stream is read back on when none is set
+// (MediaMTX's own).
+var readDefaultPorts = map[string]int{"rtsp": 8554, "rtsps": 8322}
+
+// HandsetViewer: how this server and TAK clients get the agency's body cam
+// streams. Server-side only: never in the 0x4A packet.
 type HandsetViewer struct {
+	// URL: the media server's WebRTC base URL (https); "" = the console
+	// plays through this server.
 	URL string `json:"url"`
+	// ReadProtocol and ReadPort: how a stream published over srt or rtmp is
+	// read back: "" = plain rtsp, "rtsps" = with TLS; 0 = its default port.
+	ReadProtocol string `json:"read_protocol,omitempty"`
+	ReadPort     int    `json:"read_port,omitempty"`
 }
 
+// handsetViewerJSON: the dashboard's view, defaults filled in.
 type handsetViewerJSON struct {
-	URL string `json:"url"`
+	URL          string `json:"url"`
+	ReadProtocol string `json:"read_protocol"`
+	ReadPort     int    `json:"read_port"`
+}
+
+// read: the protocol and port streams are read back with. A value a save
+// would refuse (a damaged file) counts as the default.
+func (v *HandsetViewer) read() (string, int) {
+	proto, port := "rtsp", 0
+	if v != nil {
+		if v.ReadProtocol == "rtsps" {
+			proto = "rtsps"
+		}
+		port = v.ReadPort
+	}
+	if port < 1 || port > 65535 {
+		port = readDefaultPorts[proto]
+	}
+	return proto, port
 }
 
 // hostPort joins a host name or IP address and a port (0 = none).
@@ -121,16 +151,38 @@ func parseViewerURL(raw string) (string, string, error) {
 	return origin + path, origin, nil
 }
 
-// normalizeHandsetViewer checks the viewer settings; nil when empty.
+// normalizeHandsetViewer checks the viewer settings; nil when they are all
+// at their defaults.
 func normalizeHandsetViewer(v *HandsetViewer) (*HandsetViewer, error) {
-	if strings.TrimSpace(v.URL) == "" {
+	out := HandsetViewer{}
+	if strings.TrimSpace(v.URL) != "" {
+		u, _, err := parseViewerURL(v.URL)
+		if err != nil {
+			return nil, err
+		}
+		out.URL = u
+	}
+	proto := strings.ToLower(strings.TrimSpace(v.ReadProtocol))
+	if proto == "" {
+		proto = "rtsp"
+	}
+	def, ok := readDefaultPorts[proto]
+	if !ok {
+		return nil, errors.New("read security must be RTSP or RTSPS")
+	}
+	if v.ReadPort < 0 || v.ReadPort > 65535 {
+		return nil, errors.New("read port must be 1-65535")
+	}
+	if proto != "rtsp" {
+		out.ReadProtocol = proto
+	}
+	if v.ReadPort != def {
+		out.ReadPort = v.ReadPort
+	}
+	if out == (HandsetViewer{}) {
 		return nil, nil
 	}
-	u, _, err := parseViewerURL(v.URL)
-	if err != nil {
-		return nil, err
-	}
-	return &HandsetViewer{URL: u}, nil
+	return &out, nil
 }
 
 // --- the reported stream address ------------------------------------------------
@@ -271,6 +323,45 @@ func validReportURL(raw string) string {
 	return raw
 }
 
+// escapeLogin percent-encodes a login part for a URL's userinfo: everything
+// but letters, digits and - . _ ~ (as the handset does).
+func escapeLogin(v string) string {
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-._~", c) >= 0 {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// readURL: the address to read the stream from. An rtsp/rtsps stream is read
+// where it is published. One published over srt or rtmp is read over proto
+// ("rtsp" or "rtsps") on port of the same media server: same path, same
+// login, never the srt passphrase (it protects only the srt link). nil when
+// that is not a valid stream address (too long).
+func (u *streamURL) readURL(proto string, port int) *streamURL {
+	if u.Scheme != "srt" && u.Scheme != "rtmp" {
+		return u
+	}
+	login := ""
+	if u.User != "" || u.Pass != "" {
+		login = escapeLogin(u.User)
+		if u.Pass != "" {
+			login += ":" + escapeLogin(u.Pass)
+		}
+		login += "@"
+	}
+	r, err := parseStreamURL(proto + "://" + login + hostPort(u.Host, port) + "/" + u.Path)
+	if err != nil {
+		return nil
+	}
+	return r
+}
+
 // masked is the address as shown and logged: password and passphrase XX.
 func (u *streamURL) masked() string {
 	hp := hostPort(u.Host, u.Port)
@@ -365,6 +456,21 @@ func (s *Server) bodycamStreamLocked(c *Client) *streamURL {
 	return u
 }
 
+// bodycamReadLocked: the address this server and TAK clients read the unit's
+// stream from (readURL with its agency's settings) while it is viewable; nil
+// otherwise. Caller holds s.mu.
+func (s *Server) bodycamReadLocked(c *Client) *streamURL {
+	u := s.bodycamStreamLocked(c)
+	if u == nil {
+		return nil
+	}
+	var v *HandsetViewer
+	if a := s.agencies[c.AgencyID]; a != nil && a.HandsetProfile != nil {
+		v = a.HandsetProfile.Viewer
+	}
+	return u.readURL(v.read())
+}
+
 // bodycamViewableLocked: the unit's camera state for the console's unit
 // list ("" = nothing to watch). Caller holds s.mu.
 func (s *Server) bodycamViewableLocked(c *Client) string {
@@ -436,12 +542,13 @@ func (s *Server) viewerBasesLocked(agency string, u *streamURL) []viewerBase {
 // GET /api/dispatch/bodycam?agency=<id>&unit=<callsign>
 //
 //	{agency_id, callsign, cam, protocol, mode, stream_url, display_url,
-//	 whep_url, page_url, candidates: [{whep_url, page_url}], user, pass}
+//	 read_protocol, read_url, whep_url, page_url, candidates: [{whep_url, page_url}], user, pass}
 //
-// mode "relay": this server plays it to the console (bodycam_relay.go: an
-// rtsp/rtsps stream and no viewer address); the WebRTC fields and the login
-// are then left out. mode "whep": the console plays it by WebRTC from the
-// media server.
+// protocol: what the handset publishes over. mode "relay": this server plays
+// it to the console (bodycam_relay.go: no viewer address); the WebRTC fields
+// and the login are then left out, and read_protocol and read_url (masked)
+// say how this server reads it. mode "whep": the console plays it by WebRTC
+// from the media server.
 //
 // candidates: the WebRTC addresses to try, in order (viewerBasesLocked);
 // whep_url and page_url are the first.
@@ -479,9 +586,10 @@ func (s *Server) handleDispatchBodycam(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "the unit's body cam is not on")
 		return
 	}
-	if s.bodycamRelayed(c) != nil {
+	if read := s.bodycamRelayed(c); read != nil {
 		out := map[string]interface{}{"agency_id": c.AgencyID, "callsign": c.Username, "cam": c.handsetCam,
-			"protocol": strings.ToUpper(u.Scheme), "mode": "relay", "stream_url": u.Raw, "display_url": u.masked()}
+			"protocol": strings.ToUpper(u.Scheme), "mode": "relay", "stream_url": u.Raw, "display_url": u.masked(),
+			"read_protocol": strings.ToUpper(read.Scheme), "read_url": read.masked()}
 		callsign := c.Username
 		s.mu.RUnlock()
 		log.Printf("Body cam of %q [%s] opened on the console by %q", callsign, agency, session.Username)
@@ -508,7 +616,7 @@ func (s *Server) handleDispatchBodycam(w http.ResponseWriter, r *http.Request) {
 // consoleViewerOrigins: the media server origins a console session may play
 // from, for the /command page's connect-src: the viewer addresses its
 // agencies set, and the derived origins (443 and 8889) of every unit it
-// sees whose body cam is on now. Exact https origins from validated values only, sorted, no
+// sees whose body cam is on now and is not played through this server. Exact https origins from validated values only, sorted, no
 // duplicates. A unit that starts streaming from a new host later needs the
 // console reloaded (the page says so).
 func (s *Server) consoleViewerOrigins(session *WebSession) []string {
@@ -550,7 +658,7 @@ func (s *Server) consoleViewerOrigins(session *WebSession) []string {
 // --- the TAK video link -----------------------------------------------------
 
 // takVideoDetail is the <__video> child of a unit's TAK position while its
-// body cam is on (rtsp and rtsps only), the shape ATAK plays from a marker.
+// body cam is on (raw: the read address, always rtsp or rtsps), the shape ATAK plays from a marker.
 // Every value is XML-escaped. sensor: the uid of the position event.
 func takVideoDetail(raw, callsign, sensor string) string {
 	u, err := parseStreamURL(raw)

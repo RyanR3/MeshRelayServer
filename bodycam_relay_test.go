@@ -472,10 +472,72 @@ func TestBodycamRelayRefusals(t *testing.T) {
 	} else {
 		brStart(t, c)
 	}
-	// RTMP and SRT are not relayed.
+	// The same for a stream published over SRT.
+	b["viewer"] = map[string]interface{}{"url": "https://webrtc.example.org"}
+	hsSave(t, r.s, "tok-a1", b)
 	r.live("alice", "srt://192.0.2.10:8890?streamid=publish:units/alice")
 	if _, code := r.dial(t, "tok-d1", "?unit=alice"); code != http.StatusNotFound {
-		t.Fatalf("srt relayed: %d", code)
+		t.Fatalf("srt with a viewer address: %d", code)
+	}
+}
+
+// A stream published over SRT or RTMP is read back over RTSP from the same
+// host with the same login, on the agency's read port; the login and the SRT
+// passphrase reach neither the log nor the console.
+func TestBodycamRelayReadsBack(t *testing.T) {
+	const passphrase = "relay-passphrase-1"
+	for _, scheme := range []string{"srt", "rtmp"} {
+		r := newBrRig(t, true)
+		_, port, _ := net.SplitHostPort(r.fake.addr)
+		n, _ := strconv.Atoi(port)
+		b := hsFullBody()
+		b["viewer"] = map[string]interface{}{"read_port": n}
+		if code, out := hsSave(t, r.s, "tok-a1", b); code != 200 {
+			t.Fatalf("save: %d %s", code, out)
+		}
+		login := escapeLogin(brPass)
+		raw := "srt://127.0.0.1:8890?streamid=publish:units/x:" + brUser + ":" + login + "&passphrase=" + passphrase
+		if scheme == "rtmp" {
+			raw = "rtmp://127.0.0.1:1935/units/x?user=" + brUser + "&pass=" + login
+		}
+		r.live("alice", raw)
+		c, code := r.dial(t, "tok-d1", "?unit=alice")
+		if code != 101 {
+			t.Fatalf("%s: %d", scheme, code)
+		}
+		brStart(t, c)
+		l := r.logText()
+		if strings.Contains(l, login) || strings.Contains(l, brPass) || strings.Contains(l, passphrase) ||
+			!strings.Contains(l, "rtsp://"+brUser+":XX@"+r.fake.addr+"/units/x") {
+			t.Fatalf("%s log: %s", scheme, l)
+		}
+		// Other read settings while watching: this relay ends.
+		b["viewer"] = map[string]interface{}{"read_port": 1}
+		hsSave(t, r.s, "tok-a1", b)
+		if msg := brError(t, c); msg != bcErrStopped {
+			t.Fatalf("%s: read port changed: %q", scheme, msg)
+		}
+	}
+}
+
+// The read-back address is refused on this host like a reported one.
+func TestBodycamRelayReadBackRefusesLocal(t *testing.T) {
+	r := newBrRig(t, true)
+	bcDialCheck = bcRefuseLocal
+	for _, raw := range []string{"srt://127.0.0.1:8890?streamid=publish:units/x", "rtmp://[::1]:1935/units/x",
+		"srt://169.254.1.2:8890?streamid=publish:units/x"} {
+		r.live("alice", raw)
+		c, code := r.dial(t, "tok-d1", "?unit=alice")
+		if code != 101 {
+			t.Fatalf("%s: %d", raw, code)
+		}
+		if msg := brError(t, c); msg != bcErrReach {
+			t.Fatalf("%s: %q", raw, msg)
+		}
+		r.live("alice", "rtsp://media.example.org/other") // a camera change, not spaced out
+	}
+	if opened, _ := r.fake.counts(); opened != 0 {
+		t.Fatalf("%d sessions reached this host", opened)
 	}
 }
 

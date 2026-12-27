@@ -7242,6 +7242,8 @@ const HS_ACTIONS = [
     ['previous_channel', 'Previous channel'], ['flashlight', 'Flashlight'], ['body_cam', 'Body cam']
 ];
 const HS_PORTS = { rtsp: 8554, rtsps: 8554, rtmp: 1935, srt: 8890 };
+// The port SRT and RTMP streams are read back on (handset_viewer.go).
+const HS_READ_PORTS = { rtsp: 8554, rtsps: 8322 };
 const HS_NET = { wifi: 'Wi-Fi', lte: 'LTE', '5g': '5G', cell: 'Cellular', none: 'None' };
 const HS_CAM = { off: 'Off', starting: 'Starting', live: 'Live', reconnecting: 'Reconnecting', failed: 'Failed' };
 
@@ -7377,6 +7379,7 @@ function renderHandsetProfile() {
     const b = p.bodycam || { enabled: false, protocol: 'rtsp', port: 8554, path: '{callsign}', quality: 'low', keep_copy: true, locked: true };
     const proto = b.protocol || 'rtsp';
     const v = p.viewer || {};
+    const readProto = v.read_protocol === 'rtsps' ? 'rtsps' : 'rtsp';
     const secret = (key, set, label) => {
         const cleared = hsSecretAction[key] === 'clear';
         const shownSet = set && !cleared;
@@ -7466,13 +7469,27 @@ function renderHandsetProfile() {
             <label class="hs-check"><input type="checkbox" id="hs-bc-keep" ${b.keep_copy ? 'checked' : ''}> Keep a copy of the video on the handset</label>
             <label class="hs-check"><input type="checkbox" id="hs-bc-locked" ${b.locked ? 'checked' : ''}> Lock the body cam setup on the handset</label>
             <h4 style="margin: 16px 0 4px;">Viewing in the Command console</h4>
-            <div class="list-hint">Leave empty: the server relays RTSP streams to the console. Set an address only to play by WebRTC from
-                your media server. (RTMP and SRT streams are always played by WebRTC: without an address the console tries the stream
-                host on 443, then 8889.) It stays on this server; handsets never get it.</div>
+            <div class="list-hint">The server reads each stream from your media server over RTSP and relays it to the console; TAK clients get
+                the same RTSP address. A stream published over SRT or RTMP is read back on the read port below, with the same path and login.
+                These settings stay on this server; handsets never get them.</div>
             <div class="hs-fields">
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-v-read-proto">Read security (SRT and RTMP streams)</label>
+                    <select class="chn-input" id="hs-v-read-proto" onchange="hsReadProtocolChanged()">
+                        <option value="rtsp"${readProto === 'rtsp' ? ' selected' : ''}>RTSP (not encrypted)</option>
+                        <option value="rtsps"${readProto === 'rtsps' ? ' selected' : ''}>RTSPS (TLS)</option>
+                    </select>
+                    <div class="list-hint">RTSPS needs a valid certificate on the media server.</div>
+                </div>
+                <div class="settings-field hs-field">
+                    <label class="modal-field-label" for="hs-v-read-port">Read port (RTSP)</label>
+                    <input type="number" class="chn-input" id="hs-v-read-port" min="1" max="65535" value="${escapeHtml(String(v.read_port || HS_READ_PORTS[readProto]))}" data-default="${HS_READ_PORTS[readProto]}">
+                    <div class="list-hint">Default 8554, or 8322 for RTSPS.</div>
+                </div>
                 <div class="settings-field hs-field hs-wide">
                     <label class="modal-field-label" for="hs-v-url">Viewer address (WebRTC, https)</label>
                     <input type="text" class="chn-input" id="hs-v-url" maxlength="200" placeholder="Optional: https://webrtc.example.org" value="${escapeHtml(v.url || '')}">
+                    <div class="list-hint">Leave empty to play through this server. Set an address only to play by WebRTC from your media server.</div>
                 </div>
             </div>
         </div>
@@ -7514,6 +7531,13 @@ function hsProtocolChanged() {
     if (!port.value || port.value === port.dataset.default) port.value = HS_PORTS[proto];
     port.dataset.default = HS_PORTS[proto];
     document.getElementById('hs-passphrase-wrap').style.display = proto === 'srt' ? '' : 'none';
+}
+
+function hsReadProtocolChanged() {
+    const proto = document.getElementById('hs-v-read-proto').value;
+    const port = document.getElementById('hs-v-read-port');
+    if (!port.value || port.value === port.dataset.default) port.value = HS_READ_PORTS[proto];
+    port.dataset.default = HS_READ_PORTS[proto];
 }
 
 function hsClearSecret(key) {
@@ -7558,7 +7582,11 @@ function saveHandsetProfile() {
     const oe = document.getElementById('hs-bc-emergency').value;
     if (oe === 'on') bodycam.on_emergency = true;
     else if (oe === 'off') bodycam.on_emergency = false;
-    const viewer = { url: document.getElementById('hs-v-url').value.trim() };
+    const viewer = {
+        url: document.getElementById('hs-v-url').value.trim(),
+        read_protocol: document.getElementById('hs-v-read-proto').value,
+        read_port: parseInt(document.getElementById('hs-v-read-port').value, 10) || 0
+    };
     // Write-only secrets: typed = new value, removed = "", untouched = left out (kept).
     ['pass', 'passphrase'].forEach(key => {
         const typed = document.getElementById('hs-' + key).value;

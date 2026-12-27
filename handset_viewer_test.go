@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -166,6 +167,127 @@ func TestHandsetViewerSettings(t *testing.T) {
 	}
 }
 
+// The address a stream is read from: rtsp/rtsps as reported; srt and rtmp in
+// RTSP form on the same host, path and login, never the passphrase.
+func TestStreamReadURL(t *testing.T) {
+	const enc = "p%40s%3As%26%2F%20%25x" // p@s:s&/ %x
+	for _, c := range []struct {
+		raw, proto string
+		port       int
+		want       string // "" = none
+		masked     string
+	}{
+		{"rtsp://cam:a'b@media.example.org/a?tcp", "rtsps", 9000, "rtsp://cam:a'b@media.example.org/a?tcp", "rtsp://cam:XX@media.example.org/a?tcp"},
+		{"rtsps://media.example.org:8322/a", "rtsp", 8554, "rtsps://media.example.org:8322/a", "rtsps://media.example.org:8322/a"},
+		{"srt://media.example.org:8890?streamid=publish:units/alice", "rtsp", 8554,
+			"rtsp://media.example.org:8554/units/alice", "rtsp://media.example.org:8554/units/alice"},
+		{"srt://media.example.org?streamid=publish:a:cam:" + enc + "&passphrase=top-secret-phrase", "rtsp", 8554,
+			"rtsp://cam:" + enc + "@media.example.org:8554/a", "rtsp://cam:XX@media.example.org:8554/a"},
+		{"srt://media.example.org:8890?passphrase=top-secret-phrase&streamid=publish:a:cam:", "rtsps", 8322,
+			"rtsps://cam@media.example.org:8322/a", "rtsps://cam@media.example.org:8322/a"},
+		{"srt://[2001:db8::7]:9999?streamid=publish:a.b_c~d/E-1/f:u:p", "rtsp", 18554,
+			"rtsp://u:p@[2001:db8::7]:18554/a.b_c~d/E-1/f", "rtsp://u:XX@[2001:db8::7]:18554/a.b_c~d/E-1/f"},
+		{"rtmp://192.0.2.10:1935/live/e5?user=cam&pass=" + enc, "rtsp", 8554,
+			"rtsp://cam:" + enc + "@192.0.2.10:8554/live/e5", "rtsp://cam:XX@192.0.2.10:8554/live/e5"},
+		{"rtmp://MEDIA.example.org/live/e5", "rtsps", 8322, "rtsps://media.example.org:8322/live/e5", "rtsps://media.example.org:8322/live/e5"},
+		{"rtmp://media.example.org/a?user=cam&pass=" + strings.Repeat("!", 300), "rtsp", 8554, "", ""}, // too long rewritten
+	} {
+		u, err := parseStreamURL(c.raw)
+		if err != nil {
+			t.Fatalf("%q: %v", c.raw, err)
+		}
+		r := u.readURL(c.proto, c.port)
+		if c.want == "" {
+			if r != nil {
+				t.Fatalf("%q: %q", c.raw, r.Raw)
+			}
+			continue
+		}
+		if r == nil || r.Raw != c.want || r.masked() != c.masked || r.User != u.User || r.Pass != u.Pass || r.Path != u.Path {
+			t.Fatalf("%q: %+v, want %q", c.raw, r, c.want)
+		}
+		if strings.Contains(r.Raw, "top-secret") || r.Passphrase != "" {
+			t.Fatalf("passphrase in the read address: %q", r.Raw)
+		}
+	}
+}
+
+// The read settings: defaults, stored only when they differ from them, never
+// sent to handsets, and used for streams published over srt and rtmp only.
+func TestHandsetReadSettings(t *testing.T) {
+	s, sink, addrs := hsServer(t)
+	hsSendReport(s, sink, addrs["alice"], hsReport(0))
+	b := hsFullBody()
+	if code, out := hsSave(t, s, "tok-a1", b); code != 200 {
+		t.Fatalf("save: %d %s", code, out)
+	}
+	sink.reset()
+	read := func(raw string) string {
+		t.Helper()
+		live := hsReport(1)
+		live.Cam, live.URL = "live", raw
+		hsSendReport(s, sink, addrs["alice"], live)
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.bodycamReadLocked(s.clients[userKey("a1", "alice")]).Raw
+	}
+	const srt = "srt://media.example.org:8890?streamid=publish:a"
+	for _, c := range []struct {
+		viewer map[string]interface{}
+		stored *HandsetViewer
+		shown  *handsetViewerJSON
+		read   string
+	}{
+		{nil, nil, nil, "rtsp://media.example.org:8554/a"},
+		{map[string]interface{}{"url": "", "read_protocol": "rtsp", "read_port": 8554}, nil, nil, "rtsp://media.example.org:8554/a"},
+		{map[string]interface{}{"read_protocol": " RTSPS "}, &HandsetViewer{ReadProtocol: "rtsps"},
+			&handsetViewerJSON{ReadProtocol: "rtsps", ReadPort: 8322}, "rtsps://media.example.org:8322/a"},
+		{map[string]interface{}{"read_protocol": "rtsps", "read_port": 8554}, &HandsetViewer{ReadProtocol: "rtsps", ReadPort: 8554},
+			&handsetViewerJSON{ReadProtocol: "rtsps", ReadPort: 8554}, "rtsps://media.example.org:8554/a"},
+		{map[string]interface{}{"read_port": 18554}, &HandsetViewer{ReadPort: 18554},
+			&handsetViewerJSON{ReadProtocol: "rtsp", ReadPort: 18554}, "rtsp://media.example.org:18554/a"},
+		// A viewer address from before these settings.
+		{map[string]interface{}{"url": "https://webrtc.example.org"}, &HandsetViewer{URL: "https://webrtc.example.org"},
+			&handsetViewerJSON{URL: "https://webrtc.example.org", ReadProtocol: "rtsp", ReadPort: 8554}, "rtsp://media.example.org:8554/a"},
+	} {
+		delete(b, "viewer")
+		if c.viewer != nil {
+			b["viewer"] = c.viewer
+		}
+		if code, out := hsSave(t, s, "tok-a1", b); code != 200 {
+			t.Fatalf("%v: %d %s", c.viewer, code, out)
+		}
+		if got := s.agencies["a1"].HandsetProfile.Viewer; !reflect.DeepEqual(got, c.stored) {
+			t.Fatalf("%v stored as %+v", c.viewer, got)
+		}
+		if got := hsProfiles(t, s, "tok-a1", "")[0].Viewer; !reflect.DeepEqual(got, c.shown) {
+			t.Fatalf("%v shown as %+v", c.viewer, got)
+		}
+		if got := read(srt); got != c.read {
+			t.Fatalf("%v: read %q, want %q", c.viewer, got, c.read)
+		}
+		if got := read("rtsp://media.example.org:7000/a"); got != "rtsp://media.example.org:7000/a" {
+			t.Fatalf("%v: an rtsp stream read from %q", c.viewer, got)
+		}
+	}
+	if s.agencies["a1"].HandsetProfileVersion != 1 || len(hsProfilePackets(t, sink, addrs["alice"])) != 0 {
+		t.Fatal("a read setting raised the version or was sent")
+	}
+	if js := handsetWireJSON(&HandsetProfile{Viewer: &HandsetViewer{ReadProtocol: "rtsps", ReadPort: 18554}}); string(js) != `{"v":1}` {
+		t.Fatalf("read settings in the handset packet: %s", js)
+	}
+	for _, v := range []map[string]interface{}{{"read_port": -1}, {"read_port": 65536}, {"read_protocol": "srt"}, {"read_protocol": "http"}} {
+		b["viewer"] = v
+		if code, _ := hsSave(t, s, "tok-a1", b); code != http.StatusBadRequest {
+			t.Fatalf("accepted %v", v)
+		}
+	}
+	// Values no save would store (a damaged file) count as the defaults.
+	if proto, port := (&HandsetViewer{ReadProtocol: "x://", ReadPort: 70000}).read(); proto != "rtsp" || port != 8554 {
+		t.Fatalf("damaged: %s %d", proto, port)
+	}
+}
+
 // hsBodycamGet: the endpoint's answer; candidates flattened to
 // out["candidates"] = "whep1 whep2 ...".
 func hsBodycamGet(t *testing.T, s *Server, token, query string) (int, map[string]string, []byte) {
@@ -217,22 +339,42 @@ func TestDispatchBodycam(t *testing.T) {
 		out["protocol"] != "RTSP" || out["cam"] != "live" || out["callsign"] != "alice" {
 		t.Fatalf("relay: %d %s", code, raw)
 	}
-	// RTMP (the relay cannot read it), no profile: the default WebRTC
-	// addresses, 443 then 8889.
+	if out["read_protocol"] != "RTSP" || out["read_url"] != out["display_url"] {
+		t.Fatalf("read address: %s", raw)
+	}
+	// RTMP and SRT: relayed too, read back over RTSP on the default port.
+	const readShown = "rtsp://cam:XX@media.example.org:8554/units/alice"
+	srtURL := "srt://media.example.org:8890?streamid=publish:units/alice:cam:" + hvPassEnc + "&passphrase=viewer-phrase-1"
+	live.URL = srtURL
+	hsSendReport(s, sink, addrs["alice"], live)
+	code, out, raw = hsBodycamGet(t, s, "tok-d1", "?agency=a1&unit=alice")
+	if code != 200 || out["mode"] != "relay" || out["protocol"] != "SRT" || out["read_protocol"] != "RTSP" || out["read_url"] != readShown ||
+		out["display_url"] != "srt://media.example.org:8890?streamid=publish:units/alice:cam:XX&passphrase=XX" ||
+		out["stream_url"] != srtURL || out["whep_url"] != "" || out["user"] != "" || out["pass"] != "" {
+		t.Fatalf("srt: %d %s", code, raw)
+	}
 	rtmpURL := "rtmp://media.example.org:1935/units/alice?user=cam&pass=" + hvPassEnc
 	live.URL = rtmpURL
 	hsSendReport(s, sink, addrs["alice"], live)
 	code, out, raw = hsBodycamGet(t, s, "tok-d1", "?agency=a1&unit=alice")
+	if code != 200 || out["mode"] != "relay" || out["protocol"] != "RTMP" || out["read_protocol"] != "RTSP" || out["read_url"] != readShown ||
+		out["display_url"] != "rtmp://media.example.org:1935/units/alice?user=cam&pass=XX" || out["stream_url"] != rtmpURL || out["pass"] != "" {
+		t.Fatalf("rtmp: %d %s", code, raw)
+	}
+	// No read address (too long once rewritten): the default WebRTC
+	// addresses, 443 then 8889.
+	long := strings.Repeat("!", 300)
+	live.URL = "rtmp://media.example.org:1935/units/alice?user=cam&pass=" + long
+	hsSendReport(s, sink, addrs["alice"], live)
+	code, out, raw = hsBodycamGet(t, s, "tok-d1", "?agency=a1&unit=alice")
 	if code != 200 || out["mode"] != "whep" || out["whep_url"] != "https://media.example.org/units/alice/whep" ||
 		out["candidates"] != "https://media.example.org/units/alice/whep https://media.example.org:8889/units/alice/whep" ||
-		out["page_url"] != "https://media.example.org/units/alice/" || out["user"] != "cam" || out["pass"] != hvPass ||
-		out["stream_url"] != rtmpURL || out["protocol"] != "RTMP" {
+		out["page_url"] != "https://media.example.org/units/alice/" || out["user"] != "cam" || out["pass"] != long ||
+		out["read_url"] != "" || out["protocol"] != "RTMP" {
 		t.Fatalf("whep: %d %s", code, raw)
 	}
-	live.URL = hvURL
-	hsSendReport(s, sink, addrs["alice"], live)
 	// The Basic header the console builds from it decodes back to the login.
-	if dec, _ := base64.StdEncoding.DecodeString(base64.StdEncoding.EncodeToString([]byte(out["user"] + ":" + out["pass"]))); string(dec) != "cam:"+hvPass {
+	if dec, _ := base64.StdEncoding.DecodeString(base64.StdEncoding.EncodeToString([]byte(out["user"] + ":" + out["pass"]))); string(dec) != "cam:"+long {
 		t.Fatal("basic login")
 	}
 	// An agency viewer address overrides the base.
@@ -241,6 +383,14 @@ func TestDispatchBodycam(t *testing.T) {
 	if code, o := hsSave(t, s, "tok-a1", b); code != 200 {
 		t.Fatalf("save: %d %s", code, o)
 	}
+	live.URL = srtURL
+	hsSendReport(s, sink, addrs["alice"], live)
+	if _, out, _ := hsBodycamGet(t, s, "tok-d1", "?unit=alice"); out["mode"] != "whep" || out["protocol"] != "SRT" || out["read_url"] != "" ||
+		out["whep_url"] != "https://webrtc.example.org/live/units/alice/whep" {
+		t.Fatalf("srt with a viewer address: %v", out)
+	}
+	live.URL = hvURL
+	hsSendReport(s, sink, addrs["alice"], live)
 	if _, out, _ := hsBodycamGet(t, s, "tok-d1", "?unit=alice"); out["mode"] != "whep" || out["whep_url"] != "https://webrtc.example.org/live/units/alice/whep" ||
 		out["candidates"] != out["whep_url"] || out["pass"] != hvPass {
 		t.Fatalf("viewer override: %v", out["whep_url"])
@@ -377,7 +527,9 @@ func TestConsoleCSPViewerOrigins(t *testing.T) {
 	}
 	live := hsReport(0)
 	live.Cam = "live"
-	live.URL = "srt://192.0.2.10:8890?streamid=publish:units/alice"
+	// Without a read address (too long once rewritten): the console tries the
+	// stream host itself. (Any other stream is played through this server.)
+	live.URL = "srt://192.0.2.10:8890?streamid=publish:units/alice:cam:" + strings.Repeat("!", 300)
 	hsSendReport(s, sink, addrs["alice"], live)
 	live.URL = "rtsp://cam.example.org/units/carol" // a2 has a viewer address: not derived
 	hsSendReport(s, sink, addrs["carol"], live)
@@ -413,6 +565,11 @@ func TestConsoleCSPViewerOrigins(t *testing.T) {
 	}
 	if strings.Contains(csp("tok-root"), "*") {
 		t.Fatal("wildcard in the policy")
+	}
+	live.URL = "srt://192.0.2.10:8890?streamid=publish:units/alice"
+	hsSendReport(s, sink, addrs["alice"], live)
+	if c := connect(csp("tok-d1")); c != "connect-src 'self' ws: wss:" {
+		t.Fatalf("a relayed srt stream: %q", c)
 	}
 	// Camera off: its origin goes at the next load.
 	live.Cam = "off"

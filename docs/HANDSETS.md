@@ -79,7 +79,9 @@ ignores an action its key does not offer and keeps its own.
 | Audio | the handset microphone in the stream: Handset decides (left out of the profile; the handset's own setting), On or Off. Check your agency's recording policy. |
 | Start on emergency | the body cam starts when the user raises an emergency and keeps running until they stop it: Handset decides (left out of the profile; the handset's own setting, on by default), On or Off |
 | Lock | the user cannot change the body cam setup (the watermark, audio and start on emergency included) |
-| Viewer address | optional (leave empty to try the stream host on 443, then 8889); see **Viewing a body cam in the console**. Stays on the server: never sent to handsets. |
+| Read security | how a stream published over **SRT or RTMP** is read back from the media server: RTSP (not encrypted, the default) or RTSPS (TLS; the media server needs a valid certificate). Stays on the server. |
+| Read port (RTSP) | the media server's RTSP port for that: 8554 by default, 8322 for RTSPS. Stays on the server. |
+| Viewer address | optional: play by WebRTC from this address instead of through this server; see **Viewing a body cam in the console**. Stays on the server: never sent to handsets. |
 
 **Save** stores the profile and sends it at once to the agency's handsets
 that are online. **Remove profile** (after a confirmation) tells every
@@ -89,10 +91,11 @@ they are.
 
 The whole profile must fit one network packet: at most 1100 bytes of JSON.
 A save that is larger is refused, naming the longest body cam fields to
-shorten. The viewer address is not part of the packet and does not count.
+shorten. The viewer address and the read settings are not part of the packet
+and do not count.
 
 A save that changes nothing a handset gets (for example only the viewer
-address) keeps the profile version and sends nothing.
+address or the read port) keeps the profile version and sends nothing.
 
 ## Who may do what
 
@@ -266,7 +269,8 @@ same words twice. When the console does not play that audio (not heard
 here, sound off or at zero volume), the viewer's sound is left alone. It opens a small panel in the lower right corner: the callsign, the
 state (Connecting, Live, Stream ended, Could not connect and why),
 "Publishing over RTSP, shown here through this server" (or "Publishing over
-SRT, shown here over WebRTC"; see below), the address
+SRT, read over RTSP and shown here through this server", or "..., shown here
+over WebRTC"; see below), the address the handset publishes to
 with the password as XX and a **Copy address** button (which copies it with
 its login), **Open in new tab** (WebRTC only: the media server's own page for
 the stream, no login in the link) and **Close**. Sound starts muted; **Unmute** appears
@@ -276,23 +280,41 @@ reloaded. One unit at a time.
 How it plays: browsers cannot play RTSP, RTMP or SRT, so the console uses
 one of two ways, chosen by the server (`mode` in the API below):
 
-1. **Relayed by this server** (`relay`): an RTSP or RTSPS stream, when the
-   agency sets no **Viewer address**. Nothing to set up and nothing to change
+1. **Relayed by this server** (`relay`): every stream, when the agency sets
+   no **Viewer address** (one published over SRT or RTMP is read back over
+   RTSP, below). Nothing to set up and nothing to change
    on the media server: this server reads the stream like any RTSP player
-   (over TCP, with the login the handset reported; RTSPS certificates are
+   (over TCP, with the login the handset reported, which must be allowed to
+   read as well as publish; RTSPS certificates are
    checked as usual), repackages its H.264 video (and AAC sound, when the
    stream has it) into fragmented MP4 without re-encoding it, and sends it to the console over a WebSocket on this
    server's own address, where the browser plays it (Media Source
    Extensions; ManagedMediaSource on iPhone). The stream login never reaches
    the browser.
 2. **WebRTC from the media server** (`whep`): when the agency sets a
-   **Viewer address**, and always for RTMP and SRT streams (which the relay
-   cannot read). Details below.
+   **Viewer address**. Details below.
+
+**Streams published over SRT or RTMP**: MediaMTX serves every stream on all
+its protocols, whichever it was published with. So this server reads such a
+stream over RTSP from the same media server: the same host and path, the same
+login (from the SRT stream id, or RTMP's `user` and `pass`), on the profile's
+**Read port**, with or without TLS (**Read security**). For example
+`srt://media.example.org:8890?streamid=publish:unit12:cam:...&passphrase=...`
+is read from `rtsp://cam:...@media.example.org:8554/unit12`. The SRT
+passphrase is never part of it. TAK clients get the same address (**The body
+cam on TAK maps**). An RTSP or RTSPS stream is read from the address the
+handset reports, whatever these settings say.
+
+The SRT passphrase encrypts only the link from the handset to the media
+server. With Read security at RTSP, the video and login travel unencrypted
+from the media server to this server and to TAK clients, as they do for an
+RTSP stream; use RTSPS or a private network or VPN where that matters.
 
 The relay:
 
 - **The MeshRelay server needs to reach the media server's RTSP port**
-  (the one in the reported address, 8554 by default), the same as any RTSP
+  (the one in an RTSP address, the profile's **Read port** for SRT and RTMP;
+  8554 by default), the same as any RTSP
   player. The video then passes through the MeshRelay server: one stream in
   from the media server per unit being watched, one stream out per console
   watching it (about the body cam's bitrate each, 1-2 Mbit/s at 720p).
@@ -316,7 +338,7 @@ The relay:
   (`audio=0` below) and gets the stream exactly as if it had no sound. If the stream's video settings change mid-stream (another
   resolution), the console reconnects.
 - The only address the server ever reads is the one the unit's handset
-  reported. It refuses addresses on its own host (loopback, link-local,
+  reported, or its RTSP form on the same host. It refuses addresses on its own host (loopback, link-local,
   unspecified, multicast), checked on the address actually connected to;
   private network addresses are allowed (media servers often sit on one).
 - `GET /api/dispatch/bodycam/stream?agency=<id>&unit=<callsign>[&audio=0]` (a
@@ -340,7 +362,9 @@ WebRTC from the media server:
 - MediaMTX re-serves every stream over WebRTC; the media server must offer
   WebRTC over **https** and accept requests from the console's address
   (MediaMTX: its WebRTC allow-origin setting).
-- **Viewer address is optional** (RTMP and SRT). Without one, the console tries, in order:
+- Used when a **Viewer address** is set. (Without one a stream is relayed;
+  only when its RTSP form would be longer than 400 characters does the
+  console try, in order, the two addresses below.)
   1. `https://<host of the reported address>/<path>/whep` (443: a web server
      in front of the media server publishing its WebRTC, as infra-TAK does);
   2. `https://<host of the reported address>:8889/<path>/whep` (MediaMTX's
@@ -390,21 +414,33 @@ An RTSP stream relayed by this server:
 ```json
 {"agency_id":"fire","callsign":"unit12","cam":"live","protocol":"RTSP","mode":"relay",
  "stream_url":"rtsp://cam:example%20pass@media.example.org:8554/unit12",
- "display_url":"rtsp://cam:XX@media.example.org:8554/unit12"}
+ "display_url":"rtsp://cam:XX@media.example.org:8554/unit12",
+ "read_protocol":"RTSP","read_url":"rtsp://cam:XX@media.example.org:8554/unit12"}
 ```
 
-An SRT stream played by WebRTC (no viewer address set):
+An SRT stream relayed by this server:
+
+```json
+{"agency_id":"fire","callsign":"unit12","cam":"live","protocol":"SRT","mode":"relay",
+ "stream_url":"srt://media.example.org:8890?streamid=publish:unit12:cam:example%20pass&passphrase=example-phrase",
+ "display_url":"srt://media.example.org:8890?streamid=publish:unit12:cam:XX&passphrase=XX",
+ "read_protocol":"RTSP","read_url":"rtsp://cam:XX@media.example.org:8554/unit12"}
+```
+
+`protocol` is what the handset publishes over. In relay mode `read_protocol`
+and `read_url` (password as XX) say how this server reads the stream.
+
+A stream played by WebRTC (the agency's viewer address is
+`https://webrtc.example.org`):
 
 ```json
 {"agency_id":"fire","callsign":"unit12","cam":"live","protocol":"SRT","mode":"whep",
  "stream_url":"srt://media.example.org:8890?streamid=publish:unit12:cam:example%20pass",
  "display_url":"srt://media.example.org:8890?streamid=publish:unit12:cam:XX",
- "whep_url":"https://media.example.org/unit12/whep",
- "page_url":"https://media.example.org/unit12/",
- "candidates":[{"whep_url":"https://media.example.org/unit12/whep",
-                "page_url":"https://media.example.org/unit12/"},
-               {"whep_url":"https://media.example.org:8889/unit12/whep",
-                "page_url":"https://media.example.org:8889/unit12/"}],
+ "whep_url":"https://webrtc.example.org/unit12/whep",
+ "page_url":"https://webrtc.example.org/unit12/",
+ "candidates":[{"whep_url":"https://webrtc.example.org/unit12/whep",
+                "page_url":"https://webrtc.example.org/unit12/"}],
  "user":"cam","pass":"example pass"}
 ```
 
@@ -425,7 +461,7 @@ with a valid `url`, and its position is not withheld.
 ## The body cam on TAK maps
 
 When the agency sends MeshRelay positions to TAK (docs/TAK_POSITIONS.md), a
-unit whose body cam is live (or reconnecting) over **RTSP or RTSPS** gets a
+unit whose body cam is live (or reconnecting) gets a
 video link on its TAK dot, the form ATAK plays from a marker:
 
 ```xml
@@ -436,15 +472,18 @@ video link on its TAK dot, the form ATAK plays from a marker:
   ignoreEmbeddedKLV="false"/></__video>
 ```
 
-- `url` is the address exactly as reported, and `address` keeps the login
+- `url` is always RTSP or RTSPS: the address exactly as reported, or, for a
+  stream published over SRT or RTMP, the address it is read back from
+  (**Viewing a body cam in the console**), without the SRT passphrase. The
+  TAK clients must be able to reach that port.
+- `address` keeps the login
   still percent-encoded. `port` is 8554 when the address has none;
   `rtspReliable` is 1 when the address's query is exactly `tcp`. Every value
   is XML-escaped.
 - **This hands the stream login to every TAK client that sees the dot.**
   Anyone who sees the position can watch the video, the same rule as the
   console.
-- RTMP and SRT streams get no link (ATAK's marker video does not play them
-  this way).
+- A **Viewer address** changes nothing here: it is for the console only.
 - It goes only where the position already goes, under the same rules: not
   when positions are off for the agency or for app users, not while Out of
   service, not when the unit's own TAK client already shows it. The dot is
@@ -473,19 +512,24 @@ usual cross-site checks for changes).
   "bodycam":{"enabled":true,"protocol":"srt","host":"media.example.org","port":8890,
              "path":"{callsign}","user":"cam","pass_set":true,"passphrase_set":true,
              "quality":"medium","keep_copy":true,"watermark":null,"audio":null,"on_emergency":null,"locked":true},
+  "viewer":{"url":"","read_protocol":"rtsps","read_port":8322},
   "size":412,"max_size":1100}]
 ```
 
 `version` is what handsets should have applied (0 when there is no profile).
+`viewer` is null when all its settings are at their defaults (no address,
+`rtsp`, 8554); left out of a save, or a field left out of it, means the
+default. It is stored with the profile and never sent to handsets.
 
 `PUT /api/my-agency/handset-profile` with `{"agency_id": (super admin only),
 "sd7": {"values": {...}, "locked": [...]}, "bodycam": {... "pass": ...,
-"passphrase": ..., "watermark": true|false, "audio": true|false, "on_emergency": true|false (each left out = the handset decides)}}`
+"passphrase": ..., "watermark": true|false, "audio": true|false, "on_emergency": true|false (each left out = the handset decides)},
+"viewer": {"url": ..., "read_protocol": "rtsp"|"rtsps", "read_port": ...}}`
 saves and sends the profile; the answer is the agency's
 entry as above. Refused (400) with a message: an unknown setting id, a value
 of the wrong type (a `watermark`, `audio` or `on_emergency` that is not true or false included), a key action that is not in the list above (the handset's
-hidden `handset_*` actions included), an unknown protocol or quality, a port
-outside 1-65535, a server address that is not a host name or IP address, a
+hidden `handset_*` actions included), an unknown protocol, read protocol or quality, a port
+or read port outside 1-65535, a server address that is not a host name or IP address, a
 stream path or username with other characters, a password or passphrase that
 breaks its rules, and a profile over 1100 bytes.
 
