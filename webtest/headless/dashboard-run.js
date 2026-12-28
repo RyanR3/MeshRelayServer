@@ -979,6 +979,10 @@
     const anaRow = rowOf('ana');
     ok(anaRow && anaRow.querySelector('.sso-badge').textContent === 'Dispatch for p<b>x</b> (single sign-on)' && !anaRow.querySelector('.sso-badge b'),
        'single sign-on agency escaped');
+    const quinnRow = rowOf('quinn');
+    ok(quinnRow && quinnRow.querySelector('.sso-badge').textContent === 'Agency admin of police (TAK Portal)' && /agency admin of this agency in TAK Portal/.test(quinnRow.querySelector('.sso-badge').title)
+       && /Also agency admin in TAK Portal of: ems, <b>sar<\/b>/.test(quinnRow.querySelector('.sso-role-others').textContent) && !quinnRow.querySelector('.sso-role-others b')
+       && !anaRow.querySelector('.sso-role-others'), 'role from TAK Portal labelled, the agencies not used named and escaped');
     const swBtn = (r) => r && [...r.querySelectorAll('button')].find(b => b.textContent === 'Switch to single sign-on');
     ok(!swBtn(rowOf('zoe')) && !swBtn(jdoeRow) && !rowOf('zoe').querySelector('.sso-badge'), 'Switch to single sign-on and the marker only where the server says');
     const olgaRow = rowOf('olga');
@@ -1222,6 +1226,22 @@
     [...document.querySelectorAll('#dsync-settings-panel button')].find(b => b.textContent === 'Save settings').click(); await wait(300);
     ok(window.__dsyncSettings.length === 1 && window.__dsyncSettings[0].phone_callsigns === 'login',
        'directory sync: Phone callsigns sent with the settings: ' + JSON.stringify(window.__dsyncSettings[0]));
+    // TAK Portal agency admins (tak_portal_admins.go): off as the server has
+    // it, asked about when ticked, sent with the settings.
+    ok(window.__dsyncSettings[0].takportal_agency_admins === false && !$('dsync-portal-admins').checked, 'TAK Portal agency admins: off is shown and sent as off');
+    ok(/TAK Portal then decides who administers each synced agency/.test($('dsync-settings-panel').textContent), 'TAK Portal agency admins: explained');
+    ok(/Linked, 2 agency admins in TAK Portal/.test($('dsync-agencies-panel').textContent), 'agency row counts its TAK Portal agency admins');
+    const paConfirm = window.confirm; let paAsked = '';
+    window.confirm = (m) => { paAsked = String(m); return false; };
+    $('dsync-portal-admins').click();
+    ok(/Let TAK Portal decide/.test(paAsked) && !$('dsync-portal-admins').checked, 'TAK Portal agency admins: asks first, Cancel leaves it off');
+    window.confirm = () => true;
+    $('dsync-portal-admins').click();
+    window.__dsyncExtra = { takportal_agency_admins: true };
+    [...document.querySelectorAll('#dsync-settings-panel button')].find(b => b.textContent === 'Save settings').click(); await wait(300);
+    ok(window.__dsyncSettings.length === 2 && window.__dsyncSettings[1].takportal_agency_admins === true && $('dsync-portal-admins').checked
+       && /have not been read yet/.test(($('dsync-portal-admins-note') || {}).textContent || ''), 'TAK Portal agency admins: sent as on, shown as on');
+    window.confirm = paConfirm;
 
     // Setup invites (setup_invites.go): the pending row with Cancel, and the
     // Invite window (expiry choices within the server's maximum, the code

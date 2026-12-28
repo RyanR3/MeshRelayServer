@@ -65,6 +65,7 @@ func main() {
 		// A single sign-on super admin and the one phone account of the
 		// same name are one person (sso_switch.go).
 		server.linkSSOSuperAdmins()
+		server.endLostPortalRoles("checked at start") // tak_portal_admins.go
 	}
 
 	// Start PTT UDP server

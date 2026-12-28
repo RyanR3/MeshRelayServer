@@ -9,7 +9,8 @@ Code: `directory_sync.go` (reader, plan, apply, loop),
 `directory_sync_api.go` (dashboard API, Users page guards),
 `web/directory_sync.js` (the **Directory sync** page). Tests:
 `directory_sync_test.go` and `directory_sync_recheck_test.go` (a fake
-Authentik on 127.0.0.1).
+Authentik on 127.0.0.1). The optional role for TAK Portal's agency admins:
+`tak_portal_admins.go`, `tak_portal_admins_test.go`.
 
 ## What it does
 
@@ -145,7 +146,10 @@ more pages than the user count needs.
 ## The view-only token
 
 The sync needs an Authentik API token that may **only view users**. It reads
-no groups (`include_groups=false`) and no roles. Do not use an admin's token.
+no groups (`include_groups=false`) and no roles, unless **TAK Portal agency
+admins** (below) is on: then each user's groups come with the user
+(`include_groups=true`), which needs no further permission. Do not use an
+admin's token.
 
 In Authentik's admin interface:
 
@@ -210,7 +214,8 @@ Or on the server:
   "delete_after_days": 7,
   "user_path": "",
   "ca_file": "",
-  "phone_callsigns": "login"
+  "phone_callsigns": "login",
+  "takportal_agency_admins": false
 }
 ```
 
@@ -291,6 +296,7 @@ page with its token needs no confirmation.
 | `delete_after_days` | 7 | days a user may be missing before the account is deleted; 0 = never |
 | `user_path` | | read only users in this Authentik path and below it (e.g. `users/takportal`) |
 | `phone_callsigns` | `login` | the callsign offered to the phones of the accounts the sync manages: `login` (none, the phone keeps its login name) or `agency_name` (`ACFD-JSMITH`); see "Phone callsigns" below |
+| `takportal_agency_admins` | false | TAK Portal's agency admins are agency admins of the same agency here, through single sign-on; see "TAK Portal agency admins" below |
 
 The first pass runs 15 seconds after the start, then every interval. A pass
 in progress is shown on the page; **Sync now** starts one at once (refused
@@ -326,6 +332,10 @@ the next pass.
 | An older hand link (source `authentik`, the user's uid) can be handed over; a refused hand-over leaves no record | `TestDirSyncHandOverOlderUIDLink` |
 | A synced user moved to an ignored agency is out of scope (disabled, deleted later); one moved to a waiting agency stays as it is for 7 days, with a notice, then is disabled | `TestRecheckIgnoredAgencyDisables`, `TestRecheckPendingAgencyNoticeThenDisable` |
 | The sync never creates a dashboard login and never grants or changes a role; an account with a dashboard role (agency admin, dispatcher, super admin, or a linked dashboard login) is never renamed, moved, disabled or deleted by the sync: it is listed as skipped and super admins see a notice | `TestDirSyncNeverGrantsRoles` |
+| TAK Portal agency admins: off unless switched on, and then nothing is read or changed that was not before | `TestPortalAdminSwitchOffIsAsBefore` |
+| TAK Portal agency admins: a group name alone, an agency not approved, ignored or not from the directory, a person the sync did not read as a member, one group with two agency ids, and an old reading give no role | `TestPortalAdminRefusals` |
+| TAK Portal agency admins: leaving the group, or being deactivated, ends the open dashboard sessions at the next pass; a failed read, or one without groups, ends none | `TestPortalAdminLostEndsSessions` |
+| TAK Portal agency admins: the explicit groups win at the same rank; two agencies are resolved the same way each time; password logins, disabled accounts and the sync's own work on the phone account are as before | `TestPortalAdminWithExplicitGroups`, `TestPortalAdminOfTwoAgencies`, `TestPortalAdminExistingGuards` |
 | Nothing is created for an agency until a super admin approves or links it | `TestDirSyncFirstSyncWaitsForApprovalThenCreates` |
 | Approve all checks the whole list first (single-approval rules, still waiting, each agency and each ID once); one refused row changes nothing; super admins only; at most 200 rows; one pass is asked for | `TestDirSyncApproveAllAppliesAllAndOnePass`, `TestDirSyncApproveAllOneInvalidChangesNothing`, `TestDirSyncApproveAllDuplicatesInList`, `TestDirSyncApproveAllNoLongerWaiting`, `TestDirSyncApproveAllSuperAdminOnly`, `TestDirSyncApproveAllLimits` |
 | Agency user limits and the server's account cap are respected (the rest is skipped and listed) | `TestDirSyncRespectsAgencyLimit` |
@@ -391,6 +401,98 @@ check whether the directory still has the person deactivated: an agency admin
 still cannot enable such an account, but a **super admin can**: that is the
 way to let a person back in before the file is fixed. Then fix the file, or
 move it away (see "The sync's own file" below).
+
+## TAK Portal agency admins
+
+Off by default. With **TAK Portal agency admins are MeshRelay agency admins**
+ticked on the Directory sync page (super admin; `takportal_agency_admins`), a
+person who is an agency admin in TAK Portal signs in to the dashboard through
+single sign-on as **agency admin of the same agency**, with no
+`meshrelay-<agency>-admins` group to make. It applies to every agency you
+have approved or linked, and to nobody else.
+
+**Turning it on lets TAK Portal decide who administers each synced agency
+here**: whoever can make someone an agency admin there gives them the role
+here too. It never gives super admin or dispatch.
+
+What it needs: the sync on, single sign-on set up on the dashboard
+(README, "Dashboard single sign-on") with the **same Authentik** the sync
+reads, that provider in the subject mode "hashed user ID" (Authentik's
+default) or "user UUID", and Authentik letting these people through to
+MeshRelay (below). TAK Portal 2.1.5 or later is needed too: it stamps its
+admin groups with the agency's permanent ID (the group attribute `agency_id`).
+
+How a role is decided. TAK Portal keeps one Authentik group per agency for
+its admins, `authentik-<COUNTY>-<ABBR>-AgencyAdmin`, with the agency's
+permanent `agency_id` as a group attribute. Names change with the agency's
+abbreviation, so a name alone gives nothing. Each pass keeps, per
+`agency_id`, which groups of that form carry it and who their active direct
+members are. At a sign-in **all** of these must hold:
+
+1. the ID token's groups name such a group;
+2. the token's `sub` is the `uid` or `uuid` of one of the members the sync read;
+3. that `agency_id` is approved or linked here (not waiting, not ignored);
+4. the read is recent: at most 15 minutes old, or three intervals if that is
+   longer. While the directory cannot be read for longer than that, these
+   people cannot sign in this way.
+
+So a new agency admin gets in after the next pass (one interval). Someone who
+tries earlier is asked to try again in a minute, and that try starts a pass.
+
+| Case | Result |
+|---|---|
+| also in a `meshrelay-...` or super admin group | the highest role wins; at the same rank (agency admin) the explicit group wins, so `meshrelay-<agency>-admins` also picks an agency by hand |
+| agency admin of several agencies in TAK Portal | one per sign-in: the agency of the person's own synced account when it is one of them, else the first by MeshRelay agency ID (byte order). The others are named on the Users page (super admins), and counted in the activity log |
+| removed from the group, deactivated or deleted in TAK Portal | the next successful pass removes the dashboard login and ends its open sessions; the phone account follows the usual rules |
+| the switch or the sync is turned off on the page | the same, at once |
+| a pass fails, or Authentik sends no groups | nothing ends; sessions run to their usual end |
+| a password dashboard login with the same agency and name | refused as before: **Switch to single sign-on** |
+| the account is disabled here | refused; also when it is the person's own synced account in another agency |
+
+The person's **phone account** is not changed: its role stays `user`, and the
+sync goes on renaming, moving, disabling and deleting it as the directory
+says (like the account of any agency admin through single sign-on; only a
+password dashboard login, a role set on the account, or a single sign-on
+super admin takes an account out of the sync's hands). A person who
+administers another agency than their own is linked to their own account.
+
+The Users page shows "Agency admin of fire (TAK Portal)" on the account; the
+activity log has "from TAK Portal" on the sign-in, and an entry when the role
+ends. A person with no phone account here is only in the activity log.
+
+Not covered: extra admin groups typed into an agency's settings in TAK Portal
+(they carry no `agency_id`), and members through a nested group. With
+`user_path` set, admins outside that path are not read. Reading the groups
+makes the answers larger; past 256 MiB in total the pass fails and says so.
+
+### Letting them through Authentik
+
+If Authentik itself guards the dashboard (infra-TAK does: an application in
+front of the dashboard, and the application `meshrelay-oidc` behind the
+sign-in button), the application in front of the dashboard must admit these
+people, or Authentik turns them away before MeshRelay sees them. In
+Authentik: **Customization > Policies > Create > Expression Policy**, then
+bind it to that application (**Applications >** the application **> Policy /
+Group / User Bindings**) next to the binding that is already there, with the
+application's policy engine mode **any** so the existing binding for the
+administrators goes on working. Do the same on `meshrelay-oidc` only if it
+has a binding already: an application with no bindings admits everyone (and
+MeshRelay refuses anyone without a role), and a first binding would narrow
+it to the people the rule names:
+
+```python
+return (
+    ak_is_group_member(request.user, name__endswith="-AgencyAdmin")
+    or ak_is_group_member(request.user, name__startswith="meshrelay-")
+)
+```
+
+This only opens the door; which role a person gets, if any, is decided by the
+rules above. Checked on Authentik 2026.8 with the application's own policy
+check: agency admins and Authentik's administrators pass, other people do
+not. Test it with the application's **Check access** for one agency admin
+and one ordinary user. An infra-TAK update may set its own bindings again;
+check them after one.
 
 ## Phone callsigns
 

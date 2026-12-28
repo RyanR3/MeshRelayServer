@@ -604,6 +604,14 @@ func checkImportWebAdmin(w *WebAdmin) (*WebAdmin, error) {
 		return nil, errors.New("single sign-on subject is not valid")
 	}
 	cp := *w
+	// tak_portal_admins.go: a role from TAK Portal is worked out again at the
+	// person's next sign-in, from this server's own directory.
+	if cp.RoleSource != roleSourcePortal || !cp.SSO {
+		cp.RoleSource, cp.RoleOthers = "", ""
+	}
+	if !validFreeText(cp.RoleOthers, 4096) {
+		cp.RoleOthers = ""
+	}
 	// The disabled state (identity.go) is kept only where it can be
 	// managed: on a dispatch-only login. Any other login's state lives on
 	// its phone account, so a record here could never be cleared.

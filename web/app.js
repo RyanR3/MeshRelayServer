@@ -1734,7 +1734,8 @@ function renderUsersTable(items) {
         // How the person reaches the dashboard through single sign-on (the
         // server works it out, sso_switch.go): that role, not this account's.
         const ssoBadge = user.sso_role && !ssoSuper
-            ? `<div><span class="sso-badge" title="${escapeHtml('This person signs in to the dashboard through single sign-on. The role comes from the identity provider\'s groups, not from the role set here.')}">${escapeHtml(ssoRoleLabel(user.sso_role, user.sso_agency))} (single sign-on)</span></div>`
+            ? `<div><span class="sso-badge" title="${escapeHtml(ssoRoleTitle(user))}">${escapeHtml(ssoRoleLabel(user.sso_role, user.sso_agency))} (${user.sso_role_source === 'takportal' ? 'TAK Portal' : 'single sign-on'})</span>${user.sso_role_others
+                ? `<div class="sso-role-others" style="color:#8B949E; font-size:12px; white-space:normal;">Also agency admin in TAK Portal of: ${escapeHtml(user.sso_role_others)} (one agency per sign-in)</div>` : ''}</div>`
             : '';
         // Retire the password dashboard login so single sign-on lets the
         // person in (super admins; the server says when it applies).
@@ -2781,6 +2782,14 @@ function deleteUser(username, agency) {
 }
 
 // --- Single sign-on (sso_switch.go) ---
+
+// Where a role through single sign-on comes from: TAK Portal's agency admins
+// (tak_portal_admins.go) or the provider's MeshRelay groups.
+function ssoRoleTitle(user) {
+    return user.sso_role_source === 'takportal'
+        ? 'This person is an agency admin of this agency in TAK Portal and signs in to the dashboard through single sign-on. The role follows TAK Portal, not the role set here.'
+        : 'This person signs in to the dashboard through single sign-on. The role comes from the identity provider\'s groups, not from the role set here.';
+}
 
 function ssoRoleLabel(role, agency) {
     if (role === 'super_admin') return 'Super admin';

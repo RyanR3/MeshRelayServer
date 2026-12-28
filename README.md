@@ -771,6 +771,7 @@ at most once every 10 seconds).
 | `delete_after_days` | `7` | | days a removed user stays disabled before the account is deleted (0 = never) |
 | `user_path` | | | read only users in this Authentik path |
 | `phone_callsigns` | `login` | | `agency_name`: offer the phones of synced accounts the callsign `ABBR-NAME` (`ACFD-JSMITH`) at sign-in (`docs/DIRECTORY_SYNC.md`, "Phone callsigns"); `login`: none |
+| `takportal_agency_admins` | `false` | | TAK Portal's agency admins sign in to the dashboard (single sign-on) as agency admins of the same approved agency (`docs/DIRECTORY_SYNC.md`, "TAK Portal agency admins") |
 
 An installer can set `MESHRELAY_DIRECTORY_URL` and `MESHRELAY_DIRECTORY_TOKEN_FILE` without `MESHRELAY_DIRECTORY_SYNC`: the sync stays off until a super admin ticks Enabled on the Directory sync page (`docs/DIRECTORY_SYNC.md`, "Set up by an installer"). These variables are never written into `config.json`.
 
@@ -959,6 +960,26 @@ Off unless the issuer, client id, client secret and redirect address are all
 set (environment only, never config.json; details in `oidc.go`). Who may sign
 in, and as what, comes from the provider's groups: `meshrelay-super-admins`,
 `meshrelay-<agency>-admins`, `meshrelay-<agency>-dispatch`.
+
+With the directory sync on, a super admin can also tick **TAK Portal agency
+admins are MeshRelay agency admins** on the Directory sync page (off by
+default): agency admins in TAK Portal are then agency admins of the same
+approved agency here, with no group to make. TAK Portal then decides who
+administers each synced agency. The groups above win at the same rank. See
+docs/DIRECTORY_SYNC.md, "TAK Portal agency admins".
+
+On infra-TAK, Authentik also guards the dashboard: the application in
+front of it must admit these people. Bind this expression policy to it next
+to the existing binding, policy engine mode "any"; leave an application that
+has no bindings (it admits everyone) alone (steps in docs/DIRECTORY_SYNC.md,
+"Letting them through Authentik"):
+
+```python
+return (
+    ak_is_group_member(request.user, name__endswith="-AgencyAdmin")
+    or ak_is_group_member(request.user, name__startswith="meshrelay-")
+)
+```
 
 | Setting | Default | Meaning |
 |---|---|---|

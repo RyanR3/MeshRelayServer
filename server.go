@@ -4325,6 +4325,13 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 		if r, ok := ssoOf[user]; ok {
 			u["sso_role"] = r.a.Role
 			u["sso_agency"] = r.a.AgencyID
+			if r.a.RoleSource != "" {
+				u["sso_role_source"] = r.a.RoleSource
+				// Which other agencies there are is not an agency admin's business.
+				if r.a.RoleOthers != "" && callerRole != "agency_admin" {
+					u["sso_role_others"] = r.a.RoleOthers
+				}
+			}
 		}
 		if canSwitch {
 			if lk, a := s.dashboardLoginLocked(user); a != nil && lk != callerKey {
@@ -4388,6 +4395,12 @@ type WebAdmin struct {
 	// whose phone account was renamed or moved here, or whose key the
 	// provider changed. Empty for every other login.
 	PhoneAccount string `json:"phone_account,omitempty"`
+	// RoleSource "takportal": the role of this single sign-on login comes
+	// from TAK Portal's agency admin group (tak_portal_admins.go). RoleOthers:
+	// the other MeshRelay agencies the person administers there (IDs,
+	// comma-separated), which are not used.
+	RoleSource string `json:"role_source,omitempty"`
+	RoleOthers string `json:"role_others,omitempty"`
 }
 
 func (s *Server) loadWebAdmins() {

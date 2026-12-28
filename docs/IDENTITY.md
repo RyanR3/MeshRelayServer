@@ -136,13 +136,24 @@ also refuses the provider's person at single sign-on. A
 super admin who sees such a link on the Users page should rename one of the
 two.
 
+**An agency admin through TAK Portal** (docs/DIRECTORY_SYNC.md, "TAK Portal
+agency admins"; off by default) is a single sign-on login like any other: at
+`agency:username`, belonging to the phone account at that key. When there is
+none there, it is linked (`phone_account`) to the person's own synced
+account, found by the token's permanent subject and never by name, which may
+be in another agency; that account being disabled refuses the sign-in. The
+login keeps where its role came from (`role_source`), and is removed by the
+sync when TAK Portal no longer gives the role.
+
 **What the Users page shows.** `GET /api/users` adds `sso_role` and
 `sso_agency` to a phone account whose person has a single sign-on login,
 for super admins; an agency admin gets them only for agency admins and
 dispatchers through single sign-on (never a super admin's, see above). A
 super admin's reads "Super admin (single sign-on)" in place of the role
 control; another role is shown with a marker, e.g. "Agency admin of fire
-(single sign-on)", next to the account's own role. Nothing is shown while
+(single sign-on)", next to the account's own role, or "(TAK Portal)" when the
+role comes from there (`sso_role_source`; super admins also see the person's
+other agencies there, `sso_role_others`). Nothing is shown while
 single sign-on is not configured.
 
 **Raising the role of such an account** (`PUT /api/users/{username}/role`):

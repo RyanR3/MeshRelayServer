@@ -35,6 +35,9 @@ type fakeAuthentik struct {
 	block    chan struct{} // when set, requests wait for it (or for the client to give up)
 	requests int
 	auths    []string
+	// withGroups: requests that asked for groups; noGroups: never send them.
+	withGroups int
+	noGroups   bool
 }
 
 func (f *fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +89,24 @@ func (f *fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	results := []map[string]interface{}{}
 	if hi > lo {
 		results = f.users[lo:hi]
+	}
+	// groups_obj is sent only when asked for, as Authentik does.
+	groups := r.URL.Query().Get("include_groups") != "false"
+	if groups {
+		f.withGroups++
+	}
+	if !groups || f.noGroups {
+		bare := make([]map[string]interface{}, len(results))
+		for i, u := range results {
+			bare[i] = map[string]interface{}{}
+			for k, v := range u {
+				if k != "groups_obj" {
+					bare[i][k] = v
+				}
+			}
+			bare[i]["groups_obj"] = nil
+		}
+		results = bare
 	}
 	next := 0
 	if page < pages {

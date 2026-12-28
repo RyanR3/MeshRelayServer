@@ -174,6 +174,12 @@
         if (state.failing_since) p.appendChild(row('Failing since', when(state.failing_since)));
     }
 
+    const PORTAL_ADMINS_TEXT = 'On: a person who is an agency admin in TAK Portal signs in to this dashboard through single sign-on as agency admin ' +
+        'of the same agency, once you have approved or linked that agency below. TAK Portal then decides who administers each synced agency here.';
+    const PORTAL_ADMINS_CONFIRM = 'Let TAK Portal decide who administers each synced agency?\n\n' +
+        'Everyone who is an agency admin in TAK Portal, now or later, gets the agency admin role here for every agency you have approved or linked. ' +
+        'Removing them there ends it here.';
+
     function renderSettings() {
         const p = panel('dsync-settings-panel', 'Settings');
         const st = state.settings || {};
@@ -229,6 +235,18 @@
         p.appendChild(row('Phone callsigns', 'Login name: phones keep using the login name as their callsign. AGENCY-NAME: at sign-in the server offers each account ' +
             'the directory manages a callsign made of its agency\'s abbreviation and its login name in capitals; apps that know it use it, older apps keep ' +
             'their callsign. The login name does not change. The Users page shows the callsign, or why an account has none.', csSelect));
+        // TAK Portal agency admins (tak_portal_admins.go): off unless a super
+        // admin ticks it, after a confirmation.
+        const pa = el('input', { id: 'dsync-portal-admins', type: 'checkbox', checked: !!st.takportal_agency_admins, style: 'width:auto;' });
+        pa.addEventListener('change', () => { if (pa.checked && !st.takportal_agency_admins && !confirm(PORTAL_ADMINS_CONFIRM)) pa.checked = false; });
+        p.appendChild(row('TAK Portal agency admins are MeshRelay agency admins', PORTAL_ADMINS_TEXT, pa));
+        if (st.takportal_agency_admins) {
+            const note = !st.enabled ? 'The sync is off, so nobody gets the role this way.'
+                : !st.sso_configured ? 'Single sign-on is not set up on this server, so nobody can sign in this way yet.'
+                : state.portal_admins_problem ? state.portal_admins_problem + '.'
+                : !state.portal_admins_read ? 'The agency admins have not been read yet: they are with the next pass.' : '';
+            if (note) p.appendChild(el('div', { id: 'dsync-portal-admins-note', class: 'status-message warning', style: 'display:block', text: note }));
+        }
         if (st.ca_file) p.appendChild(row('Private CA', 'ca_file ' + st.ca_file + ' (set in config.json)'));
         p.appendChild(el('div', { class: 'modal-actions' }, [
             el('button', { class: 'btn-primary', text: 'Save settings', onclick: saveSettings }),
@@ -251,6 +269,7 @@
             delete_after_days: numberOf('dsync-delete'),
             user_path: document.getElementById('dsync-path').value.trim(),
             phone_callsigns: document.getElementById('dsync-phone-cs').value,
+            takportal_agency_admins: document.getElementById('dsync-portal-admins').checked,
         };
         const en = document.getElementById('dsync-enabled');
         if (!en.disabled) body.enabled = en.checked;
@@ -327,7 +346,8 @@
                 el('td', { text: a.name || a.agency_id, title: 'TAK Portal agency ' + a.agency_id }),
                 el('td', { text: a.abbreviation || '' }),
                 el('td', { text: String(a.users || 0) }),
-                el('td', { text: { pending: 'Waiting for you', linked: 'Linked', ignored: 'Ignored' }[a.state] || a.state }),
+                el('td', { text: ({ pending: 'Waiting for you', linked: 'Linked', ignored: 'Ignored' }[a.state] || a.state) +
+                    (a.portal_admins ? ', ' + a.portal_admins + ' agency admin' + (a.portal_admins === 1 ? '' : 's') + ' in TAK Portal' : '') }),
                 el('td', { text: a.meshrelay_agency || '' }),
                 actions,
             ]));

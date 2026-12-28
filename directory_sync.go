@@ -36,7 +36,9 @@ package main
 // with no user in scope of a linked agency while accounts are synced is a
 // failed read; accounts without the "authentik" source and the mark are
 // never touched (a name collision skips the directory user); the sync never
-// creates dashboard logins or grants a role, and never disables, deletes,
+// creates dashboard logins or grants a role (with the switch
+// takportal_agency_admins on it tells single sign-on who TAK Portal's agency
+// admins are, tak_portal_admins.go), and never disables, deletes,
 // renames or moves an account with a dashboard role (it lists it and raises
 // a notice); when the
 // disables, moves and renames of the last 24 hours, or the deletes of the
@@ -188,6 +190,10 @@ type DirectorySyncConfig struct {
 	// the directory manages (phone_callsign.go). "" or "login": none, the
 	// phone keeps its login as before; "agency_name": ABBR-NAME.
 	PhoneCallsigns string `json:"phone_callsigns,omitempty"`
+	// PortalAdmins: TAK Portal's agency admins get the agency_admin role at
+	// single sign-on (tak_portal_admins.go). Off unless a super admin
+	// switches it on.
+	PortalAdmins bool `json:"takportal_agency_admins,omitempty"`
 
 	token     string          // MESHRELAY_DIRECTORY_TOKEN (never saved)
 	envFields map[string]bool // fields set from the environment
@@ -462,6 +468,9 @@ type dirSyncState struct {
 	// LastURL: the directory address the sync last read. A pass against
 	// another address waits until a super admin confirms it.
 	LastURL string `json:"last_url,omitempty"`
+	// PortalAdmins: TAK Portal's agency admins as last read, while that
+	// switch is on (tak_portal_admins.go).
+	PortalAdmins *portalAdmins `json:"portal_admins,omitempty"`
 }
 
 // dirSkip is a directory user the last pass did not (fully) sync, and why.
@@ -528,6 +537,10 @@ type directorySync struct {
 	kick      chan struct{}
 	failLog   string
 	failLogAt time.Time
+	// tak_portal_admins.go: the last log line about missing groups, and the
+	// last pass asked for by a refused sign-in.
+	portalLogAt  time.Time
+	portalKickAt time.Time
 	// now is the clock (tests replace it).
 	now func() time.Time
 }
@@ -1061,6 +1074,7 @@ type dirReader struct {
 	token    string
 	client   *http.Client
 	userPath string
+	groups   bool // ask for each user's groups (tak_portal_admins.go)
 	pageSize int
 	maxUsers int
 	maxBytes int // all pages of one read together
@@ -1104,7 +1118,7 @@ func newDirReader(c *DirectorySyncConfig, token string) (*dirReader, error) {
 		},
 	}
 	return &dirReader{base: base, token: token, client: client, userPath: strings.Trim(strings.TrimSpace(c.UserPath), "/"),
-		pageSize: dirSyncPageSize, maxUsers: dirSyncMaxUsers, maxBytes: dirSyncReadBytes}, nil
+		groups: c.PortalAdmins, pageSize: dirSyncPageSize, maxUsers: dirSyncMaxUsers, maxBytes: dirSyncReadBytes}, nil
 }
 
 func (rd *dirReader) close() {
@@ -1217,6 +1231,7 @@ type akUser struct {
 	Type       akStr    `json:"type"`
 	Path       akStr    `json:"path"`
 	Attributes *akAttrs `json:"attributes"`
+	Groups     akGroups `json:"groups_obj"` // tak_portal_admins.go; sent only when asked for
 }
 
 type akPage struct {
@@ -1236,7 +1251,7 @@ func (rd *dirReader) pageURL(n int) string {
 	q.Set("page", strconv.Itoa(n))
 	q.Set("page_size", strconv.Itoa(rd.pageSize))
 	q.Set("ordering", "date_joined")
-	q.Set("include_groups", "false")
+	q.Set("include_groups", strconv.FormatBool(rd.groups))
 	q.Set("include_roles", "false")
 	if rd.userPath != "" {
 		q.Set("path_startswith", rd.userPath)
@@ -1930,6 +1945,7 @@ func (s *Server) dirSyncPass(ctx context.Context, res *dirPassResult, skipped *[
 	for i, u := range raw {
 		users[i] = toDirUser(u, rd.userPath)
 	}
+	portal, portalOK := portalAdminsFrom(raw)
 	raw = nil
 	res.Counts["read"] = len(users)
 
@@ -2054,6 +2070,7 @@ func (s *Server) dirSyncPass(ctx context.Context, res *dirPassResult, skipped *[
 				r.MissingSince = since
 			}
 		}
+		d.portalLearnLocked(cfg, portal, portalOK)
 		save = s.dirSyncSnapshotLocked()
 	}()
 	// The plan's bookkeeping (records, the missing-since clocks, the paused
@@ -2061,6 +2078,9 @@ func (s *Server) dirSyncPass(ctx context.Context, res *dirPassResult, skipped *[
 	if err := save(); err != nil {
 		return fmt.Errorf("the sync's own state could not be saved, nothing was changed: %v", err)
 	}
+	// Dashboard roles that came from TAK Portal and are gone there: no
+	// account changes, so not a matter for the guard.
+	s.endLostPortalRoles("no longer in the agency's admin group in TAK Portal, or the agency is no longer linked")
 	if hold {
 		res.Result = "paused"
 		res.Counts["held"] = len(guarded)

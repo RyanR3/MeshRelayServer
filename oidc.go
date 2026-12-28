@@ -22,6 +22,11 @@ package main
 // super admins (e.g. the provider's own admin group); a name matches a whole
 // group name only, ignoring case and surrounding spaces.
 //
+// With the directory sync's switch "TAK Portal agency admins" on, a member of
+// the admin group TAK Portal keeps for an approved agency is that agency's
+// agency admin too, with no meshrelay-<agency>-admins group
+// (tak_portal_admins.go). The groups above win at the same rank.
+//
 // The highest role wins; an agency must already exist in MeshRelay. A user in
 // none of these groups is refused. On each sign-in the account's role and
 // agency follow the groups, so removing someone from a group in the provider
@@ -665,6 +670,14 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.RUnlock()
+	source, whyNot := "", ""
+	var others []string
+	if ssoRank[role] < ssoRank["agency_admin"] {
+		var from []string
+		if from, whyNot = s.portalAdminAgencies(claims.Sub, claims.Groups); len(from) > 0 {
+			role, agency, source, others = "agency_admin", from[0], roleSourcePortal, from[1:]
+		}
+	}
 	if role == "" {
 		// The provider no longer gives this person a MeshRelay role: their
 		// single sign-on logins stop counting (open sessions end, and the
@@ -672,13 +685,36 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		// again, sso_switch.go). A disabled login is kept, without a role,
 		// so the disabled state stays with the person.
 		s.dropSSORoles(claims.Sub)
+		if whyNot != "" {
+			// An agency admin in TAK Portal whose role does not count here
+			// (yet): read the directory now, for the next try.
+			s.kickPortalAdmins()
+			s.oidcFail(w, r, "MeshRelay does not have your TAK Portal agency admin role yet. Try again in a minute. "+
+				"If this stays, ask a MeshRelay administrator whether your agency is approved here.",
+				fmt.Sprintf("%s is in a TAK Portal agency admin group, but %s", username, whyNot))
+			return
+		}
 		s.oidcFail(w, r, "Your account is not allowed into MeshRelay. Ask an administrator to add you to a MeshRelay group.",
 			fmt.Sprintf("%s is in no %s-* group%s", username, s.oidc.cfg.GroupPrefix, oidcSuperGroupsNote(s.oidc.cfg.SuperAdminGroups)))
 		return
 	}
 
 	key := userKey(agency, username)
+	// The person's synced phone account, found by the permanent subject: it
+	// may be in another agency than the one TAK Portal makes them admin of.
+	own := ""
+	if source == roleSourcePortal {
+		if a, u, ok := s.LookupUserByDirectorySubject(claims.Sub); ok {
+			own = userKey(a, u)
+		}
+	}
 	s.mu.Lock()
+	if source == roleSourcePortal && !s.config.DirectorySync.portalAdminsOn() {
+		s.mu.Unlock() // switched off while this sign-in was under way
+		s.oidcFail(w, r, "Your account is not allowed into MeshRelay. Ask an administrator to add you to a MeshRelay group.",
+			fmt.Sprintf("%s: the TAK Portal agency admins switch was turned off", username))
+		return
+	}
 	admin := s.webAdmins[key]
 	// A disabled account (its MeshRelay account at this agency and name, or
 	// this person's SSO login) is not let in by the provider either
@@ -691,7 +727,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// re-keyed below: when the provider changes the person's groups or
 	// username, the new key must not let a disabled person back in. A
 	// refused sign-in keeps the old login, so the state stays with it.
-	disabled := s.accountDisabledLocked(key)
+	disabled := s.accountDisabledLocked(key) || (own != "" && s.userDisabledLocked(s.users[own]))
 	for k, a := range s.webAdmins {
 		if a.SSO && a.Subject == claims.Sub && s.accountDisabledLocked(k) {
 			disabled = true
@@ -733,6 +769,10 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		s.webAdmins[key] = admin
 	}
 	admin.Role, admin.AgencyID, admin.Subject, admin.MustChangePassword = role, agency, claims.Sub, false
+	admin.RoleSource, admin.RoleOthers = source, strings.Join(others, ", ")
+	if carried == "" && admin.PhoneAccount == "" && s.users[own] != nil {
+		carried = own
+	}
 	if carried != "" && s.users[key] == nil {
 		admin.PhoneAccount = carried
 	}
@@ -747,8 +787,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	clearOIDCStateCookie(w, oidcPurposeDashboard)
 	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Path: "/", HttpOnly: true,
 		MaxAge: int(webSessionMaxLifetime / time.Second), Secure: true, SameSite: http.SameSiteStrictMode})
-	log.Printf("Web login successful (SSO): %q (role: %s, agency: %s) from %s", username, role, agency, s.clientIP(r))
-	s.activityLog.Add("admin_login", username, fmt.Sprintf("Web dashboard login via SSO (role: %s)", role), agency)
+	from := ""
+	if source == roleSourcePortal {
+		from = portalSignInText(others)
+	}
+	log.Printf("Web login successful (SSO): %q (role: %s%s, agency: %s, others: %q) from %s", username, role, from, agency, others, s.clientIP(r))
+	s.activityLog.Add("admin_login", username, fmt.Sprintf("Web dashboard login via SSO (role: %s%s)", role, from), agency)
 
 	// SameSite=Strict cookies are not sent on the redirect chain that started
 	// at the provider, so land on a tiny page that moves on from our own origin.

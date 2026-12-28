@@ -108,6 +108,7 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 		"enabled": cfg.Enabled, "authentik_url": cfg.AuthentikURL, "interval_s": int(cfg.interval() / time.Second),
 		"mass_change_percent": cfg.percent(), "mass_change_min": cfg.minChanges(), "delete_after_days": cfg.deleteAfterDays(),
 		"user_path": cfg.UserPath, "ca_file": cfg.CAFile, "token_file": cfg.TokenFile, "phone_callsigns": cfg.phoneCallsignMode(),
+		"takportal_agency_admins": cfg.PortalAdmins, "sso_configured": s.oidc != nil,
 		"token_set": tokenSet, "token_source": source, "locked": locked,
 	}
 	if tokErr != nil && !errors.Is(tokErr, errNoDirectoryToken) {
@@ -178,10 +179,21 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 		// for the waiting agencies listed before it (the Approve all
 		// window starts from these).
 		ProposedID string `json:"proposed_id,omitempty"`
+		// PortalAdmins: how many active agency admins TAK Portal has for
+		// it, with that switch on.
+		PortalAdmins int `json:"portal_admins,omitempty"`
+	}
+	pa := d.state.PortalAdmins
+	if pa == nil || !cfg.portalAdminsOn() {
+		pa = &portalAdmins{}
 	}
 	dirAgencies := make([]agencyOut, 0, len(d.state.Agencies))
 	for id, a := range d.state.Agencies {
-		dirAgencies = append(dirAgencies, agencyOut{dirAgencyRec: a, MeshRelayAgency: linkedName[id]})
+		o := agencyOut{dirAgencyRec: a, MeshRelayAgency: linkedName[id]}
+		if x := pa.Agencies[strings.ToLower(id)]; x != nil {
+			o.PortalAdmins = x.Admins
+		}
+		dirAgencies = append(dirAgencies, o)
 	}
 	sort.Slice(dirAgencies, func(i, j int) bool {
 		if dirAgencies[i].State != dirAgencies[j].State {
@@ -211,7 +223,7 @@ func (s *Server) handleDirSyncStatus(w http.ResponseWriter, r *http.Request) {
 		"settings": settings, "agencies": dirAgencies, "meshrelay_agencies": agencies, "synced_accounts": synced,
 		"running": d.running, "last": d.state.Last, "last_ok": d.state.LastOK, "failing_since": d.state.FailingSince,
 		"paused": d.state.Paused, "skipped_total": d.skippedN, "moves": moves, "role_held": d.roleHeld,
-		"hand_links": handLinks,
+		"hand_links": handLinks, "portal_admins_read": pa.At, "portal_admins_problem": pa.Problem,
 	}
 	if d.running {
 		out["running_since"] = d.runSince.Format(time.RFC3339)
@@ -254,6 +266,7 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 		DeleteAfterDays   *int    `json:"delete_after_days"`
 		UserPath          *string `json:"user_path"`
 		PhoneCallsigns    *string `json:"phone_callsigns"`
+		PortalAdmins      *bool   `json:"takportal_agency_admins"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
@@ -362,6 +375,10 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.PortalAdmins != nil {
+		next.PortalAdmins = *req.PortalAdmins
+	}
+
 	// Everything is checked before anything is written: the token file is
 	// written (or removed) only for settings that are then applied.
 	fromServer := cur.token != "" || cur.TokenFile != ""
@@ -410,6 +427,15 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 	s.config.DirectorySync = next
 	s.mu.Unlock()
 	s.phoneCallsignsChanged() // phone_callsign.go
+	if cur.PortalAdmins != next.PortalAdmins || urlChanged {
+		// What was read before does not count for the new setting.
+		if err := s.dirSyncUpdate(func(st *dirSyncState) error { st.PortalAdmins = nil; return nil }); err != nil {
+			log.Printf("Directory sync: the agency admins read before could not be cleared: %v", err)
+		}
+	}
+	if !next.portalAdminsOn() {
+		s.endLostPortalRoles("a super admin turned it off")
+	}
 	saveErr := s.saveConfig()
 
 	by := dirSessionName(r, s)
@@ -422,6 +448,9 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if cur.phoneCallsignMode() != next.phoneCallsignMode() {
 		what = append(what, map[bool]string{true: "phone callsigns AGENCY-NAME", false: "phone callsigns: login name"}[next.phoneCallsignMode() == phoneCSAgencyName])
+	}
+	if cur.PortalAdmins != next.PortalAdmins {
+		what = append(what, map[bool]string{true: "TAK Portal agency admins are agency admins here", false: "TAK Portal agency admins no longer get a role here"}[next.PortalAdmins])
 	}
 	if newToken != "" {
 		what = append(what, "API token replaced")
@@ -449,7 +478,7 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Directory sync: the new address could not be noted in its state: %v", err)
 		}
 	}
-	if next.Enabled && !cur.Enabled {
+	if next.Enabled && (!cur.Enabled || (next.PortalAdmins && !cur.PortalAdmins)) {
 		s.kickDirectorySync()
 	}
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})

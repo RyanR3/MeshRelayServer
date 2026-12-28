@@ -34,6 +34,8 @@ type fakeIdP struct {
 	claims   map[string]interface{} // ID token claims for the next code
 	sawPKCE  string
 	tokenErr bool
+	// The person signing in ("uuid-1" / "jdoe" when empty).
+	sub, username string
 }
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -85,8 +87,12 @@ func (f *fakeIdP) sign(claims map[string]interface{}, alg string, key *rsa.Priva
 
 func (f *fakeIdP) baseClaims(nonce string, groups ...string) map[string]interface{} {
 	now := time.Now().Unix()
-	return map[string]interface{}{"iss": f.issuer, "aud": f.clientID, "sub": "uuid-1", "exp": now + 300,
-		"iat": now, "nonce": nonce, "preferred_username": "jdoe", "groups": groups}
+	sub, username := "uuid-1", "jdoe"
+	if f.sub != "" {
+		sub, username = f.sub, f.username
+	}
+	return map[string]interface{}{"iss": f.issuer, "aud": f.clientID, "sub": sub, "exp": now + 300,
+		"iat": now, "nonce": nonce, "preferred_username": username, "groups": groups}
 }
 
 func (f *fakeIdP) provider() *oidcProvider {

@@ -380,6 +380,7 @@ window.fetch = async (url, opts) => {
     { username: 'jdoe', agency_id: 'sar', role: 'user', sso_role: 'super_admin', sso_agency: '' },
     { username: 'olga', agency_id: 'police', role: 'admin', can_switch_to_sso: true },
     { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'dispatch', sso_agency: 'p<b>x</b>' },
+    { username: 'quinn', agency_id: 'police', role: 'user', sso_role: 'agency_admin', sso_agency: 'police', sso_role_source: 'takportal', sso_role_others: 'ems, <b>sar</b>' },
     { username: 'zoe', agency_id: 'police', role: 'user' }]);
   if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1, password_state: 'reset needed',
       // A pending setup invite (setup_invites.go), made by someone with a hostile name.
@@ -403,12 +404,12 @@ window.fetch = async (url, opts) => {
   if (url.startsWith('/api/activity')) return json([]);
   // Directory sync: agencies waiting (one with a hostile name), Approve all.
   if (url === '/api/directory-sync' && method === 'GET') return json({
-    settings: { enabled: true, phone_callsigns: 'agency_name' }, synced_accounts: 0, meshrelay_agencies: [{ id: 'fire', name: 'Fire Dept' }],
+    settings: Object.assign({ enabled: true, phone_callsigns: 'agency_name', takportal_agency_admins: false, sso_configured: true }, window.__dsyncExtra), synced_accounts: 0, meshrelay_agencies: [{ id: 'fire', name: 'Fire Dept' }],
     agencies: [
       { agency_id: 'dir-1', name: 'County <b>Fire</b>', users: 12, state: 'pending', proposed_id: 'county-fire' },
       { agency_id: 'dir-2', name: '<img src=x onerror=window.__xssDir=1>', users: 3, state: 'pending', proposed_id: 'img-src-x' },
       { agency_id: 'dir-3', name: 'Rescue', users: 0, state: 'pending', proposed_id: 'rescue' },
-      { agency_id: 'dir-4', name: 'Linked one', users: 5, state: 'linked', meshrelay_agency: 'fire' }]
+      { agency_id: 'dir-4', name: 'Linked one', users: 5, state: 'linked', meshrelay_agency: 'fire', portal_admins: 2 }]
   });
   if (url === '/api/directory-sync/skipped?page=1') return json({ items: [], page: 1, pages: 0, total: 0, by_kind: {} });
   if (url === '/api/directory-sync/settings' && method === 'PUT') { window.__dsyncSettings.push(JSON.parse(opts.body)); return json({ status: 'ok' }); }
