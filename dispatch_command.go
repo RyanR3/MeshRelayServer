@@ -180,6 +180,10 @@ type dispatchChannel struct {
 	// Zello session is on it too. Left out on the EMERGENCY row.
 	Listening   *int `json:"listening,omitempty"`
 	ListenRadio bool `json:"listen_radio,omitempty"`
+	// Online: a radio (LMR) or Zello bridge is on this row and its gateway
+	// or Zello session is connected now, as in the phones' channel list
+	// (catalog.go). The console's "In use" filter always shows such a row.
+	Online bool `json:"online,omitempty"`
 }
 
 // dispatchDirectory lists the channels a console can see: every agency for a
@@ -223,6 +227,17 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 		// Listen-only, always heard (emergency_channel.go).
 		out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: EmergencyChannel, Name: a.emergencyChannelName(), Kind: "emergency"})
 		seen := map[int]bool{EmergencyChannel: true}
+		// bridgeUp marks the channel's row (a second bridge, or a mutual aid
+		// link, may have listed it first). A talkgroup a Zello channel is
+		// mapped to has a row of its own for that; the talkgroup's stays as
+		// it is.
+		bridgeUp := func(ch int) {
+			for i := len(out) - 1; i >= 0 && out[i].Agency == id; i-- {
+				if out[i].Channel == ch && out[i].Kind != "talkgroup" && out[i].Kind != "emergency" {
+					out[i].Online = true
+				}
+			}
+		}
 		add := func(ch int, name, kind, img string) {
 			if seen[ch] {
 				return
@@ -240,13 +255,19 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 		for _, b := range s.lmrBridges {
 			if b.Enabled && b.servesAgency(id) { // listed, or shared with every agency
 				add(b.Channel, nonEmpty(b.ChannelName, nonEmpty(b.Name, "LMR bridge")), "lmr", s.effLMRImageLocked(b))
+				if s.lmrGatewayOnlineLocked(b) {
+					bridgeUp(b.Channel)
+				}
 			}
 		}
 		for _, b := range s.zelloBridges {
-			maps := b.effectiveMappings()
+			maps, up := b.effectiveMappings(), zelloOnline(b)
 			for i := range maps {
 				if maps[i].servesAgency(id) { // listed, or shared with every agency
 					add(maps[i].MeshChannel, "Zello: "+maps[i].ZelloChannel, "zello", s.effZelloImageLocked(b, &maps[i]))
+					if up {
+						bridgeUp(maps[i].MeshChannel)
+					}
 				}
 			}
 		}

@@ -102,6 +102,28 @@
     const sm = sentMsgs.find(m => m.type === 'message');
     ok(sm && sm.tak && sm.tak.uid === 'ANDROID-9' && sm.tak.source === 'master' && sm.tak.callsign === 'Echo-9', 'TAK message carries the shown callsign: ' + JSON.stringify(sm));
 
+    // "In use": a bridge that is connected always shows; the rest as before.
+    {
+      const box = $('channels-active-only'), was = box.checked, wasOpen = expandedAgencies.has('ag');
+      if (!wasOpen) toggleAgency('ag');
+      const ch = (channel, name, kind, more) => Object.assign({ agency: 'ag', agency_name: 'Test County', channel, name, kind, units: 0 }, more);
+      const bridges = (up) => __emit({ type: 'update', data: Object.assign({}, UPDATE.data, { channels: UPDATE.data.channels.concat([
+        ch(5, 'Quiet Talkgroup', 'talkgroup'), ch(6, 'Busy Talkgroup', 'talkgroup', { units: 1 }),
+        ch(100, 'Bridge Alpha', 'lmr', { online: up }), ch(101, 'Bridge Bravo', 'lmr'), ch(120, 'Zello Charlie', 'zello', { online: up }), ch(121, 'Zello Delta', 'zello')]) }) });
+      const shows = () => ['Quiet Talkgroup', 'Busy Talkgroup', 'Bridge Alpha', 'Bridge Bravo', 'Zello Charlie', 'Zello Delta'].filter(n => $('channel-tree').textContent.includes(n)).join(', ');
+      box.checked = true; bridges(true); await wait(50);
+      ok(shows() === 'Busy Talkgroup, Bridge Alpha, Zello Charlie', 'In use: connected bridges always show, others only in use: ' + shows());
+      bridges(false); await wait(50);
+      ok(shows() === 'Busy Talkgroup', 'In use: a bridge that goes offline is filtered again: ' + shows());
+      __emit({ type: 'talk', agency: 'ag', channel: 101, user: 'Radio user' }); renderChannels();
+      ok(shows() === 'Busy Talkgroup, Bridge Bravo', 'In use: an offline bridge with talk shows: ' + shows());
+      box.checked = false; renderChannels();
+      ok(shows().split(', ').length === 6, 'In use off: every channel');
+      ok(/bridges/.test(box.closest('label').title), 'In use: the hint mentions bridges');
+      box.checked = was;
+      __emit({ type: 'update', data: UPDATE.data }); await wait(50);
+      if (!wasOpen) toggleAgency('ag');
+    }
     // Shared channels: find, add, the row, listen only, removal.
     sock.send = (d) => window.__sent.push(JSON.parse(d));
     ok(window.__sent.some(m => m.type === 'shared_keep'), 'console sends its kept list on (re)connect');

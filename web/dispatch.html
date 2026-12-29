@@ -52,7 +52,7 @@
             <div class="tab-body" id="tab-channels">
                 <div class="list-tools">
                     <input type="text" id="channel-search" placeholder="Filter channels…" oninput="renderChannels()">
-                    <label class="chk" title="Only channels with units, talk, or that you transmit on / monitor"><input type="checkbox" id="channels-active-only" checked onchange="savePref('cmd.inUse', this.checked); renderChannels()"> In use</label>
+                    <label class="chk" title="Only channels with units or talk, that you transmit on or monitor, and radio (LMR) and Zello bridges that are connected"><input type="checkbox" id="channels-active-only" checked onchange="savePref('cmd.inUse', this.checked); renderChannels()"> In use</label>
                 </div>
                 <div class="list-hint">Click a channel to transmit on it. 🔈 = monitor (listen only). Shared channels: Find adds them here.</div>
                 <div class="channel-tree" id="channel-tree"></div>
@@ -218,6 +218,6 @@
 
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="bodycam-player.js?v=1"></script>
-    <script src="dispatch.js?v=52"></script>
+    <script src="dispatch.js?v=53"></script>
 </body>
 </html>

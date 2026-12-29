@@ -380,7 +380,9 @@ function renderChannels() {
             const key = chKey(c.agency, c.channel);
             const label = channelLabel(c.agency, c.channel).toLowerCase();
             if (q && !label.includes(q) && !a.name.toLowerCase().includes(q)) return false;
-            if (activeOnly && !(c.units > 0 || talkersOn(c.agency, c.channel).length || key === txKey || monitored.has(key))) return false;
+            // A radio or Zello bridge that is connected always shows: its users
+            // are on the air, not units on this row.
+            if (activeOnly && !(c.units > 0 || c.online || talkersOn(c.agency, c.channel).length || key === txKey || monitored.has(key))) return false;
             return true;
         });
         if (!rows.length && (q || !activeOnly)) continue;   // keep the agency (and All Call) when merely quiet
