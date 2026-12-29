@@ -335,7 +335,10 @@ the next pass.
 | TAK Portal agency admins: off unless switched on, and then nothing is read or changed that was not before | `TestPortalAdminSwitchOffIsAsBefore` |
 | TAK Portal agency admins: a group name alone, an agency not approved, ignored or not from the directory, a person the sync did not read as a member, one group with two agency ids, and an old reading give no role | `TestPortalAdminRefusals` |
 | TAK Portal agency admins: leaving the group, or being deactivated, ends the open dashboard sessions at the next pass; a failed read, or one without groups, ends none | `TestPortalAdminLostEndsSessions` |
-| TAK Portal agency admins: the explicit groups win at the same rank; two agencies are resolved the same way each time; password logins, disabled accounts and the sync's own work on the phone account are as before | `TestPortalAdminWithExplicitGroups`, `TestPortalAdminOfTwoAgencies`, `TestPortalAdminExistingGuards` |
+| TAK Portal agency admins: the explicit groups win at the same rank; the first of several agencies is resolved the same way each time; password logins, disabled accounts and the sync's own work on the phone account are as before | `TestPortalAdminWithExplicitGroups`, `TestPortalAdminOfTwoAgencies`, `TestPortalAdminExistingGuards` |
+| Agency switcher: only to an agency the person administers now (the last read recent, the agency still linked), never while disabled; a lost agency leaves the list; the old session and its sockets end at the switch; a page of the old agency cannot act on the new one | `TestAgencySwitch`, `TestAgencySwitchRefusals`, `TestAgencySwitchRoleLoss`, `TestAgencySwitchDisabled`, `TestAgencySwitchClosesSockets`, `TestAgencyPageGuard` |
+| Dispatchers chosen here: admins of the agency only; bound to the permanent identifier; never more than dispatch, never over another role or a password login; ends with the mark, the account, the directory's membership or the sync; a rename keeps it, a move does not | `TestSSODispatchSignIn`, `TestSSODispatchWhoMayMark`, `TestSSODispatchSignInRefusals`, `TestSSODispatchOtherRolesWin`, `TestSSODispatchEnds`, `TestSSODispatchRaise`, `TestSSODispatchRenameAndMove` |
+| A person without a role gets the same answer whether or not they are known, no session, and no route answers with data | `TestSSONoRoleSeesNothing` |
 | Nothing is created for an agency until a super admin approves or links it | `TestDirSyncFirstSyncWaitsForApprovalThenCreates` |
 | Approve all checks the whole list first (single-approval rules, still waiting, each agency and each ID once); one refused row changes nothing; super admins only; at most 200 rows; one pass is asked for | `TestDirSyncApproveAllAppliesAllAndOnePass`, `TestDirSyncApproveAllOneInvalidChangesNothing`, `TestDirSyncApproveAllDuplicatesInList`, `TestDirSyncApproveAllNoLongerWaiting`, `TestDirSyncApproveAllSuperAdminOnly`, `TestDirSyncApproveAllLimits` |
 | Agency user limits and the server's account cap are respected (the rest is skipped and listed) | `TestDirSyncRespectsAgencyLimit` |
@@ -413,7 +416,8 @@ have approved or linked, and to nobody else.
 
 **Turning it on lets TAK Portal decide who administers each synced agency
 here**: whoever can make someone an agency admin there gives them the role
-here too. It never gives super admin or dispatch.
+here too. It never gives super admin or dispatch (for dispatchers see
+"Dispatchers chosen here" below).
 
 What it needs: the sync on, single sign-on set up on the dashboard
 (README, "Dashboard single sign-on") with the **same Authentik** the sync
@@ -442,7 +446,8 @@ tries earlier is asked to try again in a minute, and that try starts a pass.
 | Case | Result |
 |---|---|
 | also in a `meshrelay-...` or super admin group | the highest role wins; at the same rank (agency admin) the explicit group wins, so `meshrelay-<agency>-admins` also picks an agency by hand |
-| agency admin of several agencies in TAK Portal | one per sign-in: the agency of the person's own synced account when it is one of them, else the first by MeshRelay agency ID (byte order). The others are named on the Users page (super admins), and counted in the activity log |
+| agency admin of several agencies in TAK Portal | all of them, one at a time: the sign-in starts in the agency of the person's own synced account when it is one of them, else in the first by MeshRelay agency ID (byte order), and **Working in** at the top of the dashboard's menu changes to another (docs/IDENTITY.md, "Admins of several agencies"). An agency gained later is there after the next sign-in |
+| an agency admin of several agencies loses one of them | the agency they are working in: the session ends at the next successful pass, as below. Another one: it leaves the switcher, and the session goes on |
 | removed from the group, deactivated or deleted in TAK Portal | the next successful pass removes the dashboard login and ends its open sessions; the phone account follows the usual rules |
 | the switch or the sync is turned off on the page | the same, at once |
 | a pass fails, or Authentik sends no groups | nothing ends; sessions run to their usual end |
@@ -456,7 +461,9 @@ password dashboard login, a role set on the account, or a single sign-on
 super admin takes an account out of the sync's hands). A person who
 administers another agency than their own is linked to their own account.
 
-The Users page shows "Agency admin of fire (TAK Portal)" on the account; the
+The Users page shows "Agency admin of fire (TAK Portal)" on the account (super
+admins see every agency the person administers, an agency admin only that
+the person administers the agency they themselves are in); the
 activity log has "from TAK Portal" on the sign-in, and an entry when the role
 ends. A person with no phone account here is only in the activity log.
 
@@ -469,16 +476,31 @@ makes the answers larger; past 256 MiB in total the pass fails and says so.
 
 If Authentik itself guards the dashboard (infra-TAK does: an application in
 front of the dashboard, and the application `meshrelay-oidc` behind the
-sign-in button), the application in front of the dashboard must admit these
-people, or Authentik turns them away before MeshRelay sees them. In
-Authentik: **Customization > Policies > Create > Expression Policy**, then
-bind it to that application (**Applications >** the application **> Policy /
-Group / User Bindings**) next to the binding that is already there, with the
-application's policy engine mode **any** so the existing binding for the
-administrators goes on working. Do the same on `meshrelay-oidc` only if it
-has a binding already: an application with no bindings admits everyone (and
-MeshRelay refuses anyone without a role), and a first binding would narrow
-it to the people the rule names:
+sign-in button), people have to pass Authentik before MeshRelay sees them.
+Which rule belongs on the application in front depends on who should get in:
+
+| | A. Admins only | B. Everyone in the directory |
+|---|---|---|
+| Authentik lets through | TAK Portal agency admins and members of `meshrelay-...` groups | every signed-in user of the directory |
+| who decides who gets a role | Authentik and TAK Portal; MeshRelay decides again | **MeshRelay alone** |
+| dispatchers chosen on the Users page (below) | **cannot get in** | get in |
+| what everybody else sees | Authentik's refusal | MeshRelay's sign-in page, and after single sign-on "No dashboard access" |
+
+**B is needed for dispatchers chosen in MeshRelay.** What it changes: people
+without a role reach MeshRelay's sign-in page, and so its password form.
+MeshRelay is then the only thing between them and the dashboard; Authentik is
+no longer a second barrier in front of it. A person without a role gets no
+session and no data: only a page saying that their agency's administrator
+gives access, with a link to the phone setup page when that is on. The answer
+is the same whether or not MeshRelay knows them. The password form keeps its
+own limits on wrong passwords. Take A when nobody is chosen as a dispatcher
+here.
+
+**A**: in Authentik, **Customization > Policies > Create > Expression
+Policy**, then bind it to the application in front (**Applications >** the
+application **> Policy / Group / User Bindings**) next to the binding that is
+already there, with the application's policy engine mode **any** so the
+existing binding for the administrators goes on working:
 
 ```python
 return (
@@ -487,12 +509,73 @@ return (
 )
 ```
 
-This only opens the door; which role a person gets, if any, is decided by the
-rules above. Checked on Authentik 2026.8 with the application's own policy
-check: agency admins and Authentik's administrators pass, other people do
-not. Test it with the application's **Check access** for one agency admin
-and one ordinary user. An infra-TAK update may set its own bindings again;
-check them after one.
+**B**: the same way, with a policy that admits every signed-in user, or an
+application with no bindings (it admits everyone who can sign in). Service
+accounts and users from outside need no way in, so this is the better rule:
+
+```python
+return request.user.is_active and request.user.type == "internal"
+```
+
+Either way, touch `meshrelay-oidc` only if it has a binding already: an
+application with no bindings admits everyone (and MeshRelay refuses anyone
+without a role), and a first binding would narrow it to the people the rule
+names. If it has one, it needs the same rule as the application in front.
+
+The rules only open the door; which role a person gets, if any, is decided by
+MeshRelay. Rule A was checked on Authentik 2026.8 with the application's own
+policy check: agency admins and Authentik's administrators pass, other people
+do not. Rule B has not been checked on a live Authentik yet. Test yours with
+the application's **Check access** for one agency admin and one ordinary
+user. An infra-TAK update may set its own bindings again; check them after
+one.
+
+## Dispatchers chosen here
+
+Everyone the sync manages is a **plain user**: a phone account, no dashboard
+and no Command console. There is nothing to set for that. An agency admin (for
+their own agency) or a super admin makes a person a **dispatcher** by setting
+their **Role** on the Users page to **Dispatch (console access only)**. The
+person then signs in with their TAK Portal account through single sign-on and
+gets the Command console of that agency. No group is needed in Authentik;
+MeshRelay only reads the directory, as before. Setting the role back to
+**User** makes them a plain user again and closes their console at once.
+
+Dispatch is in that list only for people the directory manages, and greyed out
+while the person cannot be one. For anybody else, a dispatcher is a login with
+a password of its own: **Create New User**, role Dispatch. Agency admins can
+choose between User and Dispatch on a directory account; Admin stays with
+super admins.
+
+Authentik has to let these people through: rule B above. Single sign-on and
+the subject mode are as for TAK Portal agency admins ("What it needs" above);
+the `takportal_agency_admins` setting is not needed.
+
+At a sign-in **all** of these must hold:
+
+1. the token's `sub` is the `uid` or `uuid` of an active, ordinary user the
+   sync read at most 15 minutes ago (or three intervals, if that is longer);
+2. the directory puts that user in an agency linked here;
+3. the person's own account here, managed by the sync, is marked in that
+   agency.
+
+| Case | Result |
+|---|---|
+| also an agency admin in TAK Portal, or in a `meshrelay-...` or super admin group | that role: the mark counts only for a person with no other role |
+| dispatcher in two agencies | not possible this way: a person has one account here, in one agency, and is marked on it. `meshrelay-<agency>-dispatch` groups work as before |
+| made Admin or Super Admin on the Users page (super admins) | one change: the dashboard password is asked for, the mark goes, the console closes, and they sign in with that password. Without a valid password, or for a disabled account, nothing changes |
+| set back to User; account disabled, deleted or given another external ID here; sync turned off | the login and its sessions end at once |
+| deactivated, removed, or put in another agency in the directory | they end at the next successful pass. A person moved to another agency is not a dispatcher there until marked again |
+| renamed in the directory | nothing ends |
+| a pass fails | nothing ends; a new sign-in is refused once the last good read is too old |
+| the server was restarted | sign-in works after the first pass (15 seconds after the start) |
+| a password dashboard login of the same agency and name | the mark, or the sign-in, is refused: single sign-on never takes it over |
+
+The mark is on the account (`sso_dispatch` in `users.json`), bound to the
+person's permanent identifier. It is not exported or imported. The Users page
+shows Dispatch as the person's role and a marker with who chose them and, when
+the mark is not in effect, why; **Group: Role** lists them together. Making and
+removing one is in the agency's activity log.
 
 ## Phone callsigns
 

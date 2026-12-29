@@ -191,10 +191,14 @@ func (s *Server) buildExport(scope string, withIdentity bool, by string) (*expor
 			}
 			// A pending setup invite stays on this server (setup_invites.go).
 			cp.SetupInvite = nil
+			cp.SSODispatch = nil
 			p.Users = append(p.Users, &cp)
 		}
 	}
 	for _, w := range s.webAdmins {
+		if w.RoleSource == roleSourceChosen {
+			continue // goes with the mark on the account (sso_dispatch.go)
+		}
 		if scope == "" || w.AgencyID == scope {
 			cp := *w
 			p.WebAdmins = append(p.WebAdmins, &cp)
@@ -493,6 +497,7 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 		return nil, errors.New("too many phone keys")
 	}
 	cp := *u
+	cp.SSODispatch = nil // chosen again on the new server (sso_dispatch.go)
 	cp.SetupInvite = nil // never imported: an invite is made on the server it is used on (setup_invites.go)
 	if cp.Role == "" {
 		cp.Role = "user"
@@ -607,11 +612,9 @@ func checkImportWebAdmin(w *WebAdmin) (*WebAdmin, error) {
 	// tak_portal_admins.go: a role from TAK Portal is worked out again at the
 	// person's next sign-in, from this server's own directory.
 	if cp.RoleSource != roleSourcePortal || !cp.SSO {
-		cp.RoleSource, cp.RoleOthers = "", ""
+		cp.RoleSource = ""
 	}
-	if !validFreeText(cp.RoleOthers, 4096) {
-		cp.RoleOthers = ""
-	}
+	cp.Agencies = nil
 	// The disabled state (identity.go) is kept only where it can be
 	// managed: on a dispatch-only login. Any other login's state lives on
 	// its phone account, so a record here could never be cleared.
@@ -779,6 +782,15 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 			fileCurrent[strings.ToLower(userKey(ag, raw.Username))] = true
 		}
 	}
+	// Super admin logins here that the file's own replace.
+	fileLogin := map[string]bool{}
+	if opt.ImportWebAdmins && opt.Replace {
+		for _, raw := range p.WebAdmins {
+			if w, err := checkImportWebAdmin(raw); err == nil && w.AgencyID == "" && !strings.EqualFold(userKey("", w.Username), importer) {
+				fileLogin[strings.ToLower(w.Username)] = true
+			}
+		}
+	}
 	fileFormer := map[string]bool{}
 	for _, raw := range p.Users {
 		it := &planItem{Kind: "user"}
@@ -837,6 +849,14 @@ func (s *Server) planImportLocked(p *exportPayload, opt migrationOptions, import
 			it.Action = "new"
 		}
 		replacing := s.users[it.oldKey] // nil for a new account
+		if u.Role == "super_admin" && !fileLogin[strings.ToLower(u.Username)] {
+			// A super admin login of that name that stays here with no
+			// stored link would count as this account's (identity.go).
+			if o := s.superPasswordLoginOfOtherLocked(u.Username, replacing); o != nil && o.PhoneAccount == "" {
+				skip(it, "a super admin dashboard login of that name is on this server and not linked to this account (rename the account on the other server first)")
+				continue
+			}
+		}
 		if u.ExternalID != "" {
 			ek := u.ExternalSource + "\x00" + u.ExternalID
 			if o := s.userByExternalIDLocked(u.ExternalSource, u.ExternalID); o != nil && o != replacing {

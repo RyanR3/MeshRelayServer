@@ -968,6 +968,16 @@ approved agency here, with no group to make. TAK Portal then decides who
 administers each synced agency. The groups above win at the same rank. See
 docs/DIRECTORY_SYNC.md, "TAK Portal agency admins".
 
+A person the directory sync manages is a plain user (no dashboard, no
+console) until an agency admin or super admin sets their **Role** on the Users
+page to **Dispatch (console access only)**; they then sign in to the Command console through single
+sign-on, with no group to make (docs/DIRECTORY_SYNC.md, "Dispatchers chosen
+here").
+
+An agency admin of several agencies (either way) works in one at a time and
+changes with **Working in** at the top of the dashboard's menu; the Command
+console follows (docs/IDENTITY.md, "Admins of several agencies").
+
 On infra-TAK, Authentik also guards the dashboard: the application in
 front of it must admit these people. Bind this expression policy to it next
 to the existing binding, policy engine mode "any"; leave an application that
@@ -980,6 +990,11 @@ return (
     or ak_is_group_member(request.user, name__startswith="meshrelay-")
 )
 ```
+
+This rule keeps ordinary directory users out, and so dispatchers chosen on
+the Users page. To let those in, admit every signed-in user instead; MeshRelay
+alone then decides who gets a role (the same section has that rule and what it
+changes).
 
 | Setting | Default | Meaning |
 |---|---|---|

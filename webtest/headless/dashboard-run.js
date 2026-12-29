@@ -980,9 +980,8 @@
     ok(anaRow && anaRow.querySelector('.sso-badge').textContent === 'Dispatch for p<b>x</b> (single sign-on)' && !anaRow.querySelector('.sso-badge b'),
        'single sign-on agency escaped');
     const quinnRow = rowOf('quinn');
-    ok(quinnRow && quinnRow.querySelector('.sso-badge').textContent === 'Agency admin of police (TAK Portal)' && /agency admin of this agency in TAK Portal/.test(quinnRow.querySelector('.sso-badge').title)
-       && /Also agency admin in TAK Portal of: ems, <b>sar<\/b>/.test(quinnRow.querySelector('.sso-role-others').textContent) && !quinnRow.querySelector('.sso-role-others b')
-       && !anaRow.querySelector('.sso-role-others'), 'role from TAK Portal labelled, the agencies not used named and escaped');
+    ok(quinnRow && quinnRow.querySelector('.sso-badge').textContent === 'Agency admin of police, ems, <b>sar</b> (TAK Portal)' && /several agencies/.test(quinnRow.querySelector('.sso-badge').title)
+       && !quinnRow.querySelector('.sso-badge b'), 'role from TAK Portal labelled with every agency, escaped');
     const swBtn = (r) => r && [...r.querySelectorAll('button')].find(b => b.textContent === 'Switch to single sign-on');
     ok(!swBtn(rowOf('zoe')) && !swBtn(jdoeRow) && !rowOf('zoe').querySelector('.sso-badge'), 'Switch to single sign-on and the marker only where the server says');
     const olgaRow = rowOf('olga');
@@ -998,6 +997,49 @@
     swBtn(rowOf('olga')).click(); await wait(200);
     ok(window.__idBodies[0] === 'POST /api/users/olga/switch-to-sso?agency=police' && /now signs in to the dashboard through single sign-on/.test($('user-status').textContent),
        'Switch posts and reports: ' + window.__idBodies[0] + ' | ' + $('user-status').textContent);
+    // Dispatchers through single sign-on, chosen here.
+    // The choice is in the row's Role list.
+    const sel = (n) => rowOf(n).querySelector('select.role-select');
+    const opt = (n, v) => sel(n) && [...sel(n).options].find(o => o.value === v);
+    const setRole = async (n, v) => { const x = sel(n); x.value = v; x.dispatchEvent(new Event('change')); await wait(200); };
+    ok(sel('uma').value === 'user' && opt('uma', 'dispatch') && !opt('uma', 'dispatch').disabled && opt('uma', 'dispatch').textContent === 'Dispatch (console access only)'
+       && sel('vic').value === 'dispatch' && sel('wes').value === 'dispatch', 'dispatcher: in the Role list, shown as the role');
+    ok(!opt('zoe', 'dispatch') && !opt('olga', 'dispatch') && opt('xia', 'dispatch').disabled && /Needs an enabled account/.test(opt('xia', 'dispatch').title),
+       'dispatcher: not offered on a local account, greyed out with a hint where not possible');
+    ok(![...document.querySelectorAll('#users-table-body button')].some(b => /dispatcher/i.test(b.textContent)), 'dispatcher: no buttons');
+    const vicBadge = rowOf('vic').querySelectorAll('.sso-badge');
+    ok(vicBadge.length === 1 && vicBadge[0].textContent === 'Dispatcher (single sign-on)' && /Chosen by ch<b>ief<\/b>/.test(vicBadge[0].title), 'dispatcher: one marker, who chose it, escaped');
+    ok(/not in effect/.test(rowOf('wes').querySelector('.sso-badge').textContent) && /last read too long ago/.test(rowOf('wes').querySelector('.sso-badge').title), 'dispatcher: not in effect, and why');
+    setUsersGroup('role'); await wait(50);
+    const dispGroup = [...document.querySelectorAll('#users-table-body .group-label')].find(g => g.textContent === 'Dispatch');
+    ok(dispGroup && /^2 users/.test(dispGroup.nextElementSibling.textContent), 'dispatcher: grouped by role under Dispatch');
+    setUsersGroup('none'); await wait(50);
+    window.__idBodies = [];
+    window.confirm = (m) => { confirms.push(String(m)); return false; };
+    await setRole('uma', 'dispatch');
+    ok(window.__idBodies.length === 0 && /Command console of this agency/.test(confirms[confirms.length - 1]) && sel('uma').value === 'user', 'dispatcher: asks first; Cancel puts the list back');
+    await setRole('vic', 'user');
+    ok(window.__idBodies.length === 0 && sel('vic').value === 'dispatch', 'dispatcher: removing asks first too');
+    await setRole('vic', 'admin');
+    ok(window.__idBodies.length === 0 && sel('vic').value === 'dispatch' && /admin instead/.test(confirms[confirms.length - 1]), 'dispatcher: raising asks first');
+    window.confirm = () => true;
+    await setRole('uma', 'dispatch');
+    ok(window.__idBodies[0] === 'PUT /api/users/uma/sso-dispatch?agency=police {"dispatcher":true}' && /is a dispatcher now/.test($('user-status').textContent), 'dispatcher: made: ' + window.__idBodies[0]);
+    await setRole('vic', 'user');
+    ok(window.__idBodies[1] === 'PUT /api/users/vic/sso-dispatch?agency=police {"dispatcher":false}', 'dispatcher: removed: ' + window.__idBodies[1]);
+    window.__dispatchRefuse = true;
+    await setRole('uma', 'dispatch');
+    ok(/Not changed: this <b>account<\/b> is disabled/.test($('user-status').textContent) && !$('user-status').querySelector('b') && sel('uma').value === 'user', 'dispatcher: a refusal is shown, escaped, and the list goes back');
+    window.__dispatchRefuse = false;
+    const prompt0 = window.prompt;
+    window.__idBodies = [];
+    window.prompt = () => null;
+    await setRole('vic', 'admin');
+    ok(window.__idBodies.length === 1 && sel('vic').value === 'dispatch', 'dispatcher: raised without a password: the list goes back');
+    window.prompt = () => 'a-long-password-1';
+    await setRole('vic', 'admin'); await wait(200);
+    ok(window.__idBodies[2] === 'PUT /api/users/vic/role?agency=police {"role":"admin","password":"a-long-password-1"}', 'dispatcher: raised in one change: ' + window.__idBodies[2]);
+    window.prompt = prompt0;
     window.confirm = realConfirm;
     const realPrompt = window.prompt;
     let prompted = 0;
@@ -1014,6 +1056,8 @@
     const agencyTable = $('users-table-body').textContent;
     ok(!/super admin/i.test(agencyTable) && !/jdoe/.test(agencyTable) && /zoe/.test(agencyTable) && /Agency admin of police \(single sign-on\)/.test(agencyTable),
        'agency admin\'s Users page: no super admin');
+    ok(!sel('uma').disabled && !opt('uma', 'dispatch').disabled && opt('uma', 'admin').disabled && sel('xia').disabled && !sel('zoe').disabled && !opt('zoe', 'admin').disabled,
+       'agency admin: User or Dispatch on a directory account, nothing more');
     currentRole = roleWas;
     window.__ssoUsers = false; fetchUsers(); await wait(300);
     // Edit: the identity panel, release, external ID.
@@ -1353,6 +1397,42 @@
     ['self-enroll-status', 'guest-invites-status', 'tak-status-msg'].forEach(id => { $(id).closest('.panel').style.display = 'none'; });
     settingsApplyTabs();
     ok($('settings-tabs').hidden && !sgroup('talk').hidden, 'one group left: tab bar hidden, that group shown');
+
+    // The agency switcher: only with two agencies or more.
+    const swBox = $('agency-switch'), swSel = $('agency-switch-select'), swErr = $('agency-switch-error');
+    ok(swBox.hidden && !swBox.offsetParent, 'agency switcher: not shown to a super admin');
+    currentAgencyId = 'fire';
+    showAgencySwitch(undefined);
+    ok(swBox.hidden, 'agency switcher: not shown with one agency');
+    const two = [{ id: 'ems', name: 'EMS <b>x</b>' }, { id: 'fire', name: 'Fire Dept' }];
+    window.__agencySession = { role: 'agency_admin', agency_id: 'fire', agencies: two };
+    showAgencySwitch(two);
+    ok(!swBox.hidden && swBox.offsetParent && swSel.value === 'fire' && swSel.options.length === 2 && swSel.options[0].textContent === 'EMS <b>x</b> (ems)'
+       && !swSel.querySelector('b'), 'agency switcher: shows the agency worked in, names escaped');
+    let loads = 0;
+    const realLoad = loadForNewAgency;
+    loadForNewAgency = () => { loads++; };
+    window.__agencyRefuse = true;
+    swSel.value = 'ems'; swSel.dispatchEvent(new Event('change')); await wait(300);
+    ok(loads === 0 && swSel.value === 'fire' && !swSel.disabled && !swErr.hidden && /<b>that<\/b>/.test(swErr.textContent) && !swErr.querySelector('b'),
+       'agency switcher: a refusal is shown and the choice goes back: ' + swErr.textContent);
+    window.__agencyRefuse = false;
+    swSel.value = 'ems'; swSel.dispatchEvent(new Event('change')); await wait(300);
+    const post = window.__agencyPosts[window.__agencyPosts.length - 1];
+    ok(loads === 1 && window.__agencyPosts.length === 2 && post.body.agency === 'ems' && Object.keys(post.body).length === 1 && post.page === 'fire',
+       'agency switcher: posts the agency, names its own page, loads again');
+    ok(/^done /.test(localStorage.getItem('meshrelay_agency_switch')), 'agency switcher: other tabs are told');
+    // Another tab switched: this page loads again.
+    agencySwitchUntil = 0; swSel.disabled = false; loads = 0;
+    window.__agencySession = { role: 'agency_admin', agency_id: 'ems', agencies: two };
+    window.dispatchEvent(new StorageEvent('storage', { key: 'meshrelay_agency_switch', newValue: 'done 1' })); await wait(200);
+    ok(loads === 1, 'agency switcher: a switch in another tab loads this page again');
+    // One agency lost: the control goes.
+    window.__agencySession = { role: 'agency_admin', agency_id: 'fire' };
+    await refreshAgencySwitch();
+    ok(loads === 1 && swBox.hidden, 'agency switcher: gone when one agency is left');
+    loadForNewAgency = realLoad; clearInterval(agencySwitchTimer);
+    currentAgencyId = ''; window.__agencySession = null;
     currentRole = roleBefore;
 
     // Every JSON body the dashboard sent above was labelled application/json.

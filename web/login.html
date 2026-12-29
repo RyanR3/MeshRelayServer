@@ -94,6 +94,15 @@
     <div class="login-card">
         <img src="logo.png" alt="MeshRelay" class="login-logo">
         <h1>MeshRelay</h1>
+        <!-- Signed in at the identity provider, no role here (oidc.go oidcNoRole) -->
+        <div id="noRole" style="display:none">
+            <p id="noRoleTitle" style="color:#E6EDF3;font-weight:600">No dashboard access</p>
+            <p id="noRoleText" style="line-height:1.5"></p>
+            <p id="noRoleEnroll" style="display:none;line-height:1.5">Looking for MeshRelay on your phone? <a href="/enroll" style="color:#58A6FF">Set up your phone</a></p>
+            <button class="login-btn" onclick="ssoLogin()">Try again</button>
+            <button id="noRoleOther" class="login-btn" style="background:#21262D;border:1px solid #30363D;margin-top:10px" onclick="showSignInForm()">Sign in with a password</button>
+        </div>
+        <div id="signInForm">
         <p>Sign in to access the dashboard</p>
         <div id="error" class="login-error"></div>
         <input type="text" id="agency" class="login-input" placeholder="Agency ID">
@@ -105,6 +114,7 @@
                 <span style="flex:1;height:1px;background:#30363D"></span>or<span style="flex:1;height:1px;background:#30363D"></span>
             </div>
             <button id="ssoBtn" class="login-btn" style="background:#21262D;border:1px solid #30363D" onclick="ssoLogin()">Sign in with SSO</button>
+        </div>
         </div>
     </div>
     <script>
@@ -184,8 +194,18 @@
             document.getElementById('ssoBox').style.display = 'block';
         })
         .catch(() => {});
-        const ssoError = new URLSearchParams(window.location.search).get('sso_error');
-        if (ssoError) {
+        function showSignInForm() {
+            document.getElementById('noRole').style.display = 'none';
+            document.getElementById('signInForm').style.display = '';
+        }
+        const query = new URLSearchParams(window.location.search);
+        const ssoError = query.get('sso_error');
+        if (ssoError && query.get('no_role') === '1') {
+            document.getElementById('noRoleText').textContent = ssoError;  // textContent: never HTML
+            if (query.get('enroll') === '1') document.getElementById('noRoleEnroll').style.display = '';
+            document.getElementById('signInForm').style.display = 'none';
+            document.getElementById('noRole').style.display = '';
+        } else if (ssoError) {
             const errorEl = document.getElementById('error');
             errorEl.textContent = ssoError;  // textContent: never HTML
             errorEl.style.display = 'block';
@@ -195,7 +215,7 @@
         fetch('/api/session', { credentials: 'same-origin' })
         .then(r => r.json().catch(() => null))
         .then(data => {
-            if (data && data.status === 'ok') {
+            if (data && data.status === 'ok' && !ssoError) {
                 window.location.href = afterLogin(data.role);
             } else if (data && data.ended) {
                 // Why this browser was signed out (e.g. the account signed in

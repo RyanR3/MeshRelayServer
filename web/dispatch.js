@@ -160,6 +160,42 @@ function tickClock() {
     document.getElementById('clock-date').textContent = d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
+// ─── Agency switcher ───────────────────────────────────────────────────────
+// An admin of several agencies changes the agency on the dashboard (server
+// agency_switch.go). The session then belongs to the other agency: this
+// console loads again for it, and never acts there with this page's lists.
+
+let currentRole = '';
+const plainFetch = window.fetch.bind(window);
+window.fetch = function (url, options = {}) {
+    // Own server only: never on the media server's requests.
+    if (currentRole !== 'agency_admin' || !currentAgency || typeof url !== 'string' || !/^\/(?!\/)/.test(url)) return plainFetch(url, options);
+    const headers = new Headers(options.headers || {});
+    headers.set('X-MeshRelay-Agency', currentAgency);
+    return plainFetch(url, { ...options, headers });
+};
+
+function loadForNewAgency() { location.reload(); }
+
+// The new cookie may reach the browser a moment after this console is
+// closed: tries times, half a second apart.
+async function reloadIfAgencyChanged(tries) {
+    for (let i = 0; i < tries; i++) {
+        try {
+            const r = await plainFetch('/api/session', { credentials: 'same-origin', cache: 'no-store' });
+            if (r.ok) {
+                const d = await r.json();
+                if ((d.agency_id || '') !== currentAgency) { loadForNewAgency(); return; }
+            }
+        } catch (_) { /* the reconnect goes on */ }
+        await new Promise(res => setTimeout(res, 500));
+    }
+}
+
+window.addEventListener('storage', (e) => {
+    if (e.key === 'meshrelay_agency_switch' && /^done /.test(e.newValue || '') && currentRole === 'agency_admin') reloadIfAgencyChanged(4);
+});
+
 async function checkSession() {
     try {
         const r = await fetch('/api/session', { credentials: 'same-origin' });
@@ -175,6 +211,7 @@ async function checkSession() {
             return;
         }
         currentAgency = data.agency_id || '';
+        currentRole = data.role;
         currentUsername = data.username || '';
         document.getElementById('dispatch-agency-label').textContent = currentAgency ? '' : 'All agencies';
         document.getElementById('dispatch-user-label').textContent = currentUsername;
@@ -193,7 +230,8 @@ function connectDispatchWS() {
     if (ws) { try { ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null; ws.close(); } catch (_) {} }
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/ws/dispatch`);
+    ws = new WebSocket(`${proto}//${location.host}/ws/dispatch`
+        + (currentRole === 'agency_admin' && currentAgency ? `?session_agency=${encodeURIComponent(currentAgency)}` : ''));
     ws.binaryType = 'arraybuffer';
     setWsStatus('connecting');
 
@@ -207,6 +245,8 @@ function connectDispatchWS() {
         if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
         if (wsClosedFor === 'superseded') { setWsStatus('superseded'); return; }   // the other tab has it now
         if (wsClosedFor === 'session') { window.location.href = '/login.html?next=/command'; return; }
+        if (currentRole === 'agency_admin') reloadIfAgencyChanged(wsClosedFor === 'switched' ? 10 : 1);
+        wsClosedFor = '';
         setWsStatus('error');
         wsReconnectTimer = setTimeout(connectDispatchWS, 3000);
     };

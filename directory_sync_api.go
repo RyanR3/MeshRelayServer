@@ -436,6 +436,9 @@ func (s *Server) handleDirSyncSettings(w http.ResponseWriter, r *http.Request) {
 	if !next.portalAdminsOn() {
 		s.endLostPortalRoles("a super admin turned it off")
 	}
+	if !next.Enabled {
+		s.endLostSSODispatch("a super admin turned the directory sync off")
+	}
 	saveErr := s.saveConfig()
 
 	by := dirSessionName(r, s)

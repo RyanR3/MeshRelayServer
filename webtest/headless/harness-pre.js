@@ -62,7 +62,9 @@ window.fetch = async (url, opts) => {
     if (window.__bc.mode === '404') return new Response('', { status: 404 });
     return new Response('v=0 answer', { status: 201, headers: { Location: '/units/medic5/whep/session-1' } });
   }
+  if (String(url).startsWith('/api/session') && window.__session) return window.__session();
   if (String(url).startsWith('/api/session')) return new Response(JSON.stringify({ role: 'dispatch', agency_id: 'ag', username: 'disp' }), { status: 200 });
+  if (url === '/api/header-test') { window.__pageHeader = new Headers(opts.headers || {}).get('X-MeshRelay-Agency'); return new Response('{}', { status: 200 }); }
   if (String(url).startsWith('/api/dispatch/shared-channels')) {
     const q = new URLSearchParams(String(url).split('?')[1] || '');
     window.__sharedQueries.push(q.get('q'));

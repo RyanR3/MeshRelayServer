@@ -320,6 +320,9 @@ type UserAccount struct {
 	// never leaves the server (export and import drop it, migration.go).
 	// Replaced, never changed in place (except its in-memory count).
 	SetupInvite *SetupInvite `json:"setup_invite,omitempty"`
+	// SSODispatch: the person is a dispatcher of this agency through single
+	// sign-on, chosen on the Users page (sso_dispatch.go). Never exported.
+	SSODispatch *ssoDispatch `json:"sso_dispatch,omitempty"`
 	// MCX Step 2 note: the derived MCX identity (<callsign>@<agency>.<mcptt_domain>)
 	// is NOT stored — it's computed on demand (see userMCXID / GetUsers) and added
 	// to API responses. The plain Username remains the display name + routing key.
@@ -367,6 +370,9 @@ type WebSession struct {
 	pwHash    string       // dashboard hash at login; a change revokes the session
 	createdAt time.Time    // absolute lifetime starts here
 	lastSeen  atomic.Int64 // unix nanos of the last authenticated activity
+	// ended closes when the session was replaced by one in another agency
+	// (agency_switch.go): its sockets close at once.
+	ended chan struct{}
 }
 
 // DispatchConn represents an active dispatch browser WebSocket connection.
@@ -388,7 +394,8 @@ type DispatchConn struct {
 }
 
 // end asks the connection to close, telling the browser why ("superseded":
-// opened in another tab or window; "session": signed out or changed).
+// opened in another tab or window; "session": signed out or changed;
+// "switched": now in another agency, agency_switch.go).
 func (dc *DispatchConn) end(why string) {
 	dc.doneOnce.Do(func() {
 		dc.doneWhy = why
@@ -3945,7 +3952,7 @@ func (s *Server) UpdateUserRole(agencyID, username, newRole string, dashboardPas
 // updateUserRole is UpdateUserRole that also says when the account was
 // linked to its person's single sign-on login instead of getting a password
 // login (sso_switch.go).
-func (s *Server) updateUserRole(agencyID, username, newRole string, dashboardPassword ...string) (ssoLinked bool, _ error) {
+func (s *Server) updateUserRole(agencyID, username, newRole string, dashboardPassword ...string) (ssoLinked bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -3962,6 +3969,24 @@ func (s *Server) updateUserRole(agencyID, username, newRole string, dashboardPas
 	// Its person's single sign-on login, also before the role changes (a
 	// super admin's belongs to the account only once it is a super admin).
 	_, sso := s.ssoLoginOfUserLocked(user)
+	if newRole == "super_admin" {
+		// Before the role changes (identity.go).
+		if other := s.superPasswordLoginOfOtherLocked(username, user); other != nil {
+			return false, errSuperLoginOfOther(username, other)
+		}
+	}
+	if (newRole == "admin" || newRole == "super_admin") && user.SSODispatch != nil {
+		// A dispatcher through single sign-on: the new role takes the
+		// mark's place, all or nothing (sso_dispatch.go).
+		done, refusal := s.replaceSSODispatchLocked(user)
+		if refusal != nil {
+			return false, refusal
+		}
+		defer func() { done(err) }()
+		if sso != nil && sso.RoleSource == roleSourceChosen {
+			sso = nil
+		}
+	}
 	user.Role = newRole
 
 	// Handle web admin entry changes.
@@ -4171,6 +4196,7 @@ func (s *Server) removeUserLocked(agencyID, username string, by ...string) ([]ex
 	}
 
 	s.endSetupInviteLocked(user, "setup_invite_cancelled", "the account was deleted"+byNote(by)) // setup_invites.go
+	s.dropSSODispatchLocked(user)                                                                // sso_dispatch.go
 	delete(s.users, key)
 	// A new account later made under this name must not inherit a grant to
 	// key an LMR radio (lmr_tx_policy.go), nor a dashboard login's link to
@@ -4316,21 +4342,23 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 			u["external_id"] = user.ExternalID
 			u["external_source"] = user.ExternalSource
 			s.directoryUserSummaryLocked(u, user) // directory_sync_api.go
+			s.ssoDispatchSummaryLocked(u, user)   // sso_dispatch.go
 		}
 		if b := s.lmrBridgeByUsername(user.AgencyID, user.Username); b != nil {
 			u["lmr_gateway"] = b.displayName()
 		}
 		// The role the person has on the dashboard through single sign-on
 		// (it comes from the provider's groups, not from this account's role).
-		if r, ok := ssoOf[user]; ok {
+		// An agency admin is not told that the person administers another
+		// agency (agency_switch.go).
+		if r, ok := ssoOf[user]; ok && (callerRole != "agency_admin" || r.a.AgencyID == callerAgency) {
 			u["sso_role"] = r.a.Role
 			u["sso_agency"] = r.a.AgencyID
 			if r.a.RoleSource != "" {
 				u["sso_role_source"] = r.a.RoleSource
-				// Which other agencies there are is not an agency admin's business.
-				if r.a.RoleOthers != "" && callerRole != "agency_admin" {
-					u["sso_role_others"] = r.a.RoleOthers
-				}
+			}
+			if o := r.a.otherAgencies(); len(o) > 0 && callerRole != "agency_admin" {
+				u["sso_role_others"] = strings.Join(o, ", ")
 			}
 		}
 		if canSwitch {
@@ -4350,6 +4378,9 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 		}
 		if callerRole == "agency_admin" && admin.AgencyID != callerAgency {
 			continue
+		}
+		if admin.RoleSource == roleSourceChosen && s.linkedUserLocked(admin) != nil {
+			continue // shown on the person's own account (sso_dispatch.go)
 		}
 		users = append(users, map[string]interface{}{
 			"username":   admin.Username,
@@ -4396,11 +4427,13 @@ type WebAdmin struct {
 	// provider changed. Empty for every other login.
 	PhoneAccount string `json:"phone_account,omitempty"`
 	// RoleSource "takportal": the role of this single sign-on login comes
-	// from TAK Portal's agency admin group (tak_portal_admins.go). RoleOthers:
-	// the other MeshRelay agencies the person administers there (IDs,
-	// comma-separated), which are not used.
+	// from TAK Portal's agency admin group (tak_portal_admins.go). "chosen":
+	// a dispatcher chosen on the Users page (sso_dispatch.go).
 	RoleSource string `json:"role_source,omitempty"`
-	RoleOthers string `json:"role_others,omitempty"`
+	// Agencies: every agency the person of this single sign-on login is
+	// agency admin of, this one included (agency_switch.go). Replaced as a
+	// whole, never changed in place.
+	Agencies []ssoAgency `json:"sso_agencies,omitempty"`
 }
 
 func (s *Server) loadWebAdmins() {
@@ -4784,6 +4817,11 @@ func (s *Server) addUser(username, name, password, agencyID, role string, pw *Ve
 	if role == "super_admin" && s.superAdminLoginTakenLocked(username, nil) {
 		// Its dashboard login has no agency: keyed ":name" (identity.go).
 		return "", fmt.Errorf("a super admin dashboard login named %s already exists", username)
+	}
+
+	if role == "admin" && findKeyFold(s.webAdmins, key) != "" {
+		// Never written over (the page's own check runs before the lock).
+		return "", fmt.Errorf("a dashboard login named %s already exists in agency %s", username, agencyID)
 	}
 
 	agency, exists := s.agencies[agencyID]
@@ -5475,6 +5513,7 @@ func (s *Server) DeleteGuestEvent(eventID string) error {
 			}
 		}
 		delete(s.agencies, ev.AgencyID)
+		s.dropSSOAgencyLocked(ev.AgencyID) // agency_switch.go
 	}
 
 	// Remove the auto-created mutual-aid link (agency bridge) for this event so

@@ -1013,7 +1013,8 @@ function setAgencyFloorControl(agencyId, policy, el) {
 // Connect to WebSocket
 function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const wsUrl = `${protocol}//${window.location.host}/ws`
+        + (currentAgencyId ? `?session_agency=${encodeURIComponent(currentAgencyId)}` : '');
 
     ws = new WebSocket(wsUrl);
 
@@ -1049,6 +1050,8 @@ function connectWebSocket() {
             stopReconnecting();
             return;
         }
+
+        reloadIfAgencyChanged();
 
         // Attempt to reconnect every 3 seconds, reload page after 5 failures
         if (!reconnectInterval) {
@@ -1394,7 +1397,7 @@ function sortUsers(list) {
         username: u => (u.username || '').toLowerCase(),
         status: u => (isUserOnline(u) ? 1 : 0),
         agency: u => (u.agency_id || 'default').toLowerCase(),
-        role: u => ROLE_ORDER[u.role || 'user'] ?? 9,
+        role: u => ROLE_ORDER[shownRole(u)] ?? 9,
         last_login: u => (isUserOnline(u) ? Date.now() + 1 : userTime(u.last_login)),
         created: u => userTime(u.created_at),
     }[key] || (u => userLabel(u));
@@ -1403,6 +1406,12 @@ function sortUsers(list) {
         const c = (typeof va === 'string') ? cmpText(va, vb) : (va - vb);
         return (c * dir) || cmpText(userLabel(a), userLabel(b));
     });
+}
+
+// The role the Users page shows: a directory person chosen as a dispatcher
+// (sso_dispatch.go) has the account role "user" and the console.
+function shownRole(u) {
+    return u.sso_dispatch ? 'dispatch' : (u.role || 'user');
 }
 
 // Group key + label for the current grouping, or null when not grouping.
@@ -1415,7 +1424,7 @@ function userGroupOf(u) {
             return { id: 'agency:' + a, label: ag && ag.name && ag.name !== a ? `${ag.name} (${a})` : a, order: a.toLowerCase() };
         }
         case 'role': {
-            const r = u.role || 'user';
+            const r = shownRole(u);
             const names = { super_admin: 'Super Admins', admin: 'Admins', dispatch: 'Dispatch', user: 'Users' };
             return { id: 'role:' + r, label: names[r] || r, order: ROLE_ORDER[r] ?? 9 };
         }
@@ -1722,20 +1731,35 @@ function renderUsersTable(items) {
         // person (sso_switch.go): the role comes from the provider's groups
         // and is not set here.
         const ssoSuper = user.sso_role === 'super_admin';
+        // Dispatch is offered only for a person the directory manages: it is
+        // a mark for their single sign-on, not an account role. (A local
+        // dispatcher is a login of its own: Create New User.) An agency admin
+        // changes only that on a directory account.
+        const chosen = user.sso_dispatch;
+        const canDispatch = !!chosen || (user.can_sso_dispatch === true && user.sso_role !== 'agency_admin');
+        const dirLocked = dirOwned && currentRole !== 'super_admin';
+        const dirLockedHint = 'Managed by the directory: only a super admin can make this person an admin';
+        const dispatchOpt = !(canDispatch || dirOwned) ? ''
+            : `<option value="dispatch" ${chosen ? 'selected' : ''} ${canDispatch ? '' : 'disabled title="Needs an enabled account with the role User, no password dashboard login, and single sign-on and the directory sync set up for this agency"'}>Dispatch (console access only)</option>`;
         const roleCell = isDispatch
             ? `<span class="link-status" style="background:rgba(31,111,235,0.15);color:#58A6FF;border-color:rgba(31,111,235,0.3);">Dispatch</span>`
             : ssoSuper
-            ? `<span class="sso-badge sso-role" title="${escapeHtml('This person is a super admin through single sign-on. The role comes from the identity provider\'s groups and cannot be changed here: change the groups at the identity provider.')}">Super admin (single sign-on)</span>`
-            : `<select class="role-select" ${dirOwned && currentRole !== 'super_admin' ? 'disabled title="Managed by the directory: only a super admin can change its role"' : ''} onchange="updateUserRole(${jsArg(user.username)}, this.value, ${jsArg(user.agency_id || 'default')})" data-current="${escapeHtml(role)}">
-                    <option value="user" ${role === 'user' ? 'selected' : ''}>User</option>
-                    <option value="admin" ${role === 'admin' ? 'selected' : ''}>Admin</option>
+            ? `<span class="sso-badge sso-role" title="${escapeHtml('This person is a super admin through single sign-on. The role comes from the identity provider\'s groups and cannot be changed here: change the groups at the identity provider.')}">Super admin (single sign-on)</span>${chosen ? `
+               <select class="role-select" title="Their role here once they are no longer a super admin through single sign-on" onchange="changeUserRole(this, ${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})" data-current="dispatch"><option value="user">User</option>${dispatchOpt}</select>` : ''}`
+            : `<select class="role-select" ${dirLocked ? (canDispatch ? `title="${dirLockedHint}"` : `disabled title="${dirLockedHint}"`) : ''} onchange="changeUserRole(this, ${jsArg(user.username)}, ${jsArg(user.agency_id || 'default')})" data-current="${escapeHtml(shownRole(user))}">
+                    <option value="user" ${role === 'user' && !chosen ? 'selected' : ''}>User</option>
+                    ${dispatchOpt}
+                    <option value="admin" ${role === 'admin' ? 'selected' : ''} ${dirLocked ? 'disabled' : ''}>Admin</option>
                     ${superAdminOpt}
                </select>`;
         // How the person reaches the dashboard through single sign-on (the
         // server works it out, sso_switch.go): that role, not this account's.
-        const ssoBadge = user.sso_role && !ssoSuper
-            ? `<div><span class="sso-badge" title="${escapeHtml(ssoRoleTitle(user))}">${escapeHtml(ssoRoleLabel(user.sso_role, user.sso_agency))} (${user.sso_role_source === 'takportal' ? 'TAK Portal' : 'single sign-on'})</span>${user.sso_role_others
-                ? `<div class="sso-role-others" style="color:#8B949E; font-size:12px; white-space:normal;">Also agency admin in TAK Portal of: ${escapeHtml(user.sso_role_others)} (one agency per sign-in)</div>` : ''}</div>`
+        const ssoBadge = user.sso_role && !ssoSuper && user.sso_role_source !== 'chosen'
+            ? `<div><span class="sso-badge" title="${escapeHtml(ssoRoleTitle(user))}">${escapeHtml(ssoRoleLabel(user.sso_role, user.sso_agency + (user.sso_role_others ? ', ' + user.sso_role_others : '')))} (${user.sso_role_source === 'takportal' ? 'TAK Portal' : 'single sign-on'})</span></div>`
+            : '';
+        // A dispatcher through single sign-on, chosen here (sso_dispatch.go).
+        const dispatchBadge = chosen
+            ? `<div><span class="sso-badge" title="${escapeHtml(`Signs in to the Command console through single sign-on. Chosen by ${chosen.by || '?'}${chosen.at ? ' on ' + new Date(chosen.at).toLocaleString() : ''}.${chosen.inactive ? ' Not in effect now: ' + chosen.inactive + '.' : ''}`)}">Dispatcher (single sign-on)${chosen.inactive ? ', not in effect' : ''}</span></div>`
             : '';
         // Retire the password dashboard login so single sign-on lets the
         // person in (super admins; the server says when it applies).
@@ -1765,7 +1789,7 @@ function renderUsersTable(items) {
                 ${anyDir ? `<td class="nowrap">${dirCallsignCell}</td>` : ''}
                 <td style="text-align: center;">${statusDot}</td>
                 ${agencyCol}
-                <td>${roleCell}${ssoBadge}</td>
+                <td>${roleCell}${ssoBadge}${dispatchBadge}</td>
                 <td class="nowrap">${lastLogin}</td>
                 <td class="nowrap">${created}</td>
                 <td>
@@ -2786,6 +2810,10 @@ function deleteUser(username, agency) {
 // Where a role through single sign-on comes from: TAK Portal's agency admins
 // (tak_portal_admins.go) or the provider's MeshRelay groups.
 function ssoRoleTitle(user) {
+    if (user.sso_role_others) {
+        return 'This person is an agency admin of several agencies through single sign-on, works in one at a time and changes over with the agency switcher. '
+            + 'The role follows TAK Portal or the identity provider\'s groups, not the role set here.';
+    }
     return user.sso_role_source === 'takportal'
         ? 'This person is an agency admin of this agency in TAK Portal and signs in to the dashboard through single sign-on. The role follows TAK Portal, not the role set here.'
         : 'This person signs in to the dashboard through single sign-on. The role comes from the identity provider\'s groups, not from the role set here.';
@@ -2796,6 +2824,38 @@ function ssoRoleLabel(role, agency) {
     if (role === 'agency_admin') return `Agency admin of ${agency}`;
     if (role === 'dispatch') return `Dispatch for ${agency}`;
     return role;
+}
+
+// The Role list of a row. It goes back to the role the server gave until the
+// change is made: a cancelled or refused one never stays on the page.
+function changeUserRole(select, username, agency) {
+    const role = select.value, was = select.dataset.current;
+    select.value = was;
+    if (role === was) return;
+    if (role === 'dispatch') return setSSODispatch(username, agency, true);
+    if (was === 'dispatch') {
+        if (role === 'user') return setSSODispatch(username, agency, false);
+        if (!confirm(`"${username}" is a dispatcher through single sign-on now.\n\nWith the new role they are an admin instead: their open console closes, and they sign in with a dashboard password you choose next.`)) return;
+    }
+    updateUserRole(username, role, agency);
+}
+
+function setSSODispatch(username, agency, on) {
+    if (!confirm(on
+        ? `Make "${username}" a dispatcher of ${agency}?\n\nThey sign in with their single sign-on (TAK Portal) account and get the Command console of this agency: its map, channels, messages and recordings. They get no dashboard.`
+        : `Remove "${username}" as a dispatcher of ${agency}?\n\nTheir open console closes now. They are a plain user again: the phone keeps working, no console and no dashboard.`)) return;
+    fetch(`/api/users/${encodeURIComponent(username)}/sso-dispatch?agency=${encodeURIComponent(agency)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dispatcher: on })
+    }).then(r => r.json().catch(() => ({})).then(data => {
+        if (!r.ok) throw new Error(data.error || `Server error (${r.status})`);
+        showStatus('user-status', on ? `"${username}" is a dispatcher now and signs in through single sign-on` : `"${username}" is no longer a dispatcher`, 'success');
+        fetchUsers();
+    })).catch(err => {
+        showStatus('user-status', `Not changed: ${err.message}`, 'error');
+        fetchUsers();
+    });
 }
 
 function switchToSSO(username, agency) {
@@ -2845,11 +2905,12 @@ function updateUserRole(username, newRole, agency, dashboardPassword) {
         }
         showStatus('user-status', `Role updated to "${roleLabel}" for "${username}"`, 'success');
         addLog(`Role updated for "${username}" to ${roleLabel}`, 'success');
+        fetchUsers();
     })
     .catch(err => {
         showStatus('user-status', `Failed to update role: ${err.message}`, 'error');
         addLog(`Failed to update role: ${err.message}`, 'error');
-        fetchUsers(); // Revert the dropdown
+        fetchUsers();
     });
 }
 
@@ -4432,6 +4493,7 @@ function checkSession() {
             pttPort = data.ptt_port || 5000;
             setupInviteMaxHours = data.setup_invite_max_hours || 72;
             applyRoleUI();
+            showAgencySwitch(data.agencies);
             return true;
         })
         .catch(() => {
@@ -4439,6 +4501,93 @@ function checkSession() {
             return false;
         });
 }
+
+// --- Agency switcher (server agency_switch.go) ---
+// An agency admin of several agencies works in one at a time. A switch makes
+// a new session in the other agency and this page loads again from scratch;
+// the browser's other tabs hear of it through localStorage and do the same.
+
+const AGENCY_SWITCH_KEY = 'meshrelay_agency_switch';
+let agencySwitchUntil = 0;      // a switch is under way (here or in another tab) until this time
+let agencySwitchTimer = null;
+
+// From the start: nothing of the previous agency stays in the page.
+function loadForNewAgency() { window.location.replace('/'); }
+
+function agencySwitching() { return Date.now() < agencySwitchUntil; }
+
+function tellAgencySwitch(state) {
+    try { localStorage.setItem(AGENCY_SWITCH_KEY, state + ' ' + Date.now()); } catch (e) {}
+}
+
+function showAgencySwitch(agencies) {
+    const box = document.getElementById('agency-switch');
+    const sel = document.getElementById('agency-switch-select');
+    const list = Array.isArray(agencies) ? agencies : [];
+    box.hidden = list.length < 2;
+    if (!sel.disabled) {
+        sel.textContent = '';
+        list.forEach(a => {
+            const o = document.createElement('option');
+            o.value = a.id;
+            o.textContent = a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id;
+            sel.appendChild(o);
+        });
+        sel.value = currentAgencyId;
+    }
+    sel.onchange = () => switchAgency(sel.value);
+    // An agency lost meanwhile leaves the list without a reload.
+    if (list.length > 1 && !agencySwitchTimer) agencySwitchTimer = setInterval(refreshAgencySwitch, 60000);
+}
+
+function refreshAgencySwitch() {
+    return originalFetch('/api/session', { credentials: 'same-origin', cache: 'no-store' })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => {
+            if (!data || agencySwitching()) return;
+            if ((data.agency_id || '') !== currentAgencyId) { loadForNewAgency(); return; }
+            showAgencySwitch(data.agencies);
+        })
+        .catch(() => {});
+}
+
+function reloadIfAgencyChanged() {
+    if (currentRole === 'agency_admin') refreshAgencySwitch();
+}
+
+function switchAgency(id) {
+    const sel = document.getElementById('agency-switch-select');
+    const err = document.getElementById('agency-switch-error');
+    if (!id || id === currentAgencyId) return Promise.resolve();
+    err.hidden = true;
+    sel.disabled = true;
+    agencySwitchUntil = Date.now() + 15000;
+    tellAgencySwitch('start');
+    return fetch('/api/session/agency', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agency: id })
+    }).then(r => r.json().catch(() => ({})).then(data => {
+        if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+        tellAgencySwitch('done');
+        loadForNewAgency();
+    })).catch(e => {
+        agencySwitchUntil = 0;
+        tellAgencySwitch('failed');
+        sel.disabled = false;
+        sel.value = currentAgencyId;
+        err.textContent = 'Not switched: ' + e.message;
+        err.hidden = false;
+        return refreshAgencySwitch();
+    });
+}
+
+window.addEventListener('storage', (e) => {
+    if (e.key !== AGENCY_SWITCH_KEY || !e.newValue || currentRole !== 'agency_admin') return;
+    const state = e.newValue.split(' ')[0];
+    if (state === 'start') agencySwitchUntil = Date.now() + 15000;
+    else { agencySwitchUntil = 0; refreshAgencySwitch(); }   // loads again when the agency is another one
+});
 
 // Show/hide elements based on role
 function applyRoleUI() {
@@ -5105,9 +5254,23 @@ const originalFetch = window.fetch;
 window.fetch = function(url, options = {}) {
     // Always send cookies so the HttpOnly session cookie rides along
     options.credentials = options.credentials || 'same-origin';
+    // The agency this page was loaded for: the server refuses a request of a
+    // page left open from before a switch (agency_switch.go).
+    if (currentRole === 'agency_admin' && currentAgencyId && typeof url === 'string' && /^\/(?!\/)/.test(url)) {
+        const h = new Headers(options.headers || {});
+        h.set('X-MeshRelay-Agency', currentAgencyId);
+        options.headers = h;
+    }
     return originalFetch(url, options).then(response => {
         const urlStr = url.toString();
-        if (response.status === 401 && !urlStr.includes('/api/session') && !urlStr.includes('/api/login')) {
+        if (response.status === 409 && currentRole === 'agency_admin') {
+            response.clone().json().then(data => {
+                if (data.code === 'agency_changed') loadForNewAgency();
+            }).catch(() => {});
+        }
+        // While a switch is under way the old session has ended and the new
+        // cookie is on its way: no trip to the sign-in page.
+        if (response.status === 401 && !agencySwitching() && !urlStr.includes('/api/session') && !urlStr.includes('/api/login')) {
             window.location.href = '/login.html';
         }
         // Handle must_change_password (403) — bounce to password-change screen

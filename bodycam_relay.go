@@ -49,6 +49,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
@@ -517,10 +518,15 @@ func bcUpstreamMsg(err error, u *streamURL) string {
 	if err == nil {
 		return bcErrEnded
 	}
+	// The login is judged by the RTSP answer, never by the text: that holds
+	// the address, and a port such as 54033 is not a 403.
+	var status liberrors.ErrClientBadStatusCode
+	var auth liberrors.ErrClientAuthSetup
+	if errors.As(err, &status) && (status.Code == base.StatusUnauthorized || status.Code == base.StatusForbidden) || errors.As(err, &auth) {
+		return bcErrLogin
+	}
 	e := err.Error()
 	switch {
-	case strings.Contains(e, "401") || strings.Contains(e, "403") || strings.Contains(strings.ToLower(e), "auth"):
-		return bcErrLogin
 	case strings.Contains(e, "dial") || strings.Contains(e, "address not allowed") || strings.Contains(e, "connection refused") ||
 		strings.Contains(e, "no such host") || strings.Contains(e, "certificate") || strings.Contains(e, "tls"):
 		return bcErrReach
@@ -955,6 +961,9 @@ func (s *Server) handleDispatchBodycamStream(w http.ResponseWriter, r *http.Requ
 			return
 		case <-s.shutdown:
 			sendErr(bcErrShutdown)
+			return
+		case <-session.ended: // switched to another agency (agency_switch.go)
+			sendErr(bcErrAccess)
 			return
 		case <-check.C:
 			_, c2, u2 := s.relayTarget(token, unitAgency, callsign)

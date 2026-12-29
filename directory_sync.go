@@ -515,6 +515,7 @@ type directorySync struct {
 	loadErr  error
 	state    dirSyncState
 	subjects map[string]string // uuid and uid -> external ID
+	people   *dirPeople        // who the last good pass read (sso_dispatch.go)
 	skipped  []dirSkip
 	skippedN int
 	// localNameN: directory users the last pass did not create because a
@@ -2071,6 +2072,7 @@ func (s *Server) dirSyncPass(ctx context.Context, res *dirPassResult, skipped *[
 			}
 		}
 		d.portalLearnLocked(cfg, portal, portalOK)
+		d.people = dirPeopleFrom(users, dirNormURL(cfg.address()), d.clock()) // sso_dispatch.go
 		save = s.dirSyncSnapshotLocked()
 	}()
 	// The plan's bookkeeping (records, the missing-since clocks, the paused
@@ -2081,6 +2083,7 @@ func (s *Server) dirSyncPass(ctx context.Context, res *dirPassResult, skipped *[
 	// Dashboard roles that came from TAK Portal and are gone there: no
 	// account changes, so not a matter for the guard.
 	s.endLostPortalRoles("no longer in the agency's admin group in TAK Portal, or the agency is no longer linked")
+	s.endLostSSODispatch("the directory no longer has the person as an active user of the agency, or the agency is no longer linked")
 	if hold {
 		res.Result = "paused"
 		res.Counts["held"] = len(guarded)
@@ -2912,9 +2915,15 @@ func (s *Server) dirSyncRelink(c dirChange) (bool, string, error) {
 		dropCopy()
 		return false, dirSyncUserSource + "/" + c.NewExt + " is already linked to another account", nil
 	}
+	dispatch := u.SSODispatch
+	if ssoDispatchOf(u) != nil { // the same person under the new identifier
+		g := *dispatch
+		g.Ext = c.NewExt
+		u.SSODispatch = &g
+	}
 	u.ExternalID = c.NewExt
 	if err := s.saveUsers(); err != nil {
-		u.ExternalID = c.Ext
+		u.ExternalID, u.SSODispatch = c.Ext, dispatch
 		s.mu.Unlock()
 		dropCopy()
 		return false, "", err

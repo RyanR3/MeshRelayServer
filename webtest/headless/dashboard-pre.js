@@ -134,8 +134,7 @@ window.fetch = async (url, opts) => {
   const method = (opts && opts.method) || 'GET';
   window.__calls.push(method + ' ' + url);
   if (method !== 'GET' && opts && opts.body !== undefined && opts.body !== null && !(opts.body instanceof FormData)) {
-    const h = opts.headers || {};
-    const ct = h['Content-Type'] || h['content-type'] || '';
+    const ct = new Headers(opts.headers || {}).get('Content-Type') || '';
     if (!/^application\/json/.test(ct)) window.__ctViolations.push(method + ' ' + url + ' (' + (ct || 'no Content-Type') + ')');
   }
   if (url === '/api/adhoc-groups' && method === 'GET') return json(snap(window.__adhoc));
@@ -170,9 +169,17 @@ window.fetch = async (url, opts) => {
   let m;
   // Single sign-on (sso_switch.go): Switch to single sign-on, and a role
   // change linked to the person's single sign-on login.
+  if (/^\/api\/users\/[^/?]+\/sso-dispatch/.test(url)) {
+    window.__idBodies.push(method + ' ' + url + ' ' + opts.body);
+    return window.__dispatchRefuse ? json({ error: 'this <b>account</b> is disabled' }, 409) : json({ status: 'ok', dispatcher: true });
+  }
   if (/^\/api\/users\/[^/?]+\/switch-to-sso/.test(url)) {
     window.__idBodies.push(method + ' ' + url);
     return json({ status: 'ok', retired_role: 'agency_admin', retired_agency: 'police' });
+  }
+  if (/^\/api\/users\/vic\/role/.test(url)) {
+    window.__idBodies.push(method + ' ' + url + ' ' + opts.body);
+    return JSON.parse(opts.body).password ? json({ status: 'ok', role: 'admin' }) : json({ error: 'needs_dashboard_password' }, 400);
   }
   if (/^\/api\/users\/jdoe\/role/.test(url)) {
     window.__idBodies.push(method + ' ' + url + ' ' + opts.body);
@@ -292,6 +299,11 @@ window.fetch = async (url, opts) => {
     return listAnswer([{ id: 'm1', channel: 50, channel_name: 'Mutual One', agencies: ['fire', 'ems'], agency_names: ['Fire Dept', 'EMS'] }]);
   }
   if (url.startsWith('/api/my-agency/discovery')) return json({ discoverable: true, agency_name: 'Fire Dept' });
+  if (url === '/api/session/agency' && method === 'POST') {
+    window.__agencyPosts.push({ body: JSON.parse(opts.body), page: new Headers(opts.headers).get('X-MeshRelay-Agency') });
+    return window.__agencyRefuse ? json({ error: 'you are not an agency admin of <b>that</b> agency' }, 403) : json({ status: 'ok' });
+  }
+  if (url.startsWith('/api/session') && window.__agencySession) return json(window.__agencySession);
   if (url.startsWith('/api/session')) return json({ authenticated: true, valid: true, role: 'super_admin', agency_id: '', username: 'root', ptt_port: 5000, setup_invite_max_hours: 48 });
   if (url.startsWith('/api/agencies')) return json([{ id: 'fire', name: 'Fire Dept', external_source: 'directory', external_id: 'g-<b>7</b>' }, { id: 'ems', name: 'EMS' }]);
   if (url.startsWith('/api/user-migration/export')) {
@@ -375,12 +387,19 @@ window.fetch = async (url, opts) => {
     { username: 'gw1', agency_id: 'fire', role: 'user' }]);
   if (url.startsWith('/api/users') && window.__ssoUsers === 'agency') return json([
     { username: 'zoe', agency_id: 'police', role: 'user' },
+    { username: 'uma', agency_id: 'police', role: 'user', directory: true, can_sso_dispatch: true },
+    { username: 'xia', agency_id: 'police', role: 'admin', directory: true },
     { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'agency_admin', sso_agency: 'police' }]);
   if (url.startsWith('/api/users') && window.__ssoUsers) return json([
     { username: 'jdoe', agency_id: 'sar', role: 'user', sso_role: 'super_admin', sso_agency: '' },
     { username: 'olga', agency_id: 'police', role: 'admin', can_switch_to_sso: true },
     { username: 'ana', agency_id: 'police', role: 'user', sso_role: 'dispatch', sso_agency: 'p<b>x</b>' },
     { username: 'quinn', agency_id: 'police', role: 'user', sso_role: 'agency_admin', sso_agency: 'police', sso_role_source: 'takportal', sso_role_others: 'ems, <b>sar</b>' },
+    { username: 'uma', agency_id: 'police', role: 'user', directory: true, can_sso_dispatch: true },
+    { username: 'vic', agency_id: 'police', role: 'user', directory: true, sso_role: 'dispatch', sso_agency: 'police', sso_role_source: 'chosen',
+      sso_dispatch: { by: 'ch<b>ief</b>', at: '2026-12-14T08:00:00Z' } },
+    { username: 'wes', agency_id: 'police', role: 'user', directory: true, sso_dispatch: { by: 'chief', at: '2026-12-14T08:00:00Z', inactive: 'the directory was last read too long ago' } },
+    { username: 'xia', agency_id: 'police', role: 'user', directory: true },
     { username: 'zoe', agency_id: 'police', role: 'user' }]);
   if (url.startsWith('/api/users')) return json([{ username: 'bob', name: 'Bob', agency_id: 'fire', role: 'user', invited_guests: 2, unused_guest_invites: 1, password_state: 'reset needed',
       // A pending setup invite (setup_invites.go), made by someone with a hostile name.
@@ -423,6 +442,7 @@ window.fetch = async (url, opts) => {
   return json({});
 };
 window.__approveAll = [];
+window.__agencyPosts = [];
 window.__dsyncSettings = [];
 window.__inviteCalls = [];
 window.__printed = 0;

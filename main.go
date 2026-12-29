@@ -66,6 +66,7 @@ func main() {
 		// same name are one person (sso_switch.go).
 		server.linkSSOSuperAdmins()
 		server.endLostPortalRoles("checked at start") // tak_portal_admins.go
+		server.endLostSSODispatch("checked at start") // sso_dispatch.go
 	}
 
 	// Start PTT UDP server

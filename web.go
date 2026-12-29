@@ -153,6 +153,7 @@ func (s *Server) webRouter() *mux.Router {
 	s.registerSelfEnrollRoutes(r, api)  // self_enroll.go: /enroll pages, own session
 	s.registerSetupRoutes(r)            // setup_invites.go: the static /setup page
 	api.HandleFunc("/logout", s.handleLogout).Methods("POST")
+	api.HandleFunc("/session/agency", s.handleSwitchAgency).Methods("POST") // agency_switch.go
 	api.HandleFunc("/stats", s.handleStats).Methods("GET")
 	api.HandleFunc("/clients", s.handleClients).Methods("GET")
 	api.HandleFunc("/channels", s.handleChannels).Methods("GET")
@@ -184,6 +185,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/users/{username}/former-logins/release", s.requireAdmin(s.handleReleaseFormerLogin)).Methods("POST")
 	api.HandleFunc("/users/{username}/external-id", s.requireSuperAdmin(s.handleUserExternalID)).Methods("PUT")
 	api.HandleFunc("/users/{username}/switch-to-sso", s.requireSuperAdmin(s.handleSwitchToSSO)).Methods("POST") // sso_switch.go
+	api.HandleFunc("/users/{username}/sso-dispatch", s.requireAdmin(s.handleSSODispatch)).Methods("PUT")        // sso_dispatch.go
 	api.HandleFunc("/server-identity", s.handleServerIdentity).Methods("GET")
 	// Moving users to another server (migration.go). Super admin only: not
 	// in apiRolePolicy, and checked again in the handlers.
@@ -445,6 +447,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				target += "?next=/command"
 			}
 			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
+
+		// A page of another agency than the session's (agency_switch.go).
+		if why := s.agencyPageGuard(session, r); why != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": why, "code": "agency_changed", "agency_id": session.AgencyID})
 			return
 		}
 
@@ -770,10 +780,11 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	admin, exists := s.webAdmins[session.adminKey]
 	mustChange := exists && admin.MustChangePassword
 	inviteMax := s.setupInviteMaxHoursLocked() // setup_invites.go
+	agencies := s.sessionAgenciesLocked(admin) // agency_switch.go
 	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	out := map[string]interface{}{
 		"status":               "ok",
 		"username":             session.Username,
 		"role":                 session.Role,
@@ -782,7 +793,11 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		"ptt_port":             s.config.PTTPort,
 		// The longest setup invite this server allows (the Invite window).
 		"setup_invite_max_hours": inviteMax,
-	})
+	}
+	if len(agencies) > 1 {
+		out["agencies"] = agencies // the agencies this person may switch between
+	}
+	json.NewEncoder(w).Encode(out)
 }
 
 // getSession returns a snapshot of the request's session with the account's
@@ -1162,6 +1177,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-s.shutdown:
+			return
+		case <-session.ended: // switched to another agency
 			return
 		case <-pingTicker.C:
 			// An open dashboard counts as activity (keeps the session from
@@ -1983,6 +2000,15 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "a dashboard login with that username already exists")
 			return
 		}
+		if user.Role == "super_admin" && !strings.EqualFold(newUsername, username) {
+			// Under the new name somebody else's super admin login would
+			// count as this account's (identity.go).
+			if other := s.superPasswordLoginOfOtherLocked(newUsername, user); other != nil {
+				w.Header().Set("Content-Type", "application/json")
+				writeJSONError(w, http.StatusConflict, "a super admin dashboard login named "+other.Username+" already exists and is not this account's: choose another name")
+				return
+			}
+		}
 		if formerLoginCountAfterRename(user, newAgency, newUsername) > maxFormerLogins {
 			w.Header().Set("Content-Type", "application/json")
 			writeJSONError(w, http.StatusConflict, fmt.Sprintf(
@@ -2098,6 +2124,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 				a.PhoneAccount = newKey
 				ssoRelinked = true
 			}
+		}
+		if newAgency != agencyID && s.dropSSODispatchLocked(user) {
+			// A dispatcher of the old agency is none in the new one.
+			s.activityLog.Add("sso_dispatch_removed", username, "No longer a dispatcher through single sign-on (moved to another agency); open console sessions ended", agencyID)
 		}
 		user.Username = newUsername
 		user.AgencyID = newAgency
@@ -2973,6 +3003,7 @@ func (s *Server) handleDeleteAgency(w http.ResponseWriter, r *http.Request) {
 	}
 
 	delete(s.agencies, id)
+	s.dropSSOAgencyLocked(id) // agency_switch.go
 	// Nothing of the deleted agency may come back to an agency created later
 	// under the same ID: shares, transmit grants, ownership (dir_channels.go).
 	dirChanged, bridgesChanged, zelloChanged, withdrawn := s.forgetAgencyLocked(id)
@@ -3900,6 +3931,11 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	for {
 		select {
 		case <-s.shutdown:
+			return
+		case <-session.ended: // switched to another agency (also while connecting)
+			dc.end("switched")
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			conn.WriteJSON(map[string]string{"type": "closed", "reason": "switched"})
 			return
 		case <-dc.done:
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))

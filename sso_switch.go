@@ -78,7 +78,10 @@ func (s *Server) ssoLoginsByUserLocked() map[*UserAccount]ssoRef {
 			if a.Role == "super_admin" && !s.ssoMergeableLocked(u) {
 				continue // a guest or a radio gateway is never a person's account
 			}
-			if cur, ok := out[u]; !ok || ssoRank[a.Role] > ssoRank[cur.a.Role] {
+			// The stronger role; at the same one (a person with a login in
+			// several agencies, agency_switch.go) the account's own agency.
+			if cur, ok := out[u]; !ok || ssoRank[a.Role] > ssoRank[cur.a.Role] ||
+				(a.Role == cur.a.Role && a.AgencyID == u.AgencyID && cur.a.AgencyID != u.AgencyID) {
 				out[u] = ssoRef{k, a}
 			}
 			continue
@@ -407,7 +410,7 @@ func (s *Server) dropSSORoles(sub string) {
 		s.revokeWebSessionsLocked(k, "")
 		if a.Disabled != nil {
 			if a.Role != "" {
-				a.Role = ""
+				a.Role, a.Agencies = "", nil
 				changed = true
 			}
 			continue

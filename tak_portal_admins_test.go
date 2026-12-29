@@ -97,7 +97,7 @@ func TestPortalAdminSignsInAsAgencyAdmin(t *testing.T) {
 	sess, _, msg := portalSignIn(t, s, idp, 1, "pat", "tak_FIRE", gFire)
 	wantAdminOf(t, "pat", sess, msg, "a1")
 	a := s.webAdmins[userKey("a1", "pat")]
-	if a == nil || !a.SSO || a.RoleSource != roleSourcePortal || a.RoleOthers != "" {
+	if a == nil || !a.SSO || a.RoleSource != roleSourcePortal || len(a.otherAgencies()) != 0 {
 		t.Fatalf("login: %+v", a)
 	}
 	if d := strings.Join(activityDetails(s, "admin_login"), "\n"); !strings.Contains(d, "role: agency_admin, from TAK Portal") {
@@ -287,14 +287,14 @@ func TestPortalAdminOfTwoAgencies(t *testing.T) {
 		sess, _, msg := portalSignIn(t, s, idp, 2, "sam", order...)
 		wantAdminOf(t, "own agency first", sess, msg, "a2")
 	}
-	if a := s.webAdmins[userKey("a2", "sam")]; a.RoleOthers != "a1" {
+	if a := s.webAdmins[userKey("a2", "sam")]; strings.Join(a.otherAgencies(), ",") != "a1" {
 		t.Fatalf("others: %+v", a)
 	}
 	if row := ssoUsersRow(t, h, "super", "a2", "sam"); row["sso_role_others"] != "a1" {
 		t.Fatalf("row: %v", row)
 	}
 	d := strings.Join(activityDetails(s, "admin_login"), "\n")
-	if !strings.Contains(d, "also agency admin of 1 other agency there, not used") {
+	if !strings.Contains(d, "role: agency_admin, from TAK Portal)") || strings.Contains(d, "other") || strings.Contains(d, "a1") {
 		t.Fatalf("activity: %s", d)
 	}
 	// Only the group of the other agency: that agency, linked to the

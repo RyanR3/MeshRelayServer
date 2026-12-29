@@ -39,6 +39,7 @@ func (s *Server) createWebSession(adminKey string, admin *WebAdmin) string {
 		adminKey:  adminKey,
 		pwHash:    admin.PasswordHash,
 		createdAt: now,
+		ended:     make(chan struct{}),
 	}
 	sess.lastSeen.Store(now.UnixNano())
 
@@ -79,7 +80,8 @@ func (s *Server) sessionFor(token string) *WebSession {
 		if sess.adminKey != "" && admin != nil &&
 			admin.PasswordHash == sess.pwHash &&
 			admin.Role == sess.Role && admin.AgencyID == sess.AgencyID &&
-			!s.accountDisabledLocked(sess.adminKey) {
+			!s.accountDisabledLocked(sess.adminKey) && !s.ssoSiblingDisabledLocked(admin) &&
+			!s.chosenLoginLostLocked(admin) {
 			sess.lastSeen.Store(now.UnixNano())
 			out = &WebSession{
 				Username:  admin.Username,
@@ -87,6 +89,7 @@ func (s *Server) sessionFor(token string) *WebSession {
 				AgencyID:  admin.AgencyID,
 				adminKey:  sess.adminKey,
 				createdAt: sess.createdAt,
+				ended:     sess.ended,
 			}
 		}
 	}
@@ -168,19 +171,21 @@ const (
 // the updater are closed to them.
 var apiRolePolicy = map[string]int{
 	// Every signed-in account.
-	"POST /api/logout":                  allowAll,
-	"POST /api/admin/change-password":   allowAll,
-	"GET /api/recordings":               allowAll,
-	"GET /api/recordings/{id}/audio":    allowAll,
-	"GET /api/dispatch/clients":         allowAll,
-	"GET /api/dispatch/maps":            allowAll,
-	"POST /api/dispatch/channel":        allowAll,
-	"GET /api/dispatch/shared-channels": allowAll, // dispatch_shared.go: scoped to the caller's agency
-	"GET /api/dispatch/bodycam":         allowAll, // handset_viewer.go: the unit's own agency only
-	"GET /api/dispatch/bodycam/stream":  allowAll, // bodycam_relay.go: same rule
-	"GET /api/channel-image/{id}":       allowAll, // channel_images.go: only images the caller's agency sees
-	"POST /api/channel-images":          allowAdmins,
-	"POST /api/channel-images/remove":   allowAdmins,
+	"POST /api/logout":                       allowAll,
+	"POST /api/admin/change-password":        allowAll,
+	"PUT /api/users/{username}/sso-dispatch": allowAdmins,      // sso_dispatch.go: an agency admin's own agency
+	"POST /api/session/agency":               allowAgencyAdmin, // agency_switch.go: the caller's own agencies only
+	"GET /api/recordings":                    allowAll,
+	"GET /api/recordings/{id}/audio":         allowAll,
+	"GET /api/dispatch/clients":              allowAll,
+	"GET /api/dispatch/maps":                 allowAll,
+	"POST /api/dispatch/channel":             allowAll,
+	"GET /api/dispatch/shared-channels":      allowAll, // dispatch_shared.go: scoped to the caller's agency
+	"GET /api/dispatch/bodycam":              allowAll, // handset_viewer.go: the unit's own agency only
+	"GET /api/dispatch/bodycam/stream":       allowAll, // bodycam_relay.go: same rule
+	"GET /api/channel-image/{id}":            allowAll, // channel_images.go: only images the caller's agency sees
+	"POST /api/channel-images":               allowAdmins,
+	"POST /api/channel-images/remove":        allowAdmins,
 
 	// Dashboard: super_admin and agency_admin (handlers scope by agency).
 	"GET /api/stats":                             allowAdmins,
@@ -428,6 +433,11 @@ func (s *Server) accountNameTakenLocked(agencyID, username, skipKey string) bool
 	}
 	for k := range s.webAdmins {
 		if k != skipKey && strings.EqualFold(k, want) {
+			// The person's own single sign-on login in another of their
+			// agencies (agency_switch.go) does not keep their account out.
+			if own := s.users[skipKey]; own != nil && s.webAdmins[k].SSO && s.linkedUserLocked(s.webAdmins[k]) == own {
+				continue
+			}
 			return true
 		}
 	}

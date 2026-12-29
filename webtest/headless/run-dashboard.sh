@@ -31,5 +31,34 @@ PHONE=$("$CHROME" --headless=new --disable-gpu --no-first-run --window-size=390,
   --user-data-dir="$TMP/prof2" --allow-file-access-from-files --virtual-time-budget=20000 \
   --dump-dom "file://$TMP/site/harness.html#guest-window-size" 2>/dev/null | sed -n '/===RESULT===/,/===END===/p')
 echo "$PHONE"
+# The sign-in page after single sign-on without a role (login.html).
+cat > "$TMP/site/login-pre.js" <<'JS'
+window.fetch = (u) => Promise.resolve(new Response(JSON.stringify(/oidc/.test(u) ? { enabled: true, label: 'SSO' } : { status: 'ok', role: 'super_admin' })));
+window.addEventListener('load', () => setTimeout(() => {
+  const $ = (id) => document.getElementById(id), shown = (id) => !!$(id).offsetParent, out = [];
+  const ok = (c, m) => out.push((c ? 'PASS ' : 'FAIL ') + m);
+  const no = /no_role=1/.test(location.search), enroll = /enroll=1/.test(location.search);
+  ok(/login\.html$/.test(location.pathname), 'login: stays on the page although a session is there');
+  ok(shown('noRole') === no && shown('signInForm') === !no, 'login: ' + (no ? 'no access shown in place of the form' : 'the form with the message'));
+  if (no) {
+    ok($('noRoleText').textContent === 'No <b>access</b>' && !$('noRoleText').querySelector('b'), 'login: the text, escaped');
+    ok(shown('noRoleEnroll') === enroll, 'login: phone setup link ' + (enroll ? 'shown' : 'not shown'));
+    $('noRoleOther').click();
+    ok(shown('signInForm') && !shown('noRole'), 'login: the password form on request');
+  } else ok($('error').textContent === 'No <b>access</b>', 'login: other refusals as before');
+  const pre = document.createElement('pre');
+  pre.textContent = '===RESULT===\n' + out.join('\n') + '\n' + (out.some(l => /^FAIL/.test(l)) ? 'FAILED' : 'ALL PASSED') + '\n===END===';
+  document.body.appendChild(pre);
+}, 300));
+JS
+sed -i.bak 's#<head>#<head><script src="login-pre.js"></script>#' "$TMP/site/login.html"
+LOGIN=""
+for Q in "no_role=1&enroll=1&" "no_role=1&" ""; do
+  ONE=$("$CHROME" --headless=new --disable-gpu --no-first-run --user-data-dir="$TMP/prof3" --allow-file-access-from-files \
+    --virtual-time-budget=5000 --dump-dom "file://$TMP/site/login.html?${Q}sso_error=No%20%3Cb%3Eaccess%3C%2Fb%3E" 2>/dev/null | sed -n '/===RESULT===/,/===END===/p')
+  echo "$ONE"
+  echo "$ONE" | grep -q "ALL PASSED" || LOGIN=failed
+done
 echo "$OUT" | grep -q "ALL PASSED"
 echo "$PHONE" | grep -q "ALL PASSED"
+[ -z "$LOGIN" ]

@@ -27,6 +27,9 @@ package main
 // agency admin too, with no meshrelay-<agency>-admins group
 // (tak_portal_admins.go). The groups above win at the same rank.
 //
+// An agency admin of several agencies starts in one of them and changes over
+// with the agency switcher (agency_switch.go).
+//
 // The highest role wins; an agency must already exist in MeshRelay. A user in
 // none of these groups is refused. On each sign-in the account's role and
 // agency follow the groups, so removing someone from a group in the provider
@@ -593,6 +596,29 @@ func (s *Server) oidcFail(w http.ResponseWriter, r *http.Request, userMsg, logMs
 	http.Redirect(w, r, "/login.html?sso_error="+url.QueryEscape(userMsg), http.StatusFound)
 }
 
+// oidcNoRoleText is what a person without a role is told (ordinary users of
+// the identity provider land here): the same whether or not this server
+// knows them, and nothing about the agencies on it.
+const oidcNoRoleText = "You are signed in, but you do not have access to the MeshRelay dashboard. Your agency's MeshRelay administrator can give it to you. " +
+	"If they just did, wait a minute and try again."
+
+// oidcNoRole refuses a person the provider signed in but who has no role
+// here. This browser's own MeshRelay cookie goes too: whoever was signed in
+// on it before, this person must not carry on in that session. The sign-in
+// page shows the text in place of its form, with a link to the self-service
+// phone setup when this server offers it.
+func (s *Server) oidcNoRole(w http.ResponseWriter, r *http.Request, userMsg, logMsg string) {
+	log.Printf("SSO sign-in refused from %s: %q", s.clientIP(r), logMsg)
+	clearOIDCStateCookie(w, oidcPurposeDashboard)
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", HttpOnly: true,
+		MaxAge: -1, Secure: true, SameSite: http.SameSiteStrictMode})
+	to := "/login.html?no_role=1&sso_error=" + url.QueryEscape(userMsg)
+	if s.selfEnrollAvailable() == "" {
+		to += "&enroll=1"
+	}
+	http.Redirect(w, r, to, http.StatusFound)
+}
+
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if s.oidc == nil {
 		http.NotFound(w, r)
@@ -669,13 +695,33 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 			agency = id
 		}
 	}
+	explicit := oidcAdminAgencies(s.oidc.cfg.GroupPrefix, claims.Groups, s.agencies)
 	s.mu.RUnlock()
 	source, whyNot := "", ""
-	var others []string
-	if ssoRank[role] < ssoRank["agency_admin"] {
-		var from []string
-		if from, whyNot = s.portalAdminAgencies(claims.Sub, claims.Groups); len(from) > 0 {
-			role, agency, source, others = "agency_admin", from[0], roleSourcePortal, from[1:]
+	// Every agency the person is agency admin of, for the agency switcher
+	// (agency_switch.go); the sign-in starts in one of them.
+	var agencies []ssoAgency
+	if ssoRank[role] <= ssoRank["agency_admin"] {
+		var portal []string
+		portal, whyNot = s.portalAdminAgencies(claims.Sub, claims.Groups)
+		if role != "agency_admin" && len(portal) > 0 {
+			role, agency, source = "agency_admin", portal[0], roleSourcePortal
+		}
+		if role == "agency_admin" {
+			agencies = mergeSSOAgencies(explicit, portal)
+		}
+	}
+	if role == "" {
+		// A dispatcher chosen on the Users page (sso_dispatch.go).
+		s.mu.RLock()
+		u, why := s.ssoDispatchForLocked(claims.Sub)
+		s.mu.RUnlock()
+		if u != nil {
+			role, agency, source = "dispatch", u.AgencyID, roleSourceChosen
+		} else if why != "" {
+			// The person is told what everyone without a role is told.
+			log.Printf("SSO: %q is chosen as a dispatcher, but it does not count now: %s", username, why)
+			s.kickPortalAdmins()
 		}
 	}
 	if role == "" {
@@ -689,12 +735,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 			// An agency admin in TAK Portal whose role does not count here
 			// (yet): read the directory now, for the next try.
 			s.kickPortalAdmins()
-			s.oidcFail(w, r, "MeshRelay does not have your TAK Portal agency admin role yet. Try again in a minute. "+
+			s.oidcNoRole(w, r, "MeshRelay does not have your TAK Portal agency admin role yet. Try again in a minute. "+
 				"If this stays, ask a MeshRelay administrator whether your agency is approved here.",
 				fmt.Sprintf("%s is in a TAK Portal agency admin group, but %s", username, whyNot))
 			return
 		}
-		s.oidcFail(w, r, "Your account is not allowed into MeshRelay. Ask an administrator to add you to a MeshRelay group.",
+		s.oidcNoRole(w, r, oidcNoRoleText,
 			fmt.Sprintf("%s is in no %s-* group%s", username, s.oidc.cfg.GroupPrefix, oidcSuperGroupsNote(s.oidc.cfg.SuperAdminGroups)))
 		return
 	}
@@ -703,17 +749,38 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// The person's synced phone account, found by the permanent subject: it
 	// may be in another agency than the one TAK Portal makes them admin of.
 	own := ""
-	if source == roleSourcePortal {
+	if source != "" {
 		if a, u, ok := s.LookupUserByDirectorySubject(claims.Sub); ok {
 			own = userKey(a, u)
 		}
 	}
 	s.mu.Lock()
+	if !s.config.DirectorySync.portalAdminsOn() {
+		agencies = withoutPortal(agencies)
+	}
 	if source == roleSourcePortal && !s.config.DirectorySync.portalAdminsOn() {
 		s.mu.Unlock() // switched off while this sign-in was under way
-		s.oidcFail(w, r, "Your account is not allowed into MeshRelay. Ask an administrator to add you to a MeshRelay group.",
+		s.oidcNoRole(w, r, oidcNoRoleText,
 			fmt.Sprintf("%s: the TAK Portal agency admins switch was turned off", username))
 		return
+	}
+	if source == roleSourceChosen {
+		// Unmarked or moved while this sign-in was under way.
+		u, _ := s.ssoDispatchForLocked(claims.Sub)
+		if u == nil || u.AgencyID != agency {
+			s.mu.Unlock()
+			s.oidcNoRole(w, r, oidcNoRoleText, fmt.Sprintf("%s: the dispatcher role ended during the sign-in", username))
+			return
+		}
+		own = userKey(u.AgencyID, u.Username)
+		// The login would belong to the account of its own name: never to
+		// somebody else's.
+		if x := s.users[key]; x != nil && x != u {
+			s.mu.Unlock()
+			s.oidcNoRole(w, r, oidcNoRoleText,
+				fmt.Sprintf("%s [%s] is another person's account here; the dispatcher's own is %s", username, agency, own))
+			return
+		}
 	}
 	admin := s.webAdmins[key]
 	// A disabled account (its MeshRelay account at this agency and name, or
@@ -752,24 +819,29 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// One SSO identity, one account: drop this person's SSO account in another
 	// agency/role key (their groups changed). The phone account the dropped
 	// login belonged to stays linked to this person (identity.go): carried
-	// to the new login unless a phone account sits at its own key.
+	// to the new login unless a phone account sits at its own key. A login in
+	// another agency they still administer stays, with its sessions
+	// (agency_switch.go).
 	carried := ""
 	for k, a := range s.webAdmins {
 		if a.SSO && a.Subject == claims.Sub && k != key {
 			if u := s.linkedUserLocked(a); u != nil {
 				carried = userKey(u.AgencyID, u.Username)
 			}
-			delete(s.webAdmins, k)
+			still := false
+			for _, g := range agencies {
+				if a.Role == "agency_admin" && a.AgencyID == g.ID && k == userKey(g.ID, username) {
+					a.RoleSource, a.Agencies, still = g.Source, agencies, true
+				}
+			}
+			if !still {
+				delete(s.webAdmins, k)
+			}
 		}
 	}
-	if admin == nil {
-		admin = &WebAdmin{Username: username, SSO: true, Subject: claims.Sub,
-			// Unusable for password sign-in; also the session binding (sessionFor).
-			PasswordHash: "sso:" + randomURLToken(24)}
-		s.webAdmins[key] = admin
-	}
-	admin.Role, admin.AgencyID, admin.Subject, admin.MustChangePassword = role, agency, claims.Sub, false
-	admin.RoleSource, admin.RoleOthers = source, strings.Join(others, ", ")
+	admin = s.ssoLoginLocked(key, username, claims.Sub)
+	admin.Role, admin.AgencyID, admin.MustChangePassword = role, agency, false
+	admin.RoleSource, admin.Agencies = source, agencies
 	if carried == "" && admin.PhoneAccount == "" && s.users[own] != nil {
 		carried = own
 	}
@@ -785,13 +857,18 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 
 	token := s.createWebSession(key, &snap)
 	clearOIDCStateCookie(w, oidcPurposeDashboard)
-	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Path: "/", HttpOnly: true,
-		MaxAge: int(webSessionMaxLifetime / time.Second), Secure: true, SameSite: http.SameSiteStrictMode})
-	from := ""
-	if source == roleSourcePortal {
-		from = portalSignInText(others)
+	setSessionCookie(w, token)
+	from, more := "", ""
+	switch source {
+	case roleSourcePortal:
+		from = ", from TAK Portal"
+	case roleSourceChosen:
+		from = ", chosen on the Users page"
 	}
-	log.Printf("Web login successful (SSO): %q (role: %s%s, agency: %s, others: %q) from %s", username, role, from, agency, others, s.clientIP(r))
+	if others := snap.otherAgencies(); len(others) > 0 {
+		more = fmt.Sprintf(", also available through the agency switcher: %q", others)
+	}
+	log.Printf("Web login successful (SSO): %q (role: %s%s, agency: %s%s) from %s", username, role, from, agency, more, s.clientIP(r))
 	s.activityLog.Add("admin_login", username, fmt.Sprintf("Web dashboard login via SSO (role: %s%s)", role, from), agency)
 
 	// SameSite=Strict cookies are not sent on the redirect chain that started

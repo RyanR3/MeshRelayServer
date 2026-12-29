@@ -780,6 +780,27 @@
     window.__bc.relay = '';
     sock.push(window.__UPDATE_FOR_TEST);
     await wait(50);
+
+    // The admin changed the agency on the dashboard (agency_switch.go): this
+    // console loads again, once the new cookie is there, never the sign-in.
+    await fetch('/api/header-test');
+    ok(window.__pageHeader === null, 'agency header: not for a dispatcher');
+    currentRole = 'agency_admin';
+    await fetch('/api/header-test');
+    ok(window.__pageHeader === 'ag', 'agency header: names the agency of the page');
+    let loads = 0, asked = 0;
+    loadForNewAgency = () => { loads++; };
+    window.__session = () => ++asked < 3 ? new Response('{}', { status: 401 })
+      : new Response(JSON.stringify({ role: 'agency_admin', agency_id: 'ag2', username: 'disp' }), { status: 200 });
+    sock.push({ type: 'closed', reason: 'switched' });
+    sock.drop();
+    await wait(2000);
+    ok(loads === 1 && asked === 3, 'agency switched: the console loads again when the new session is there');
+    clearTimeout(wsReconnectTimer); ws = null;
+    connectDispatchWS();                     // and stays connected for what follows
+    await wait(100);
+    ok(/\/ws\/dispatch\?session_agency=ag$/.test(ws.url), 'agency switched: the socket names the agency of the page');
+    window.__session = null; currentRole = 'dispatch';
   }
   run().catch(e => { out.push('FAIL exception ' + e.stack); fail++; }).finally(() => {
     const pre = document.createElement('pre'); pre.id = 'harness-result';

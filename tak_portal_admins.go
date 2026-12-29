@@ -23,9 +23,10 @@ package main
 //     directory recently (portalAdminsMaxAge).
 //
 // The explicit groups (meshrelay-..., the super admin groups) are looked at
-// first (oidc.go) and win at the same rank. For an admin of several
-// agencies: the agency of the person's own synced account when it is one of
-// them, else the first by MeshRelay agency ID.
+// first (oidc.go) and win at the same rank. An admin of several agencies
+// starts in the agency of their own synced account when it is one of them,
+// else in the first by MeshRelay agency ID, and changes over with the agency
+// switcher (agency_switch.go).
 //
 // Leaving the group: the next successful pass removes the login and ends its
 // sessions; so do turning the switch or the sync off.
@@ -236,6 +237,21 @@ func (s *Server) portalAgencyLocked(portalID string) string {
 	return found
 }
 
+// portalReadingLocked: why the last reading of TAK Portal's agency admins
+// does not count ("" = it does). Caller holds s.mu and d.mu, state loaded.
+func (s *Server) portalReadingLocked() string {
+	d, cfg := &s.dsync, s.config.DirectorySync
+	pa := d.state.PortalAdmins
+	if pa == nil || pa.At == "" || d.state.LastURL != dirNormURL(cfg.address()) {
+		return "the directory's agency admins have not been read yet"
+	}
+	at, err := time.Parse(time.RFC3339, pa.At)
+	if err != nil || d.clock().Sub(at) > cfg.portalAdminsMaxAge() {
+		return "the directory's agency admins were last read at " + pa.At + ", too long ago"
+	}
+	return ""
+}
+
 // portalAdminAgencies: the MeshRelay agencies the person with subject sub,
 // whose ID token names groups, is an agency admin of through TAK Portal,
 // the one to use first. why (for the log and, as retry, for the person)
@@ -257,18 +273,13 @@ func (s *Server) portalAdminAgencies(sub string, groups []string) (agencies []st
 	d := &s.dsync
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	cfg := s.config.DirectorySync
 	if s.dirSyncLoadLocked() != nil {
 		return nil, "the directory sync cannot read its own state"
 	}
+	if why := s.portalReadingLocked(); why != "" {
+		return nil, why
+	}
 	pa := d.state.PortalAdmins
-	if pa == nil || pa.At == "" || d.state.LastURL != dirNormURL(cfg.address()) {
-		return nil, "the directory's agency admins have not been read yet"
-	}
-	at, err := time.Parse(time.RFC3339, pa.At)
-	if err != nil || d.clock().Sub(at) > cfg.portalAdminsMaxAge() {
-		return nil, "the directory's agency admins were last read at " + pa.At + ", too long ago"
-	}
 	why = "the sync has read no group of that name with an agency_id"
 	for id, a := range pa.Agencies {
 		if a == nil {
@@ -354,7 +365,11 @@ func (s *Server) endLostPortalRoles(why string) {
 			return // nothing known: nothing ended
 		}
 	}
-	changed := false
+	// An agency lost while the person works in another leaves their list
+	// (agency_switch.go); the logins below lose their sessions.
+	changed := s.filterSSOAgenciesLocked(func(a *WebAdmin, g ssoAgency) bool {
+		return g.Source != roleSourcePortal || keep[g.ID+"\x00"+a.Subject]
+	})
 	for k, a := range s.webAdmins {
 		if !a.SSO || a.RoleSource != roleSourcePortal || a.Role == "" || keep[a.AgencyID+"\x00"+a.Subject] {
 			continue
@@ -363,7 +378,7 @@ func (s *Server) endLostPortalRoles(why string) {
 		list = append(list, ended{a.Username, a.AgencyID})
 		changed = true
 		if a.Disabled != nil {
-			a.Role, a.RoleSource, a.RoleOthers = "", "", ""
+			a.Role, a.RoleSource, a.Agencies = "", "", nil
 			continue
 		}
 		delete(s.webAdmins, k)
@@ -380,15 +395,13 @@ func (s *Server) endLostPortalRoles(why string) {
 	}
 }
 
-// portalSignInText: the activity log's words for a role given this way.
-// Only the number of other agencies: the entry is the agency's own.
-func portalSignInText(others []string) string {
-	if len(others) == 0 {
-		return ", from TAK Portal"
+// withoutPortal: the agencies that do not come from TAK Portal.
+func withoutPortal(list []ssoAgency) []ssoAgency {
+	var out []ssoAgency
+	for _, g := range list {
+		if g.Source != roleSourcePortal {
+			out = append(out, g)
+		}
 	}
-	n := "1 other agency"
-	if len(others) > 1 {
-		n = fmt.Sprintf("%d other agencies", len(others))
-	}
-	return ", from TAK Portal; also agency admin of " + n + " there, not used"
+	return out
 }

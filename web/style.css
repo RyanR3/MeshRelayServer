@@ -88,6 +88,24 @@ body {
     position: relative;
 }
 
+/* The agency an admin of several agencies works in (app.js). */
+.agency-switch { padding: 0 16px 14px; }
+.agency-switch[hidden], .sidebar.collapsed .agency-switch { display: none; }
+.agency-switch label { display: block; margin-bottom: 4px; color: #8B949E; font-size: 12px; }
+.agency-switch select {
+    width: 100%;
+    height: 36px;
+    padding: 0 8px;
+    background: #0B0E14;
+    border: 1px solid #1F6FEB;
+    border-radius: 6px;
+    color: #E6EDF3;
+    font-size: 14px;
+    text-overflow: ellipsis;
+}
+.agency-switch select:focus-visible { outline: 2px solid #58A6FF; outline-offset: 1px; }
+.agency-switch-error { margin-top: 6px; color: #F87171; font-size: 12px; }
+
 .sidebar-logo {
     width: 42px;
     height: 42px;

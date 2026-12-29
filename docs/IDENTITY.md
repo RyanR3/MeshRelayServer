@@ -47,7 +47,12 @@ where one super-admin phone account has that exact name. A rename, password
 reset, role change or delete of the phone account finds the login through
 this link. Super admin login names are unique (any letter case): a second
 super admin of the same name in another agency is refused (409), because
-its login would have the same key. At the login page a super admin may
+its login would have the same key. A login that is not linked to the account
+is somebody else's: raising a phone account to Super Admin next to a password
+login of that name (the built-in `admin`, for example) is refused (409) and
+changes neither, and so is renaming a super admin's account to such a name.
+An import skips a super admin's phone account of such a name, unless the
+import replaces the login as well. At the login page a super admin may
 leave the agency empty or type the agency of its phone account.
 
 A **single sign-on** login is named by the provider (its groups give the
@@ -145,6 +150,54 @@ be in another agency; that account being disabled refuses the sign-in. The
 login keeps where its role came from (`role_source`), and is removed by the
 sync when TAK Portal no longer gives the role.
 
+**Admins of several agencies.** A person who is agency admin of more than one
+agency through single sign-on (several `meshrelay-<agency>-admins` groups,
+TAK Portal, or both) works in one at a time. The dashboard shows **Working
+in** with the agencies at the top of its menu, for these people only; choosing
+one posts `POST /api/session/agency` and loads the dashboard again.
+
+- The list is made at the sign-in and kept on the login (`sso_agencies` in
+  `web_admins.json`: the agency and `source`). At a switch, and whenever the
+  list is shown, an agency from TAK Portal counts only while the directory
+  sync's last read is recent and still has the person as its agency admin; an
+  agency from a `meshrelay-` group counts until the next sign-in, as every
+  role from the ID token does. The agency must exist.
+- A switch makes a **new session** (a new cookie, with what is left of the old
+  one's lifetime) on the person's login in the other agency, and ends the old
+  session with its open connections (dashboard, Command console, body cam
+  pictures). A session never changes its agency, so nothing of the previous
+  agency is reachable through the new one. The browser's other tabs load
+  again for the new agency; body cam windows close their picture.
+- The person has one login record per agency they have worked in, all with the
+  same subject and linked to the same phone account. A sign-in keeps those of
+  the agencies they still administer. One disabled account of the person ends
+  and refuses all of them. A password login of the same name in the other
+  agency refuses the switch, as it refuses a sign-in (**Switch to single
+  sign-on** retires it).
+- Pages name the agency they were loaded for (header `X-MeshRelay-Agency`, or
+  `session_agency` on a WebSocket address). A request that names another
+  agency than the session's is refused (409, `"code":"agency_changed"`), and so
+  is a request of such a person that changes something and names none.
+- What the person makes (users, setup and guest invites, bridges) belongs to
+  the agency they were working in, and stays there.
+- A switch is a server-level activity entry (super admins); the agency's own
+  log has an ordinary single sign-on entry. Agency admins are not told which
+  other agencies a person administers.
+- Dispatchers (`meshrelay-<agency>-dispatch`) have one agency per sign-in, and
+  a password login has one agency.
+
+**A dispatcher chosen on the Users page** (docs/DIRECTORY_SYNC.md,
+"Dispatchers chosen here") is a single sign-on login with `role_source`
+`chosen`. Unlike the other single sign-on roles it is decided here: by the
+mark `sso_dispatch` (`agency`, `ext`, `by`, `at`) on the person's phone
+account. The login counts only while that mark is there, which is checked on
+every request. The phone account stays an ordinary one with the role `user`,
+managed by the sync. Raising it to Admin is refused until the mark is removed.
+
+**Someone without a role** who signs in through single sign-on gets no login
+and no session, and any MeshRelay session cookie of that browser is removed.
+The sign-in page says they have no dashboard access and who can give it.
+
 **What the Users page shows.** `GET /api/users` adds `sso_role` and
 `sso_agency` to a phone account whose person has a single sign-on login,
 for super admins; an agency admin gets them only for agency admins and
@@ -152,8 +205,9 @@ dispatchers through single sign-on (never a super admin's, see above). A
 super admin's reads "Super admin (single sign-on)" in place of the role
 control; another role is shown with a marker, e.g. "Agency admin of fire
 (single sign-on)", next to the account's own role, or "(TAK Portal)" when the
-role comes from there (`sso_role_source`; super admins also see the person's
-other agencies there, `sso_role_others`). Nothing is shown while
+role comes from there (`sso_role_source`). For an admin of several agencies a
+super admin sees all of them (`sso_agency` and `sso_role_others`); an agency
+admin gets these fields only for a login in their own agency. Nothing is shown while
 single sign-on is not configured.
 
 **Raising the role of such an account** (`PUT /api/users/{username}/role`):
@@ -506,8 +560,10 @@ it always means its own agency.
 | `PUT /api/agencies/{id}/external-id` | super admin | the same | the same |
 | `PUT /api/users/{username}?agency=ID` (existing) | as before | `{"new_username": "...", "new_agency_id": "..."}` | rename/move now keeps phones (above); `warning` on a move whose old name is another account's there |
 | `DELETE /api/users/{username}?agency=ID` (existing) | as before | none | `{"status":"ok","guests_removed":1}`; 409 for the last super admin who can sign in with a password |
+| `PUT /api/users/{username}/sso-dispatch?agency=ID` | super admin, agency admin | `{"dispatcher": true}` | `{"status":"ok","dispatcher":true,"unchanged":false}`; 409 with the reason when the person cannot be one. `GET /api/users` has `sso_dispatch` (`by`, `at`, `inactive`: why it is not in effect) or `can_sso_dispatch` |
+| `POST /api/session/agency` | an agency admin of several agencies through single sign-on | `{"agency": "ID"}` | `{"status":"ok","agency_id":"ID"}` and a new session cookie; 403 for an agency they do not administer now, 409 when a password login is in the way or the page is of another agency ("Admins of several agencies"). `GET /api/session` has `agencies` (`id`, `name`) when there are two or more |
 | `POST /api/users/{username}/switch-to-sso?agency=ID` | super admin | none | `{"status":"ok","retired_role":"agency_admin","retired_agency":"fire"}` (see "Single sign-on and password logins") |
-| `PUT /api/users/{username}/role?agency=ID` (existing) | as before | `{"role": "...", "password": "..."}` | adds `"sso": true` when linked to the person's single sign-on login; 409 with the reason when the role comes from single sign-on |
+| `PUT /api/users/{username}/role?agency=ID` (existing) | as before | `{"role": "...", "password": "..."}` | adds `"sso": true` when linked to the person's single sign-on login; an admin role takes the place of a chosen dispatcher's mark (both or neither); 409 with the reason when the role comes from single sign-on |
 
 Errors: 400 bad input, 403 not allowed (another agency's super admin, oneself),
 404 no such account (also for another agency's account), 409 conflict (a name
@@ -546,8 +602,8 @@ New fields are written only when used: `external_id`, `external_source`
 (users, agencies), `directory_managed` (users: the directory sync owns the
 account, docs/DIRECTORY_SYNC.md; cleared with any change of the external
 ID; never sent to phones; an import keeps it only with the source
-`authentik`), `former_logins`, `disabled`, `invited_by_agency` (users),
-`disabled`, `phone_account` (dashboard logins). A file without them is byte-for-byte what v4.13 writes, and v4.13
+`authentik`), `former_logins`, `disabled`, `invited_by_agency`, `sso_dispatch` (users; the last is not exported),
+`disabled`, `phone_account`, `role_source`, `sso_agencies` (dashboard logins; the last is not exported). A file without them is byte-for-byte what v4.13 writes, and v4.13
 reads a file with them (it ignores unknown fields). **A downgrade to v4.13
 loses them on its next save, and before that ignores them:** disabled accounts
 and the guests they invited can sign in again, phones of renamed accounts that still use a former login

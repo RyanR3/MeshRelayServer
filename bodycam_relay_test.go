@@ -6,6 +6,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -614,6 +616,29 @@ func TestBodycamRelayUpstreamErrors(t *testing.T) {
 
 // This host itself is never read from (loopback, link-local and the like),
 // checked on the address actually dialled.
+// The login message follows the RTSP answer, not digits in the error text
+// (a port such as 54033 was once taken for a 403).
+func TestBodycamUpstreamMessage(t *testing.T) {
+	u := &streamURL{}
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("dial tcp 127.0.0.1:54033: connect: connection refused"), bcErrReach},
+		{errors.New("dial tcp 127.0.0.1:40123: connect: connection refused"), bcErrReach},
+		{liberrors.ErrClientBadStatusCode{Code: base.StatusUnauthorized, Message: "Unauthorized"}, bcErrLogin},
+		{fmt.Errorf("describe: %w", liberrors.ErrClientBadStatusCode{Code: base.StatusForbidden}), bcErrLogin},
+		{liberrors.ErrClientAuthSetup{Err: errors.New("no supported method")}, bcErrLogin},
+	} {
+		if got := bcUpstreamMsg(c.err, u); got != c.want {
+			t.Errorf("%v: %q, want %q", c.err, got, c.want)
+		}
+	}
+	if got := bcUpstreamMsg(liberrors.ErrClientBadStatusCode{Code: base.StatusNotFound, Message: "path 401"}, u); got == bcErrLogin {
+		t.Errorf("404 answered as a refused login")
+	}
+}
+
 func TestBodycamRelayRefusesLocalAddresses(t *testing.T) {
 	for _, ip := range []string{"127.0.0.1", "::1", "0.0.0.0", "::", "169.254.1.1", "fe80::1", "224.0.0.1"} {
 		if bcRefuseLocal(net.ParseIP(ip)) == nil {

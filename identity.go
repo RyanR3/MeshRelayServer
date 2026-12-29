@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -166,6 +167,7 @@ func (s *Server) SetUserExternalID(agencyID, username, source, id, by string) er
 	// account is managed here from now on), in the same save; it is never
 	// given by this route (only the sync, a hand-over or a super admin's
 	// import set the mark).
+	dispatch := s.dropSSODispatchLocked(u) // bound to the old link (sso_dispatch.go)
 	u.ExternalSource, u.ExternalID, u.DirectoryManaged = source, id, false
 	if err := s.saveUsers(); err != nil {
 		return err
@@ -175,6 +177,9 @@ func (s *Server) SetUserExternalID(agencyID, username, source, id, by string) er
 		what = "set to " + source + "/" + id
 	}
 	s.activityLog.Add("user_external_id", u.Username, "External ID "+what+" by "+by, u.AgencyID)
+	if dispatch {
+		s.activityLog.Add("sso_dispatch_removed", u.Username, "No longer a dispatcher through single sign-on (the external ID changed); open console sessions ended", u.AgencyID)
+	}
 	return nil
 }
 
@@ -680,6 +685,33 @@ func (s *Server) superAdminLoginTakenLocked(name string, u *UserAccount) bool {
 		}
 	}
 	return false
+}
+
+// superPasswordLoginOfOtherLocked: a super admin password login named name
+// that is not u's (nil: an account not made yet) as things are now. Asked BEFORE u gets the
+// role or the name: linkedUserLocked finds a login with no stored link by
+// name among the super admins' accounts, so once u is one of them, somebody
+// else's login of that name looks like u's own. Caller holds s.mu.
+func (s *Server) superPasswordLoginOfOtherLocked(name string, u *UserAccount) *WebAdmin {
+	for _, a := range s.webAdmins {
+		if !a.SSO && a.Role == "super_admin" && a.AgencyID == "" && strings.EqualFold(a.Username, name) && (u == nil || s.linkedUserLocked(a) != u) {
+			return a
+		}
+	}
+	return nil
+}
+
+// errSuperLoginOfOther refuses to give the phone account username the super
+// admin role next to such a login.
+func errSuperLoginOfOther(username string, a *WebAdmin) error {
+	whose := "is not linked to this account"
+	if a.PhoneAccount != "" {
+		whose = "belongs to the phone account " + a.PhoneAccount
+	}
+	return &httpRefusal{http.StatusConflict, fmt.Sprintf(
+		"a super admin dashboard login named %s already exists and %s, so it may be somebody else's. Nothing was changed. "+
+			"Rename the account %s first (Edit, or in the directory when the directory manages it), then make it a super admin.",
+		a.Username, whose, username)}
 }
 
 // unlinkPhoneAccountLocked drops every dashboard login's stored link to the
