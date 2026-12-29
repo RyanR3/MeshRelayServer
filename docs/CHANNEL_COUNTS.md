@@ -188,13 +188,15 @@ every 30 seconds as a safety net.
 
 ## 6. Privacy
 
-The packet carries numbers only, never names or agencies.
+The packet carries numbers only, never names or agencies. The names behind one
+channel's number are a separate question that a phone has to ask
+(docs/CHANNEL_MEMBERS.md).
 
 Shared channels and LMR bridges shared with many agencies deliberately do not
 merge rosters across agencies (docs/SHARED_CHANNELS.md). A count across
 agencies is new information: "N people, from whichever agencies, are on this
-channel". That is what was asked for; nothing else about those people is
-revealed.
+channel". That is what was asked for; this packet reveals nothing else about
+those people.
 
 Guest-event agencies and invited guests get counts like any phone (numbers
 only). They see only channels they already have.

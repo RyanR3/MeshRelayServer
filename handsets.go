@@ -553,6 +553,15 @@ func (h *handsetStore) pruneLocked(agency string, now time.Time) {
 	}
 }
 
+// has: login is in the agency's device list.
+func (h *handsetStore) has(agency, login string, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(agency, now)
+	e := h.agencies[agency][strings.ToLower(login)]
+	return e != nil && e.Login == login
+}
+
 // list returns copies of an agency's entries.
 func (h *handsetStore) list(agency string, now time.Time) []handsetEntry {
 	h.mu.Lock()
@@ -606,6 +615,9 @@ func (s *Server) handleHandsetReport(r *HandsetReport, addr *net.UDPAddr) {
 	c.handsetAt = now
 	flagBefore := s.bodycamViewableLocked(c)
 	c.HandsetReported = true
+	if c.direct == nil {
+		c.direct = &handsetTalk{}
+	}
 	c.handsetCam = r.Cam
 	c.handsetURL = newURL
 	if flag := s.bodycamViewableLocked(c); flag != flagBefore {
@@ -618,6 +630,7 @@ func (s *Server) handleHandsetReport(r *HandsetReport, addr *net.UDPAddr) {
 	login := c.Username
 	if u := s.accountFor(c); u != nil {
 		login = u.Username
+		s.handsetReportedAsLocked(u, callsign) // handset_assign.go
 	}
 	var pkt []byte
 	if a := s.agencies[agency]; r.Profile != a.handsetVersion() {
@@ -667,6 +680,7 @@ func (s *Server) pushHandsetProfile(agencyID string) int {
 //      (an agency admin: its own agency; a super admin: every agency, or ?agency=)
 // PUT  /api/my-agency/handset-profile        {agency_id (super admin), sd7, bodycam}
 // POST /api/my-agency/handset-profile/clear  {agency_id (super admin)}
+// POST /api/my-agency/handsets/assign        (handset_assign.go)
 // GET  /api/my-agency/handsets               [{agency_id, agency_name, version, handsets[]}]
 //
 // The body cam password and SRT passphrase are write-only: a read says only
@@ -914,6 +928,14 @@ type handsetJSON struct {
 	Profile  uint32 `json:"profile"`
 	LastSeen string `json:"last_seen"`
 	Online   bool   `json:"online"`
+	// The person assigned (handset_assign.go; null none), the callsign the
+	// server offers the handset ("" none: it keeps its own), and why the
+	// person's name is not in it. NoReport: assigned, but not heard from
+	// since the server started (the rest is empty).
+	Assigned        *handsetPersonJSON `json:"assigned"`
+	CallsignOffered string             `json:"callsign_offered"`
+	AssignedWhy     string             `json:"assigned_why"`
+	NoReport        bool               `json:"no_report,omitempty"`
 }
 
 type agencyHandsetsJSON struct {
@@ -952,6 +974,7 @@ func (s *Server) handleGetHandsets(w http.ResponseWriter, r *http.Request) {
 				Online: s.handsetOnlineLocked(v.id, e),
 			})
 		}
+		ah.Handsets = s.addAssignmentsLocked(v.id, ah.Handsets)
 		s.mu.RUnlock()
 		sort.Slice(ah.Handsets, func(i, j int) bool {
 			return strings.ToLower(ah.Handsets[i].Login) < strings.ToLower(ah.Handsets[j].Login)

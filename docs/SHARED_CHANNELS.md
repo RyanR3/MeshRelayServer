@@ -65,7 +65,9 @@ never relayed to another agency's phones there.
 Listener counts (docs/CHANNEL_COUNTS.md) do cross agencies on a shared channel, as
 numbers only: a phone that asked for them is told how many phones of every agency the
 channel reaches are tuned to it or always-listening to it, never who they are or which
-agency they belong to.
+agency they belong to. A phone whose user asks who is on one channel
+(docs/CHANNEL_MEMBERS.md) is told by name, with the agency, and only for a channel that
+reaches its agency.
 
 Shared channels are **never announced** at sign-in. A phone finds them in the
 catalog and decides which to keep. Sharing a channel never puts another

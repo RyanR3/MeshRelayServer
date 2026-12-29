@@ -7484,8 +7484,20 @@ function renderHandsetList(a) {
     const empty = document.getElementById('hs-empty');
     if (!body) return;
     const list = a.handsets || [];
+    hsList = list;
+    hsListAgency = a.agency_id || '';
     empty.style.display = list.length ? 'none' : '';
-    body.innerHTML = list.map(h => {
+    body.innerHTML = list.map((h, i) => {
+        const person = h.assigned
+            ? `${escapeHtml(h.assigned.name || h.assigned.username)}<div class="list-hint">${escapeHtml(h.assigned.username)}${h.assigned.disabled ? ' (disabled)' : ''}</div>`
+              + (h.assigned_why ? `<div class="hs-flag" title="${escapeHtml(h.assigned_why)}">name not shown</div>`
+                : h.online && h.callsign_offered && h.callsign_offered !== h.callsign
+                    ? `<div class="list-hint">becomes ${escapeHtml(h.callsign_offered)}</div>` : '')
+            : '<span class="list-hint">Nobody</span>';
+        const assign = `<td>${person}<button class="btn-secondary btn-sm hs-assign-btn" onclick="showHandsetAssign(${i})">${h.assigned ? 'Change' : 'Assign'}</button></td>`;
+        if (h.no_report) {
+            return `<tr><td>${escapeHtml(h.login)}</td>${assign}<td colspan="7"><span class="list-hint">Not heard from since the server started</span></td><td><span class="status-dot-offline"></span> Offline</td></tr>`;
+        }
         const user = escapeHtml(h.login) + (h.callsign && h.callsign !== h.login
             ? `<div class="list-hint">${escapeHtml(h.callsign)}</div>` : '');
         const model = escapeHtml([h.make, h.model].filter(Boolean).join(' ')) +
@@ -7502,8 +7514,99 @@ function renderHandsetList(a) {
         const seen = h.last_seen ? new Date(h.last_seen) : null;
         const seenText = seen ? `<span title="${escapeHtml(seen.toLocaleString())}">${escapeHtml(timeSince(seen))}</span>` : '';
         const status = h.online ? '<span class="status-dot-online"></span> Online' : '<span class="status-dot-offline"></span> Offline';
-        return `<tr><td>${user}</td><td>${model}</td><td>${app}</td><td>${batt}</td><td>${net}</td><td>${cam}</td><td>${prof}</td><td>${seenText}</td><td>${status}</td></tr>`;
+        return `<tr><td>${user}</td>${assign}<td>${model}</td><td>${app}</td><td>${batt}</td><td>${net}</td><td>${cam}</td><td>${prof}</td><td>${seenText}</td><td>${status}</td></tr>`;
     }).join('');
+}
+
+// --- Assign a person to a handset (handset_assign.go) ---
+// The admin picks one of the agency's users; the server works out the name
+// the handset gets and says why when it can't have it.
+
+let hsList = [], hsListAgency = '';
+let hsAssign = null;   // { login, user, users } while the dialog is open
+
+function showHandsetAssign(i) {
+    const h = hsList[i];
+    if (!h) return;
+    hsAssign = { login: h.login, agency: hsListAgency, user: h.assigned ? h.assigned.username : '', users: null };
+    document.getElementById('hs-assign-title').textContent = 'Handset ' + h.login;
+    document.getElementById('hs-assign-search').value = '';
+    document.getElementById('hs-assign-user').innerHTML = '';
+    document.getElementById('hs-assign-save').disabled = true;
+    document.getElementById('hs-assign-preview').textContent = 'Loading users...';
+    showModal('handsetAssignModal');
+    const target = hsAssign;
+    fetch('/api/users?agency=' + encodeURIComponent(hsAssign.agency))
+        .then(r => r.json())
+        .then(users => {
+            if (hsAssign !== target) return;
+            const handsets = new Set(hsList.map(x => x.login));
+            target.users = (Array.isArray(users) ? users : []).filter(u => u.agency_id === target.agency && !u.guest_expires_at
+                && (!handsets.has(u.username) || u.username === target.user))
+                .sort((a, b) => (a.name || a.username).localeCompare(b.name || b.username, undefined, { sensitivity: 'base' }));
+            // A person this admin's list does not hold (a super admin) stays selectable.
+            if (target.user && !target.users.some(u => u.username === target.user)) {
+                target.users.unshift({ username: target.user, name: (h.assigned && h.assigned.name) || '' });
+            }
+            renderHandsetAssignUsers();
+            previewHandsetAssign();
+        })
+        .catch(err => { if (hsAssign === target) document.getElementById('hs-assign-preview').textContent = 'Failed to load users: ' + err.message; });
+}
+
+function renderHandsetAssignUsers() {
+    if (!hsAssign || !hsAssign.users) return;
+    const sel = document.getElementById('hs-assign-user');
+    const q = document.getElementById('hs-assign-search').value.trim().toLowerCase();
+    const opt = (v, text) => `<option value="${escapeHtml(v)}"${v === hsAssign.user ? ' selected' : ''}>${escapeHtml(text)}</option>`;
+    // The person chosen stays listed whatever is searched for.
+    sel.innerHTML = opt('', 'Nobody (show the handset\'s login name)') + hsAssign.users
+        .filter(u => !q || u.username === hsAssign.user || (u.name || '').toLowerCase().includes(q) || u.username.toLowerCase().includes(q))
+        .map(u => opt(u.username, (u.name ? `${u.name} (${u.username})` : u.username) + (u.disabled ? ' (disabled)' : ''))).join('');
+}
+
+function postHandsetAssign(preview) {
+    const body = { login: hsAssign.login, user: hsAssign.user, preview };
+    if (currentRole === 'super_admin') body.agency_id = hsAssign.agency;
+    return fetch('/api/my-agency/handsets/assign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    }).then(r => r.json().then(data => {
+        if (!r.ok || data.error) throw new Error(data.error || `Server error (${r.status})`);
+        return data;
+    }));
+}
+
+function previewHandsetAssign() {
+    if (!hsAssign) return;
+    hsAssign.user = document.getElementById('hs-assign-user').value;
+    const save = document.getElementById('hs-assign-save'), text = document.getElementById('hs-assign-preview');
+    save.disabled = true;
+    const latest = latestLoad('handset-assign'), target = hsAssign;
+    postHandsetAssign(true).then(d => {
+        if (!latest() || hsAssign !== target) return;
+        const blocked = !!(d.user && d.why);
+        text.textContent = blocked ? 'Can\'t be assigned: ' + d.why + '.'
+            : 'The handset will be shown as ' + d.callsign + (d.why ? '. Note: ' + d.why : '') + '.';
+        save.disabled = blocked;
+    }).catch(err => { if (latest() && hsAssign === target) text.textContent = err.message; });
+}
+
+function saveHandsetAssign() {
+    if (!hsAssign) return;
+    const save = document.getElementById('hs-assign-save');
+    save.disabled = true;
+    postHandsetAssign(false).then(d => {
+        closeModal('handsetAssignModal');
+        showStatus('handsets-status', d.user ? `${d.login} is assigned to ${d.name || d.user} and shown as ${d.callsign}`
+            : `Nobody is assigned to ${d.login}`, 'success');
+        hsAssign = null;
+        fetchHandsetList();
+    }).catch(err => {
+        save.disabled = false;
+        document.getElementById('hs-assign-preview').textContent = err.message;
+    });
 }
 
 function hsSettingState(p, id) {

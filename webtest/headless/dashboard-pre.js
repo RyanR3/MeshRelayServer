@@ -119,9 +119,11 @@ window.__hsProfile = { agency_id: 'fire', agency_name: 'Fire <b>Dept</b>', versi
   viewer: { url: 'https://media.example.org:8889', read_protocol: 'rtsp', read_port: 8554 } };
 window.__hsList = [
   { login: 'alice', callsign: '<img src=x onerror=window.__xssHs2=1>', make: 'Siyata', model: 'SD7', android: 34, app: '4.4.44', vc: 139,
-    batt: 87, chg: true, net: 'wifi', sig: 3, cam: 'live', profile: 2, last_seen: new Date().toISOString(), online: true },
+    batt: 87, chg: true, net: 'wifi', sig: 3, cam: 'live', profile: 2, last_seen: new Date().toISOString(), online: true,
+    assigned: { username: 'jsmith', name: 'Jane <i>Smith</i>', disabled: true }, callsign_offered: 'ALICE-SMITH', assigned_why: '' },
   { login: 'bob', callsign: 'bob', make: 'Siyata', model: 'SD7 <i>x</i>', android: 34, app: '4.4.44', vc: 139,
     batt: 40, chg: false, net: 'lte', sig: 1, cam: 'off', profile: 3, last_seen: new Date(Date.now() - 3600e3).toISOString(), online: false }];
+window.__hsAssigns = [];
 window.__adhoc = [
   { agency_id: 'fire', channel: 52, name: 'Car <b>wash</b>', created_by: 'unit7', created_at: '2026-12-02T10:00:00Z', members: 3 },
   { agency_id: 'ems', channel: 51, name: 'Ambulance 2', created_by: 'medic1', created_at: '2026-12-02T09:00:00Z', members: 1 }
@@ -205,6 +207,14 @@ window.fetch = async (url, opts) => {
     return json(Object.assign({}, window.__hsProfile, { version: window.__hsProfile.version + 1 }));
   }
   if (url.startsWith('/api/my-agency/handset-profile')) { window.__hsURL = url; return json([window.__hsProfile]); }
+  if (url === '/api/my-agency/handsets/assign' && method === 'POST') {   // handset_assign.go
+    const b = JSON.parse(opts.body);
+    window.__hsAssigns.push(b);
+    if (!b.preview && window.__hsAssignRefuse) return new Response(JSON.stringify({ error: 'not assigned: <b>taken</b>' }), { status: 409 });
+    return json({ agency_id: 'fire', login: b.login, user: b.user, name: b.user ? 'Jane <b>Smith</b>' : '',
+      callsign: b.user ? 'BOB-SMITH' : 'BOB', why: b.user === 'clash' ? 'BOB-CLASH is already another account\'s callsign' : '' });
+  }
+  if (url.startsWith('/api/users?agency=fire') && window.__hsUsers) return json(window.__hsUsers);
   if (url.startsWith('/api/my-agency/handsets')) return json([{ agency_id: 'fire', agency_name: 'Fire Dept', version: 3, handsets: window.__hsList }]);
   if (url === '/api/channel-images' && method === 'POST') {
     const f = {}; for (const [k, v] of opts.body.entries()) f[k] = typeof v === 'string' ? v : 'file:' + v.name;

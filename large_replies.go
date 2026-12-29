@@ -4,8 +4,9 @@
 package main
 
 // A byte budget for large replies a phone asks for that are not counted
-// elsewhere: the roster v2 FULL sent on request (0x48). Recording audio has
-// its own budget (recording_limits.go).
+// elsewhere: the roster v2 FULL sent on request (0x48) and the names on a
+// channel (0x4C, channel_members.go). Recording audio has its own budget
+// (recording_limits.go).
 //
 // A FULL on request was limited to one per 5 s per callsign record, but its
 // size depends on the agency (and on how many units an account puts

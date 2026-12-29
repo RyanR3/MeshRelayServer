@@ -3707,6 +3707,8 @@ body.mp-noscroll { overflow: hidden; }
 .hs-inline .chn-input { flex: 1; }
 .hs-check { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 14px; cursor: pointer; }
 .hs-disabled { opacity: 0.45; pointer-events: none; }
+.hs-assign-btn { margin-top: 4px; }
+#hs-assign-user { height: auto; }
 .hs-flag {
     display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
     color: #58A6FF; background: rgba(31, 111, 235, 0.12); border: 1px solid rgba(88, 166, 255, 0.35);

@@ -65,6 +65,11 @@ type Client struct {
 	// CountsAware: the client declared HeartbeatFlagCounts: it is sent
 	// CHANNEL_COUNTS (channel_counts.go). Older clients never are.
 	CountsAware bool
+	// membersAt: when this phone was last answered who is on a channel;
+	// membersReq: the request waiting for the next answer, nil = none
+	// (channel_members.go). Guarded by s.mu.
+	membersAt  time.Time
+	membersReq *ChannelMembersRequest
 	// lastPing: when the server last sent this low-power client a keepalive.
 	lastPing time.Time
 	// lastHBRelay: when one of this unit's heartbeats was last copied to
@@ -108,7 +113,9 @@ type Client struct {
 	// since handsetChangesAt (handsets.go).
 	handsetChanges   int
 	handsetChangesAt time.Time
-	handsetURL       string // its stream address while the camera is on; memory only, never logged
+	// direct: its one-to-one audio (handset_assign.go); nil until it reports.
+	direct     *handsetTalk
+	handsetURL string // its stream address while the camera is on; memory only, never logged
 }
 
 type Channel struct {
@@ -306,6 +313,12 @@ type UserAccount struct {
 	// All are written only when used, so v4.13 still reads the file.
 	ExternalID     string `json:"external_id,omitempty"`
 	ExternalSource string `json:"external_source,omitempty"`
+	// HandsetUser: this is a handset's login and the account of this name in
+	// the same agency is the person who has it, chosen on the Handsets page;
+	// HandsetUserPast: it had one, and has not been seen back on its login
+	// name yet (handset_assign.go).
+	HandsetUser     string `json:"handset_user,omitempty"`
+	HandsetUserPast bool   `json:"handset_user_past,omitempty"`
 	// DirectoryManaged: the directory sync owns this account (it created it,
 	// or a super admin handed it over), under its external ID of source
 	// "authentik" (directory_sync.go). Set and cleared in the same save as
@@ -530,6 +543,9 @@ type Server struct {
 	// phoneCS: the callsigns offered to directory-managed accounts'
 	// phones (phone_callsign.go).
 	phoneCS phoneCallsigns
+	// handsetTeller: the handsets to sign in again for a new callsign
+	// (handset_assign.go).
+	handsetTeller handsetTeller
 	// webGuests: browser guests of incident events, by client key
 	// (web_guest.go); under mu. wguest: their sign-in limits.
 	webGuests map[string]*webGuestConn
@@ -1155,6 +1171,7 @@ func NewServer(config *Config, configFile string) *Server {
 				s.catalogTick()
 				s.imagesTick()
 				s.countsTick(time.Now())
+				s.handsetCallsignTick(time.Now())
 				s.preauthLog.flush()
 				if line := s.hsGate.report(time.Now()); line != "" {
 					log.Print(line)
@@ -1504,6 +1521,8 @@ func (s *Server) handlePlainPacket(data []byte, addr *net.UDPAddr) {
 		s.handleImageRequest(payload.(*ImageRequest), addr)
 	case PacketTypeHandsetReport:
 		s.handleHandsetReport(payload.(*HandsetReport), addr) // handsets.go
+	case PacketTypeChannelMembersRequest:
+		s.handleChannelMembersRequest(payload.(*ChannelMembersRequest), addr) // channel_members.go
 	}
 }
 
@@ -2038,6 +2057,7 @@ func (s *Server) handleDirectAudioPacket(packet *DirectAudioPacket, addr *net.UD
 	if sender != nil {
 		packet.Sender = sender.Username
 		sender.LastHeartbeat = time.Now()
+		sender.direct.note(sender.LastHeartbeat) // handset_assign.go
 		senderAgency = sender.AgencyID
 		// A reply to a dispatch console's direct talk ("Dispatch
 		// (<operator>)"): to that console, never a phone of the same name
@@ -2052,6 +2072,7 @@ func (s *Server) handleDirectAudioPacket(packet *DirectAudioPacket, addr *net.UD
 		if recipient != nil {
 			recipientAgency = recipient.AgencyID
 			recipientAddr = recipient.Addr
+			recipient.direct.note(time.Now())
 			// A one-to-one packet to a radio gateway would reach its radio
 			// with none of the channel's rules: the 60 s limit, floor
 			// control, one talker per radio, the guest rule, recording and
@@ -3221,6 +3242,9 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 		if cam := s.bodycamViewableLocked(client); cam != "" {
 			clients[len(clients)-1]["bodycam"] = cam // handset_viewer.go: the console may play it
 		}
+		if p := s.assignedPersonLocked(client); p != nil {
+			clients[len(clients)-1]["assigned"] = p // the person who has this handset (handset_assign.go)
+		}
 		if kind := s.clientKindLocked(client); kind != clientUnknown {
 			withTak = append(withTak, known{clients[len(clients)-1], client.AgencyID, client.Username, kind, client.Loc})
 		}
@@ -4202,6 +4226,7 @@ func (s *Server) removeUserLocked(agencyID, username string, by ...string) ([]ex
 	// key an LMR radio (lmr_tx_policy.go), nor a dashboard login's link to
 	// this account (identity.go).
 	s.dropLMRTxUserLocked(key)
+	s.dropHandsetPersonLocked(agencyID, username, "the account was deleted"+byNote(by)) // handset_assign.go
 	if s.unlinkPhoneAccountLocked(key) {
 		if err := s.saveWebAdmins(); err != nil {
 			log.Printf("Warning: failed to save web admins for %q: %v", username, err)

@@ -79,6 +79,8 @@ type authSession struct {
 	// has JOINed once (emergency_sync.go).
 	sid    uint64
 	joined bool
+	// offered: the callsign its sign-in reply carried (phone_callsign.go).
+	offered string
 }
 
 func deviceCred(id string) string { return "dev:" + id }

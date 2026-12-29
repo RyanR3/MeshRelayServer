@@ -133,7 +133,8 @@ name. A design for "MRS2":
 
 - The packet numbers above are placeholders: `0x46` and `0x47` are now used
   inside the session (channel counts, docs/CHANNEL_COUNTS.md; roster v2,
-  docs/ROSTER.md), so a real MRS2 would take numbers no packet uses yet.
+  docs/ROSTER.md), so a real MRS2 would take numbers no packet uses yet
+  (0x46 to 0x4C are all taken).
 - The salt goes inside the handshake encryption, so a passive observer does
   not learn which accounts exist or their salts. For a name that is no
   account the server answers with `HMAC(server secret, name)` as the salt

@@ -619,7 +619,11 @@ login is left, or when the callsign would be:
 - a reserved name (`SERVER-NOTICE`, `DISPATCH-CENTER`, ...), or refused by the
   rules for new callsigns.
 
-Only accounts the sync manages get one: never an LMR bridge's gateway login,
+A handset with a person assigned to it (`HANDSETS.md`, "Assigning a person") is
+offered that name instead, `SD7U1-SMITH`, whatever this setting is; the rules
+above apply to it too.
+
+Otherwise only accounts the sync manages get one: never an LMR bridge's gateway login,
 a guest, a guest event's login or an account made by hand. The Users page
 shows the callsign under the directory callsign, or "login name" and the
 reason. A rename in the directory changes the callsign with the login name; a

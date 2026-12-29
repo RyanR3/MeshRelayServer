@@ -620,6 +620,28 @@
        'handsets: old profile flagged, online/offline');
     ok(!document.querySelector('#page-handsets img[src="x"]') && window.__xssHs === undefined && window.__xssHs2 === undefined
        && !document.querySelector('#hs-table-body i'), 'handsets: values from handsets and admins are escaped');
+    // The person assigned to a handset (handset_assign.go).
+    ok(/Jane <i>Smith<\/i>/.test(hsRows[0].textContent) && /jsmith \(disabled\)/.test(hsRows[0].textContent) && /becomes ALICE-SMITH/.test(hsRows[0].textContent)
+       && /Nobody/.test(hsRows[1].textContent), 'handsets: assigned person shown, escaped');
+    window.__hsUsers = [{ username: 'jsmith', name: 'Jane <b>Smith</b>', agency_id: 'fire' }, { username: 'clash', name: 'Al Clash', agency_id: 'fire' },
+      { username: 'alice', name: '', agency_id: 'fire' }, { username: 'guest1', name: 'G', agency_id: 'fire', guest_expires_at: '2030-01-01T00:00:00Z' }];
+    hsRows[1].querySelector('button').click(); await wait(200);
+    const asSel = $('hs-assign-user'), asPrev = $('hs-assign-preview');
+    ok($('handsetAssignModal').classList.contains('active') && [...asSel.options].map(o => o.value).join() === ',clash,jsmith' && asSel.value === ''
+       && !asSel.querySelector('b'), 'handsets: assign dialog lists the people, no handsets or guests: ' + [...asSel.options].map(o => o.value).join());
+    asSel.value = 'clash'; asSel.dispatchEvent(new Event('change')); await wait(100);
+    ok(/Can't be assigned: BOB-CLASH is already/.test(asPrev.textContent) && $('hs-assign-save').disabled, 'handsets: a name that is taken says why, no save');
+    $('hs-assign-search').value = 'smi'; renderHandsetAssignUsers();
+    asSel.value = 'jsmith'; asSel.dispatchEvent(new Event('change')); await wait(100);
+    ok(/will be shown as BOB-SMITH/.test(asPrev.textContent) && !$('hs-assign-save').disabled && window.__hsAssigns.every(b => b.preview === true),
+       'handsets: the name is shown before saving');
+    window.__hsAssignRefuse = true; $('hs-assign-save').click(); await wait(100);
+    ok($('handsetAssignModal').classList.contains('active') && /<b>taken<\/b>/.test(asPrev.textContent) && !asPrev.querySelector('b'), 'handsets: a refusal keeps the dialog open');
+    window.__hsAssignRefuse = false; $('hs-assign-save').click(); await wait(200);
+    const asPost = window.__hsAssigns[window.__hsAssigns.length - 1];
+    ok(!$('handsetAssignModal').classList.contains('active') && asPost.login === 'bob' && asPost.user === 'jsmith' && asPost.preview === false && asPost.agency_id === 'fire'
+       && /shown as BOB-SMITH/.test($('handsets-status').textContent), 'handsets: assign saved: ' + JSON.stringify(asPost));
+    window.__hsUsers = null;
     ok(/\?agency=fire$/.test(window.__hsURL || ''), 'handsets: super admin asks for the chosen agency: ' + window.__hsURL);
     ok(document.querySelectorAll('#hs-profile .hs-row').length === 12, 'handsets: 12 settings');
     const dia = document.querySelector('#hs-profile svg.hs-diagram');

@@ -493,6 +493,9 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	if u.InvitedByAgency != "" && validateAgencyID(u.InvitedByAgency) != nil {
 		return nil, errors.New("invited-by agency is not valid")
 	}
+	if u.HandsetUser != "" && !validFreeText(u.HandsetUser, 200) {
+		return nil, errors.New("the person assigned to the handset is not valid")
+	}
 	if len(u.Devices) > migrationMaxDevice {
 		return nil, errors.New("too many phone keys")
 	}
@@ -1303,6 +1306,8 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 			}
 		}
 	}
+
+	importHandsetLinks(newUsers) // handset_assign.go
 
 	// Backups, then the writes.
 	stamp := now.Format("20060102-150405")

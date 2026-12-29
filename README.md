@@ -206,7 +206,9 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   not managed, set, or set and locked) and their body cam stream setup, sent to every handset
   of the agency inside its secure session. The body cam password is write-only (shown as XX).
   The page also lists each handset's last report: model, app version, battery, network, body
-  cam state, applied profile version and whether it is online.
+  cam state, applied profile version and whether it is online. A person of the agency can be
+  assigned to a handset there: it is then shown as `SD7U1-SMITH` (handset login and last name)
+  on phones, the console and TAK, with no change on the handset, which reconnects by itself.
 - **Body cam viewer (docs/HANDSETS.md)**: while a handset's body cam is on, the Command console can
   watch it (same access as the unit's position): the stream is relayed by the server itself
   (no media server setting, the stream login never reaches the browser; AAC sound too, muted
@@ -481,6 +483,12 @@ audio, are sent at most every 3 seconds, and never wake a phone in low-power mod
 ride along with its next keepalive). Transmitting is not changed: an empty channel can
 still be talked on. The dispatch console shows "N listening" on its channel rows. Older
 apps see nothing new. Protocol for app developers: `docs/CHANNEL_COUNTS.md`.
+
+An app can also ask **who** is on one channel, when its user opens that channel's menu: the
+server answers with the units tuned to it and the units that always listen to it, by name
+(other agencies' as "callsign (Agency)"), and only those who would hear the asker there.
+It is refused for a channel the phone's agency does not have, and an ad-hoc group is
+answered to its members only. Protocol for app developers: `docs/CHANNEL_MEMBERS.md`.
 
 ## Who is online (roster)
 

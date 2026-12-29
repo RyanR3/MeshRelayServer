@@ -251,7 +251,8 @@ func awayLimited(inner []byte) bool {
 	}
 	switch inner[0] {
 	case PacketTypeRoster, PacketTypeTranscripts, PacketTypeRecordingAudioChunk,
-		PacketTypeCatalogResponse, PacketTypeImageTable, PacketTypeImageResponse:
+		PacketTypeCatalogResponse, PacketTypeImageTable, PacketTypeImageResponse,
+		PacketTypeChannelMembers:
 		return true
 	case PacketTypeRoster2:
 		return len(inner) > 2 && inner[2] == roster2KindFull

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=42">
+    <link rel="stylesheet" href="style.css?v=43">
     <script src="vendor/qrcodejs/qrcode.min.js"></script>
     <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
@@ -649,7 +649,7 @@
                     <h3>Devices</h3>
                     <table class="data-table" id="hs-table">
                         <thead>
-                            <tr><th>User</th><th>Model</th><th>App</th><th>Battery</th><th>Network</th><th>Body cam</th><th>Profile</th><th>Last seen</th><th>Status</th></tr>
+                            <tr><th>User</th><th>Assigned to</th><th>Model</th><th>App</th><th>Battery</th><th>Network</th><th>Body cam</th><th>Profile</th><th>Last seen</th><th>Status</th></tr>
                         </thead>
                         <tbody id="hs-table-body"></tbody>
                     </table>
@@ -1636,6 +1636,23 @@
         </div>
     </div>
 
+    <!-- Assign a person to a handset (handset_assign.go) -->
+    <div id="handsetAssignModal" class="modal">
+        <div class="modal-content">
+            <h2>Assign handset</h2>
+            <p class="modal-subtitle"><span id="hs-assign-title"></span></p>
+            <p class="modal-hint">The handset is shown with this person's last name everywhere: phones, the console, the map and TAK.
+                It keeps signing in with its own login. If it is online it reconnects by itself, which takes a few seconds.</p>
+            <input type="text" id="hs-assign-search" placeholder="Search name or login" oninput="renderHandsetAssignUsers()">
+            <select id="hs-assign-user" size="8" onchange="previewHandsetAssign()" aria-label="Person"></select>
+            <p class="modal-hint" id="hs-assign-preview" aria-live="polite"></p>
+            <div class="modal-actions">
+                <button class="btn-primary" id="hs-assign-save" onclick="saveHandsetAssign()">Save</button>
+                <button class="btn-secondary" onclick="closeModal('handsetAssignModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
     <!-- QR Code Modal -->
     <!-- Online clients (dashboard "View Clients") -->
     <div id="onlineClientsModal" class="modal">
@@ -2037,7 +2054,7 @@
         </div>
     </div>
 
-    <script src="app.js?v=95"></script>
+    <script src="app.js?v=96"></script>
     <script src="notices.js?v=6"></script>
     <script src="directory_sync.js?v=9"></script>
     <script src="enroll-settings.js?v=3"></script>

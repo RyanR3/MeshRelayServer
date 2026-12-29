@@ -230,6 +230,7 @@ var apiRolePolicy = map[string]int{
 	"PUT /api/my-agency/handset-profile":             allowAdmins,
 	"POST /api/my-agency/handset-profile/clear":      allowAdmins,
 	"GET /api/my-agency/handsets":                    allowAdmins,
+	"POST /api/my-agency/handsets/assign":            allowAdmins, // handset_assign.go: scoped to the agency
 	"GET /api/my-agency/tak/groups":                  allowAdmins,
 	"PUT /api/my-agency/tak/groups":                  allowAdmins,
 	"GET /api/my-agency/tak":                         allowAdmins,

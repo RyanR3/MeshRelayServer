@@ -231,6 +231,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/handset-profile", s.requireAdmin(s.handleUpdateHandsetProfile)).Methods("PUT")
 	api.HandleFunc("/my-agency/handset-profile/clear", s.requireAdmin(s.handleClearHandsetProfile)).Methods("POST")
 	api.HandleFunc("/my-agency/handsets", s.requireAdmin(s.handleGetHandsets)).Methods("GET")
+	api.HandleFunc("/my-agency/handsets/assign", s.requireAdmin(s.handleAssignHandset)).Methods("POST") // handset_assign.go
 	api.HandleFunc("/recordings", s.requireDispatchOrAdmin(s.handleListRecordings)).Methods("GET")
 	api.HandleFunc("/recordings/{id}/audio", s.requireDispatchOrAdmin(s.handleRecordingAudio)).Methods("GET")
 	api.HandleFunc("/my-agency/tak/groups", s.requireAdmin(s.handleGetTakGroups)).Methods("GET")
@@ -2136,6 +2137,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		// A grant to key an LMR radio follows a rename within the agency; a
 		// move to another agency drops it (lmr_tx_policy.go).
 		s.renameLMRTxUserLocked(oldKey, newKey, newAgency == agencyID)
+		// A person assigned to a handset, and a handset with one
+		// (handset_assign.go).
+		s.renameHandsetLinksLocked(user, agencyID, username)
 		// Its emergency follows a rename; a move ends it (below).
 		s.renameEmergencyAccountLocked(oldKey, newKey)
 

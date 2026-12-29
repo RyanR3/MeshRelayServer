@@ -860,7 +860,6 @@ func (p *countsPass) consoles(au *countsAudience, agency string, ch int) []count
 
 // value: the count and flags for phone r on channel ch.
 func (p *countsPass) value(r *Client, ch int) countVal {
-	s := p.s
 	if ch == EmergencyChannel {
 		return countVal{}
 	}
@@ -879,10 +878,22 @@ func (p *countsPass) value(r *Client, ch int) countVal {
 		n += extra
 		extraGw = gws
 	}
+	if n > 0xFFFF {
+		n = 0xFFFF
+	}
+	if n < 0 {
+		n = 0
+	}
+	return countVal{n: uint16(n), f: p.flags(r, ch, au, extraGw, self)}
+}
+
+// flags: the RADIO and CONSOLE flags for phone r on channel ch, whose
+// audience is au (extraGw: gateways r's ad-hoc group there adds).
+func (p *countsPass) flags(r *Client, ch int, au *countsAudience, extraGw []*LMRBridge, self string) byte {
 	rc := *r
 	rc.Channel = ch
 	var f byte
-	if s.countsMayTalkLocked(&rc) && p.radio(&rc, au, extraGw, self) {
+	if p.s.countsMayTalkLocked(&rc) && p.radio(&rc, au, extraGw, self) {
 		f |= countsChRadio
 	}
 	for _, c := range p.consoles(au, r.AgencyID, ch) {
@@ -892,13 +903,7 @@ func (p *countsPass) value(r *Client, ch int) countVal {
 		f |= countsChConsole
 		break
 	}
-	if n > 0xFFFF {
-		n = 0xFFFF
-	}
-	if n < 0 {
-		n = 0
-	}
-	return countVal{n: uint16(n), f: f}
+	return f
 }
 
 // adhocExtra: members of r's ad-hoc group on ch that the channel walk did

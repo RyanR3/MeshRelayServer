@@ -50,6 +50,12 @@ package main
 // phoneCallsignsChanged) or for phoneCallsignMaxAge, whichever comes first.
 // JOIN and sign-in read the kept copy under s.mu.
 //
+// A second source, whatever that setting is: a handset an admin assigned a
+// person to (handset_assign.go) is offered HANDSET-LASTNAME, before its
+// ABBR-NAME callsign; and its own login name for a while once the assignment
+// is gone. The collision rules, the reservation and the sign-in field are
+// the same ones.
+//
 // Locking: phoneCallsigns.mu is taken under s.mu (read or write) to read or
 // rebuild the copy, and under the sync's d.mu to hand over the
 // abbreviations. Nothing else is locked while it is held: the rebuild reads
@@ -110,6 +116,20 @@ func upperAlnum(s string) string {
 	return b.String()
 }
 
+// loginNamePart: the name part of login for an agency whose abbreviation is
+// a (upperAlnum already; "" none), rules above.
+func loginNamePart(a, login string) string {
+	n := upperAlnum(login)
+	switch {
+	case a == "":
+	case len(n) > len(a) && strings.HasSuffix(n, a):
+		n = n[:len(n)-len(a)]
+	case len(n) > len(a) && strings.HasPrefix(n, a):
+		n = n[len(a):]
+	}
+	return n
+}
+
 // derivePhoneCallsign: the callsign for login in an agency abbreviated
 // abbr, or "" when there is none (rules above).
 func derivePhoneCallsign(abbr, login string) string {
@@ -117,13 +137,7 @@ func derivePhoneCallsign(abbr, login string) string {
 	if a == "" || len(a)+2 > phoneCallsignMaxLen {
 		return ""
 	}
-	n := upperAlnum(login)
-	switch {
-	case len(n) > len(a) && strings.HasSuffix(n, a):
-		n = n[:len(n)-len(a)]
-	case len(n) > len(a) && strings.HasPrefix(n, a):
-		n = n[len(a):]
-	}
+	n := loginNamePart(a, login)
 	if n == "" {
 		return ""
 	}
@@ -169,8 +183,14 @@ type phoneCSEntry struct {
 type phoneCSView struct {
 	byAccount map[string]string // account key -> assigned callsign
 	why       map[string]string // account key -> why it has none (managed accounts only)
-	owner     map[string]string // agency + "\x00" + upper-case callsign -> account key
-	entries   []phoneCSEntry
+	// handset: the accounts with a person assigned, or that had one
+	// (handset_assign.go); handsetCS: the callsign the assignment makes;
+	// handsetWhy: why it is not the one offered.
+	handset    map[string]bool
+	handsetCS  map[string]string
+	handsetWhy map[string]string
+	owner      map[string]string // agency + "\x00" + upper-case callsign -> account key
+	entries    []phoneCSEntry
 }
 
 // phoneCallsigns is the kept working-out (Server.phoneCS).
@@ -180,6 +200,7 @@ type phoneCallsigns struct {
 	mu      sync.Mutex
 	view    *phoneCSView
 	built   uint64 // gen the view was made at
+	builtOn bool   // the setting it was made under
 	builtAt time.Time
 	abbrs   map[string]string // TAK Portal agency_id -> abbreviation, from the sync's state
 }
@@ -221,30 +242,39 @@ func (s *Server) phoneCallsignsOnLocked() bool {
 	return s.config != nil && s.config.DirectorySync.phoneCallsignMode() == phoneCSAgencyName
 }
 
-// phoneCSLocked: the current assignments, nil while the setting is off.
+// phoneCSLocked: the current assignments, nil while the setting is off and
+// no handset has a person assigned.
 // Caller holds s.mu (read or write).
 func (s *Server) phoneCSLocked() *phoneCSView {
-	if !s.phoneCallsignsOnLocked() {
-		return nil
-	}
+	on := s.phoneCallsignsOnLocked()
 	p := &s.phoneCS
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	gen := p.gen.Load()
 	now := time.Now()
-	if p.view != nil && p.built == gen && now.Sub(p.builtAt) < phoneCallsignMaxAge {
-		return p.view
+	if p.view == nil || p.built != gen || p.builtOn != on || now.Sub(p.builtAt) >= phoneCallsignMaxAge {
+		p.view = s.buildPhoneCSLocked(p.abbrs)
+		p.built, p.builtOn, p.builtAt = gen, on, now
 	}
-	p.view = s.buildPhoneCSLocked(p.abbrs)
-	p.built, p.builtAt = gen, now
+	if !on && len(p.view.handset) == 0 {
+		return nil
+	}
 	return p.view
 }
 
 // buildPhoneCSLocked works the assignments out (rules in the header).
 // Caller holds s.mu and phoneCallsigns.mu.
 func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
-	v := &phoneCSView{byAccount: map[string]string{}, why: map[string]string{}, owner: map[string]string{}}
-	if len(s.users) == 0 {
+	v := &phoneCSView{byAccount: map[string]string{}, why: map[string]string{}, owner: map[string]string{},
+		handset: map[string]bool{}, handsetCS: map[string]string{}, handsetWhy: map[string]string{}}
+	on := s.phoneCallsignsOnLocked()
+	needed := on && len(s.users) > 0
+	for _, u := range s.users {
+		if needed = needed || u != nil && (u.HandsetUser != "" || u.HandsetUserPast); needed {
+			break
+		}
+	}
+	if !needed {
 		return v
 	}
 	// The accounts that are no candidates whatever their mark says.
@@ -262,10 +292,28 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 			agencyAbbr[id] = abbrs[a.ExternalID]
 		}
 	}
-	type cand struct{ agency, account, cs string }
-	var cands []cand
+	// why: where the reason goes when the candidate is refused (nil: nowhere).
+	type cand struct {
+		agency, account, cs string
+		why                 map[string]string
+	}
+	var cands []cand // an account's candidates in order of preference, next to each other
 	for key, u := range s.users {
-		if u == nil || !dirManaged(u) || gateways[key] || guestEvents[key] || u.GuestExpiresAt != nil || u.InvitedBy != "" {
+		if u == nil || gateways[key] || guestEvents[key] || u.GuestExpiresAt != nil || u.InvitedBy != "" {
+			continue
+		}
+		if u.HandsetUser != "" || u.HandsetUserPast {
+			v.handset[key] = true
+			if u.HandsetUser != "" {
+				if cs, why := s.handsetCallsignLocked(u, upperAlnum(agencyAbbr[u.AgencyID])); cs != "" {
+					v.handsetCS[key] = cs
+					cands = append(cands, cand{u.AgencyID, key, cs, v.handsetWhy})
+				} else {
+					v.handsetWhy[key] = why
+				}
+			}
+		}
+		if !on || !dirManaged(u) {
 			continue
 		}
 		if upperAlnum(agencyAbbr[u.AgencyID]) == "" {
@@ -277,7 +325,14 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 			v.why[key] = phoneCSWhyNoName
 			continue
 		}
-		cands = append(cands, cand{u.AgencyID, key, cs})
+		cands = append(cands, cand{u.AgencyID, key, cs, v.why})
+	}
+	// The last choice of a handset that has, or had, a person assigned: its
+	// login name, so that it does not stay on a callsign it no longer has.
+	for key := range v.handset {
+		if cs := handsetLoginCallsign(s.users[key].Username); cs != "" {
+			cands = append(cands, cand{s.users[key].AgencyID, key, cs, nil})
+		}
 	}
 	if len(cands) == 0 {
 		return v
@@ -317,10 +372,10 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		partners[agency] = p
 		return p
 	}
-	byName := map[string][]cand{} // agency + "\x00" + callsign -> candidates
+	byName := map[string][]string{} // agency + "\x00" + callsign -> account keys
 	for _, c := range cands {
 		k := c.agency + "\x00" + c.cs
-		byName[k] = append(byName[k], c)
+		byName[k] = append(byName[k], c.account)
 	}
 	othersThan := func(keys []string, account string) bool {
 		for _, k := range keys {
@@ -331,11 +386,19 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		return false
 	}
 	for _, c := range cands {
+		if v.byAccount[c.account] != "" {
+			continue // it has a better one
+		}
+		if c.why == nil && strings.EqualFold(c.cs, s.users[c.account].Username) {
+			v.byAccount[c.account] = c.cs // its login name: its own already
+			v.owner[c.agency+"\x00"+c.cs] = c.account
+			continue
+		}
 		why := ""
 		skel := strings.TrimRight(callsignSkeleton(c.cs), ". ")
 		agencies := partnersOf(c.agency)
 		for a := range agencies {
-			if len(byName[a+"\x00"+c.cs]) > 0 && (a != c.agency || len(byName[a+"\x00"+c.cs]) > 1) {
+			if othersThan(byName[a+"\x00"+c.cs], c.account) {
 				why = phoneCSWhySame
 				break
 			}
@@ -355,7 +418,9 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 			why = phoneCSWhyReserved
 		}
 		if why != "" {
-			v.why[c.account] = why
+			if c.why != nil {
+				c.why[c.account] = why
+			}
 			continue
 		}
 		v.byAccount[c.account] = c.cs
@@ -429,11 +494,12 @@ func (s *Server) phoneCallsignFieldLocked(u *UserAccount, msg string) string {
 	if u == nil {
 		return ""
 	}
-	cs := s.phoneCSLocked().of(userKey(u.AgencyID, u.Username))
+	v, key := s.phoneCSLocked(), userKey(u.AgencyID, u.Username)
+	cs := v.of(key)
 	if cs == "" {
 		return ""
 	}
-	if !validAssignedCallsign(cs) {
+	if !validAssignedCallsign(cs) && !(v.handset[key] && validHandsetCallsign(cs)) {
 		// Never by construction; nothing unchecked goes into the reply.
 		log.Printf("Phone callsign for %q [%s] not sent: %q is not of the form ABBR-NAME", u.Username, u.AgencyID, cs)
 		return ""
@@ -447,13 +513,17 @@ func (s *Server) phoneCallsignFieldLocked(u *UserAccount, msg string) string {
 
 // phoneCallsignSummaryLocked adds to a Users page entry the callsign the
 // server offers the account's phones, or why it has none, while the
-// setting is on and the directory manages the account. Caller holds s.mu.
+// setting is on and the directory manages the account, or a person is
+// assigned to it as a handset. Caller holds s.mu.
 func (s *Server) phoneCallsignSummaryLocked(m map[string]interface{}, u *UserAccount) {
 	v := s.phoneCSLocked()
-	if v == nil || u == nil || !dirManaged(u) {
+	if v == nil || u == nil {
 		return
 	}
 	key := userKey(u.AgencyID, u.Username)
+	if !v.handset[key] && !(s.phoneCallsignsOnLocked() && dirManaged(u)) {
+		return
+	}
 	if cs := v.byAccount[key]; cs != "" {
 		m["phone_callsign"] = cs
 	} else if why := v.why[key]; why != "" { // "": a gateway or guest, nothing shown

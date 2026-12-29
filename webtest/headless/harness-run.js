@@ -232,6 +232,13 @@
     const pop = document.createElement('div'); pop.innerHTML = unitPopup('ag|Medic5');
     const labels = [...pop.querySelectorAll('.popup-actions button')].map(b => b.textContent.trim());
     ok(JSON.stringify(labels) === JSON.stringify(['Talk on channel', 'Talk to unit', 'Monitor', 'Message']), 'popup actions: ' + labels.join(' | '));
+    // The person assigned to a handset (handset_assign.go): in the list and the popup, escaped.
+    const med = units.find(u => u.username === 'Medic5');
+    med.assigned = { username: 'jsmith', name: 'Jane <i>Smith</i>' };
+    renderUnits(); pop.innerHTML = unitPopup('ag|Medic5');
+    ok(/Jane <i>Smith<\/i> \(jsmith\)/.test(rowOf('Medic5').textContent) && /Assigned to Jane <i>Smith<\/i> \(jsmith\)/.test(pop.textContent)
+       && !pop.querySelector('i') && !/Assigned/.test(unitPopup('ag|Engine1')), 'assigned person in the units list and popup');
+    delete med.assigned; renderUnits();
     const gpop = document.createElement('div'); gpop.innerHTML = unitPopup('ag|Gateway1');
     const gbtn = [...gpop.querySelectorAll('.popup-actions button')].find(b => b.textContent.trim() === 'Talk to unit');
     ok(gbtn && gbtn.disabled, 'popup: Talk to unit disabled for a gateway login');

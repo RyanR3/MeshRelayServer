@@ -1,0 +1,353 @@
+{
+  "spec": "docs/CHANNEL_MEMBERS.md (channel members, version 1)",
+  "notes": [
+    "hex is the PLAINTEXT packet (0x4B or 0x4C and its body); on the wire it travels inside the secure session (0x44).",
+    "decoded is absent for a packet the receiver must ignore; an empty name list is left out of decoded.",
+    "Names keep their order on the wire."
+  ],
+  "vectors": [
+    {
+      "name": "request_talkgroup",
+      "direction": "client-\u003eserver",
+      "hex": "4b01000100000005",
+      "decoded": {
+        "version": 1,
+        "request_id": 1,
+        "channel": 5
+      },
+      "expect": "the server answers for talkgroup 5"
+    },
+    {
+      "name": "request_shared_channel",
+      "direction": "client-\u003eserver",
+      "hex": "4b01ffff000061a8",
+      "decoded": {
+        "version": 1,
+        "request_id": 65535,
+        "channel": 25000
+      },
+      "expect": "the server answers for shared channel 25000"
+    },
+    {
+      "name": "request_other_version",
+      "direction": "client-\u003eserver",
+      "hex": "4b02000100000005",
+      "expect": "ignored: no answer"
+    },
+    {
+      "name": "request_short",
+      "direction": "client-\u003eserver",
+      "hex": "4b010001000000",
+      "expect": "ignored: no answer"
+    },
+    {
+      "name": "one_tuned_one_listening",
+      "direction": "server-\u003eclient",
+      "hex": "4c01000100000005000200010001000100010005414c50484100010005425241564f",
+      "decoded": {
+        "version": 1,
+        "request_id": 1,
+        "channel": 5,
+        "status": 0,
+        "flags": 2,
+        "tuned_total": 1,
+        "listening_total": 1,
+        "page_index": 0,
+        "page_count": 1,
+        "tuned": [
+          "ALPHA"
+        ],
+        "listening": [
+          "BRAVO"
+        ]
+      },
+      "expect": "complete: ALPHA tuned, BRAVO always listening, a console hears the channel"
+    },
+    {
+      "name": "nobody",
+      "direction": "server-\u003eclient",
+      "hex": "4c01000200000000000000000000000100000000",
+      "decoded": {
+        "version": 1,
+        "request_id": 2,
+        "channel": 0,
+        "status": 0,
+        "flags": 0,
+        "tuned_total": 0,
+        "listening_total": 0,
+        "page_index": 0,
+        "page_count": 1
+      },
+      "expect": "complete: nobody else is on the channel"
+    },
+    {
+      "name": "radio_only",
+      "direction": "server-\u003eclient",
+      "hex": "4c01000300000064000100000000000100000000",
+      "decoded": {
+        "version": 1,
+        "request_id": 3,
+        "channel": 100,
+        "status": 0,
+        "flags": 1,
+        "tuned_total": 0,
+        "listening_total": 0,
+        "page_index": 0,
+        "page_count": 1
+      },
+      "expect": "complete: no units, but a radio would carry the talk"
+    },
+    {
+      "name": "partners_and_utf8",
+      "direction": "server-\u003eclient",
+      "hex": "4c010004000061a8000300020001000100020006556e6974203100164d65646963203220284578616d706c6520466972652900010018c3897175697065203720284578616d706c65204669726529",
+      "decoded": {
+        "version": 1,
+        "request_id": 4,
+        "channel": 25000,
+        "status": 0,
+        "flags": 3,
+        "tuned_total": 2,
+        "listening_total": 1,
+        "page_index": 0,
+        "page_count": 1,
+        "tuned": [
+          "Unit 1",
+          "Medic 2 (Example Fire)"
+        ],
+        "listening": [
+          "Équipe 7 (Example Fire)"
+        ]
+      },
+      "expect": "complete: another agency's units carry its name; names are UTF-8 and lengths count bytes"
+    },
+    {
+      "name": "not_available",
+      "direction": "server-\u003eclient",
+      "hex": "4c0100020000003c010000000000000100000000",
+      "decoded": {
+        "version": 1,
+        "request_id": 2,
+        "channel": 60,
+        "status": 1,
+        "flags": 0,
+        "tuned_total": 0,
+        "listening_total": 0,
+        "page_index": 0,
+        "page_count": 1
+      },
+      "expect": "complete: status 1, the phone cannot ask about this channel (the same answer whether it exists or not)"
+    },
+    {
+      "name": "two_pages_0",
+      "direction": "server-\u003eclient",
+      "hex": "4c010005000061a80000001e001e0002001e0016542d30303020284578616d706c65204167656e6379290016542d30303120284578616d706c65204167656e6379290016542d30303220284578616d706c65204167656e6379290016542d30303320284578616d706c65204167656e6379290016542d30303420284578616d706c65204167656e6379290016542d30303520284578616d706c65204167656e6379290016542d30303620284578616d706c65204167656e6379290016542d30303720284578616d706c65204167656e6379290016542d30303820284578616d706c65204167656e6379290016542d30303920284578616d706c65204167656e6379290016542d30313020284578616d706c65204167656e6379290016542d30313120284578616d706c65204167656e6379290016542d30313220284578616d706c65204167656e6379290016542d30313320284578616d706c65204167656e6379290016542d30313420284578616d706c65204167656e6379290016542d30313520284578616d706c65204167656e6379290016542d30313620284578616d706c65204167656e6379290016542d30313720284578616d706c65204167656e6379290016542d30313820284578616d706c65204167656e6379290016542d30313920284578616d706c65204167656e6379290016542d30323020284578616d706c65204167656e6379290016542d30323120284578616d706c65204167656e6379290016542d30323220284578616d706c65204167656e6379290016542d30323320284578616d706c65204167656e6379290016542d30323420284578616d706c65204167656e6379290016542d30323520284578616d706c65204167656e6379290016542d30323620284578616d706c65204167656e6379290016542d30323720284578616d706c65204167656e6379290016542d30323820284578616d706c65204167656e6379290016542d30323920284578616d706c65204167656e637929000f00164c2d30303020284578616d706c65204167656e63792900164c2d30303120284578616d706c65204167656e63792900164c2d30303220284578616d706c65204167656e63792900164c2d30303320284578616d706c65204167656e63792900164c2d30303420284578616d706c65204167656e63792900164c2d30303520284578616d706c65204167656e63792900164c2d30303620284578616d706c65204167656e63792900164c2d30303720284578616d706c65204167656e63792900164c2d30303820284578616d706c65204167656e63792900164c2d30303920284578616d706c65204167656e63792900164c2d30313020284578616d706c65204167656e63792900164c2d30313120284578616d706c65204167656e63792900164c2d30313220284578616d706c65204167656e63792900164c2d30313320284578616d706c65204167656e63792900164c2d30313420284578616d706c65204167656e637929",
+      "decoded": {
+        "version": 1,
+        "request_id": 5,
+        "channel": 25000,
+        "status": 0,
+        "flags": 0,
+        "tuned_total": 30,
+        "listening_total": 30,
+        "page_index": 0,
+        "page_count": 2,
+        "tuned": [
+          "T-000 (Example Agency)",
+          "T-001 (Example Agency)",
+          "T-002 (Example Agency)",
+          "T-003 (Example Agency)",
+          "T-004 (Example Agency)",
+          "T-005 (Example Agency)",
+          "T-006 (Example Agency)",
+          "T-007 (Example Agency)",
+          "T-008 (Example Agency)",
+          "T-009 (Example Agency)",
+          "T-010 (Example Agency)",
+          "T-011 (Example Agency)",
+          "T-012 (Example Agency)",
+          "T-013 (Example Agency)",
+          "T-014 (Example Agency)",
+          "T-015 (Example Agency)",
+          "T-016 (Example Agency)",
+          "T-017 (Example Agency)",
+          "T-018 (Example Agency)",
+          "T-019 (Example Agency)",
+          "T-020 (Example Agency)",
+          "T-021 (Example Agency)",
+          "T-022 (Example Agency)",
+          "T-023 (Example Agency)",
+          "T-024 (Example Agency)",
+          "T-025 (Example Agency)",
+          "T-026 (Example Agency)",
+          "T-027 (Example Agency)",
+          "T-028 (Example Agency)",
+          "T-029 (Example Agency)"
+        ],
+        "listening": [
+          "L-000 (Example Agency)",
+          "L-001 (Example Agency)",
+          "L-002 (Example Agency)",
+          "L-003 (Example Agency)",
+          "L-004 (Example Agency)",
+          "L-005 (Example Agency)",
+          "L-006 (Example Agency)",
+          "L-007 (Example Agency)",
+          "L-008 (Example Agency)",
+          "L-009 (Example Agency)",
+          "L-010 (Example Agency)",
+          "L-011 (Example Agency)",
+          "L-012 (Example Agency)",
+          "L-013 (Example Agency)",
+          "L-014 (Example Agency)"
+        ]
+      },
+      "expect": "one of 2 pages of request 5: append each page's lists in page_index order, 30 tuned and 30 listening in all"
+    },
+    {
+      "name": "two_pages_1",
+      "direction": "server-\u003eclient",
+      "hex": "4c010005000061a80000001e001e01020000000f00164c2d30313520284578616d706c65204167656e63792900164c2d30313620284578616d706c65204167656e63792900164c2d30313720284578616d706c65204167656e63792900164c2d30313820284578616d706c65204167656e63792900164c2d30313920284578616d706c65204167656e63792900164c2d30323020284578616d706c65204167656e63792900164c2d30323120284578616d706c65204167656e63792900164c2d30323220284578616d706c65204167656e63792900164c2d30323320284578616d706c65204167656e63792900164c2d30323420284578616d706c65204167656e63792900164c2d30323520284578616d706c65204167656e63792900164c2d30323620284578616d706c65204167656e63792900164c2d30323720284578616d706c65204167656e63792900164c2d30323820284578616d706c65204167656e63792900164c2d30323920284578616d706c65204167656e637929",
+      "decoded": {
+        "version": 1,
+        "request_id": 5,
+        "channel": 25000,
+        "status": 0,
+        "flags": 0,
+        "tuned_total": 30,
+        "listening_total": 30,
+        "page_index": 1,
+        "page_count": 2,
+        "listening": [
+          "L-015 (Example Agency)",
+          "L-016 (Example Agency)",
+          "L-017 (Example Agency)",
+          "L-018 (Example Agency)",
+          "L-019 (Example Agency)",
+          "L-020 (Example Agency)",
+          "L-021 (Example Agency)",
+          "L-022 (Example Agency)",
+          "L-023 (Example Agency)",
+          "L-024 (Example Agency)",
+          "L-025 (Example Agency)",
+          "L-026 (Example Agency)",
+          "L-027 (Example Agency)",
+          "L-028 (Example Agency)",
+          "L-029 (Example Agency)"
+        ]
+      },
+      "expect": "one of 2 pages of request 5: append each page's lists in page_index order, 30 tuned and 30 listening in all"
+    },
+    {
+      "name": "cut_last_page",
+      "direction": "server-\u003eclient",
+      "hex": "4c010006000061a80000019000320708002d0016542d33313520284578616d706c65204167656e6379290016542d33313620284578616d706c65204167656e6379290016542d33313720284578616d706c65204167656e6379290016542d33313820284578616d706c65204167656e6379290016542d33313920284578616d706c65204167656e6379290016542d33323020284578616d706c65204167656e6379290016542d33323120284578616d706c65204167656e6379290016542d33323220284578616d706c65204167656e6379290016542d33323320284578616d706c65204167656e6379290016542d33323420284578616d706c65204167656e6379290016542d33323520284578616d706c65204167656e6379290016542d33323620284578616d706c65204167656e6379290016542d33323720284578616d706c65204167656e6379290016542d33323820284578616d706c65204167656e6379290016542d33323920284578616d706c65204167656e6379290016542d33333020284578616d706c65204167656e6379290016542d33333120284578616d706c65204167656e6379290016542d33333220284578616d706c65204167656e6379290016542d33333320284578616d706c65204167656e6379290016542d33333420284578616d706c65204167656e6379290016542d33333520284578616d706c65204167656e6379290016542d33333620284578616d706c65204167656e6379290016542d33333720284578616d706c65204167656e6379290016542d33333820284578616d706c65204167656e6379290016542d33333920284578616d706c65204167656e6379290016542d33343020284578616d706c65204167656e6379290016542d33343120284578616d706c65204167656e6379290016542d33343220284578616d706c65204167656e6379290016542d33343320284578616d706c65204167656e6379290016542d33343420284578616d706c65204167656e6379290016542d33343520284578616d706c65204167656e6379290016542d33343620284578616d706c65204167656e6379290016542d33343720284578616d706c65204167656e6379290016542d33343820284578616d706c65204167656e6379290016542d33343920284578616d706c65204167656e6379290016542d33353020284578616d706c65204167656e6379290016542d33353120284578616d706c65204167656e6379290016542d33353220284578616d706c65204167656e6379290016542d33353320284578616d706c65204167656e6379290016542d33353420284578616d706c65204167656e6379290016542d33353520284578616d706c65204167656e6379290016542d33353620284578616d706c65204167656e6379290016542d33353720284578616d706c65204167656e6379290016542d33353820284578616d706c65204167656e6379290016542d33353920284578616d706c65204167656e6379290000",
+      "decoded": {
+        "version": 1,
+        "request_id": 6,
+        "channel": 25000,
+        "status": 0,
+        "flags": 0,
+        "tuned_total": 400,
+        "listening_total": 50,
+        "page_index": 7,
+        "page_count": 8,
+        "tuned": [
+          "T-315 (Example Agency)",
+          "T-316 (Example Agency)",
+          "T-317 (Example Agency)",
+          "T-318 (Example Agency)",
+          "T-319 (Example Agency)",
+          "T-320 (Example Agency)",
+          "T-321 (Example Agency)",
+          "T-322 (Example Agency)",
+          "T-323 (Example Agency)",
+          "T-324 (Example Agency)",
+          "T-325 (Example Agency)",
+          "T-326 (Example Agency)",
+          "T-327 (Example Agency)",
+          "T-328 (Example Agency)",
+          "T-329 (Example Agency)",
+          "T-330 (Example Agency)",
+          "T-331 (Example Agency)",
+          "T-332 (Example Agency)",
+          "T-333 (Example Agency)",
+          "T-334 (Example Agency)",
+          "T-335 (Example Agency)",
+          "T-336 (Example Agency)",
+          "T-337 (Example Agency)",
+          "T-338 (Example Agency)",
+          "T-339 (Example Agency)",
+          "T-340 (Example Agency)",
+          "T-341 (Example Agency)",
+          "T-342 (Example Agency)",
+          "T-343 (Example Agency)",
+          "T-344 (Example Agency)",
+          "T-345 (Example Agency)",
+          "T-346 (Example Agency)",
+          "T-347 (Example Agency)",
+          "T-348 (Example Agency)",
+          "T-349 (Example Agency)",
+          "T-350 (Example Agency)",
+          "T-351 (Example Agency)",
+          "T-352 (Example Agency)",
+          "T-353 (Example Agency)",
+          "T-354 (Example Agency)",
+          "T-355 (Example Agency)",
+          "T-356 (Example Agency)",
+          "T-357 (Example Agency)",
+          "T-358 (Example Agency)",
+          "T-359 (Example Agency)"
+        ]
+      },
+      "expect": "the last of 8 pages: with all 8, fewer names than the totals; show the rest as a number"
+    },
+    {
+      "name": "trailing_bytes",
+      "direction": "server-\u003eclient",
+      "hex": "4c01000100000005000200010001000100010005414c50484100010005425241564faabb",
+      "decoded": {
+        "version": 1,
+        "request_id": 1,
+        "channel": 5,
+        "status": 0,
+        "flags": 2,
+        "tuned_total": 1,
+        "listening_total": 1,
+        "page_index": 0,
+        "page_count": 1,
+        "tuned": [
+          "ALPHA"
+        ],
+        "listening": [
+          "BRAVO"
+        ]
+      },
+      "expect": "read as one_tuned_one_listening: bytes after the lists are ignored"
+    },
+    {
+      "name": "other_version",
+      "direction": "server-\u003eclient",
+      "hex": "4c02000100000005000200010001000100010005414c50484100010005425241564f",
+      "expect": "ignored"
+    },
+    {
+      "name": "truncated",
+      "direction": "server-\u003eclient",
+      "hex": "4c01000100000005000200010001000100010005414c5048410001000542524156",
+      "expect": "ignored"
+    },
+    {
+      "name": "name_count_beyond_packet",
+      "direction": "server-\u003eclient",
+      "hex": "4c010001000000050002000100010001ffff0005414c50484100010005425241564f",
+      "expect": "ignored"
+    },
+    {
+      "name": "page_index_not_below_count",
+      "direction": "server-\u003eclient",
+      "hex": "4c01000100000005000200010001010100010005414c50484100010005425241564f",
+      "expect": "ignored"
+    }
+  ]
+}

@@ -655,6 +655,13 @@ function isTalking(agency, user) {
 }
 function locAge(u) { return u.location ? Date.now() - Date.parse(u.location.at) : Infinity; }
 
+// assignedText: the person an admin assigned to a handset (handset_assign.go),
+// "Jane Smith (jsmith)"; '' for any other unit. Plain text: callers escape it.
+function assignedText(u) {
+    const p = u && u.assigned;
+    return p ? (p.name && p.name !== p.username ? `${p.name} (${p.username})` : p.username) : '';
+}
+
 function renderUnits() {
     const list = document.getElementById('units-list');
     if (!list) return;
@@ -662,6 +669,7 @@ function renderUnits() {
     const q = (document.getElementById('unit-search').value || '').toLowerCase();
     const sort = document.getElementById('unit-sort').value;
     let rows = units.filter(u => !q || u.username.toLowerCase().includes(q) || (u.account || '').toLowerCase().includes(q)
+        || assignedText(u).toLowerCase().includes(q)
         || channelLabel(u.agency_id, u.channel).toLowerCase().includes(q));
     rows.sort((a, b) => sort === 'status' ? ((a.status ? a.status.code : 99) - (b.status ? b.status.code : 99)) || a.username.localeCompare(b.username)
         : sort === 'channel' ? (a.agency_id + a.channel).localeCompare(b.agency_id + b.channel, undefined, { numeric: true })
@@ -683,12 +691,13 @@ function renderUnits() {
         const batt = loc && loc.battery !== undefined ? `<span class="${loc.battery <= 20 ? 'batt-low' : ''}">${escHtml(String(loc.battery))}%</span> · ` : '';
         const right = loc ? `${batt}${ago(Date.parse(loc.at))}` : '<span class="nofix">no position</span>';
         const signedIn = u.account && u.account !== u.username ? ` · ${escHtml(u.account)}` : '';
+        const person = u.assigned ? ` · ${escHtml(assignedText(u))}` : '';
         const st = u.status ? `<span class="status-pill"><i style="background:${statusColor(u.status.code)}"></i>${escHtml(u.status.name)}</span> ` : '';
         const isDirect = isDirectTarget(u.agency_id, u.username);
         return `<div class="unit-row${isTalking(u.agency_id, u.username) ? ' talking' : ''}${isDirect ? ' direct-target' : ''}" onclick="focusUnit('${escAttr(unitKey(u))}')">
             <div class="unit-avatar" style="background:${agencyColor(u.agency_id)}">${escHtml(u.username.charAt(0).toUpperCase())}</div>
             <div style="min-width:0"><div class="unit-name">${escHtml(u.username)} ${st}</div>
-                <div class="unit-meta">${escHtml(channelLabel(u.agency_id, u.channel))}${!currentAgency ? ' · ' + escHtml(agencyName(u.agency_id)) : ''}${signedIn}</div></div>
+                <div class="unit-meta">${escHtml(channelLabel(u.agency_id, u.channel))}${!currentAgency ? ' · ' + escHtml(agencyName(u.agency_id)) : ''}${signedIn}${person}</div></div>
             <div class="unit-right">${right}${u.direct ? `<div>${directButton(u, 'mini')}</div>` : ''}${bodycamButton(u, 'mini')}</div>
         </div>`;
     }).join('') + takHtml;
@@ -828,6 +837,7 @@ function unitPopup(key) {
     const rows = [
         `${escHtml(channelLabel(u.agency_id, u.channel))} · ${escHtml(agencyName(u.agency_id))}`,
         u.account && u.account !== u.username ? `Signed in as ${escHtml(u.account)}` : '',
+        u.assigned ? `Assigned to ${escHtml(assignedText(u))}` : '',
         l.at ? `Position ${ago(Date.parse(l.at))}${l.acc ? ` · ±${Math.round(l.acc)} m` : ''}` : '',
         l.speed ? `Moving ${Math.round(l.speed * 2.237)} mph, heading ${Math.round(l.heading || 0)}°` : '',
         l.battery !== undefined ? `Battery ${escHtml(String(l.battery))}%` : '',

@@ -361,16 +361,18 @@ func (s *Server) rosterNamesLocked(agencyID string) (names []string, own int) {
 			names = append(names, c.Username)
 			return
 		}
-		label := c.AgencyID
-		if ag, ok := s.agencies[c.AgencyID]; ok && ag.Name != "" {
-			label = ag.Name
-		}
-		partners = append(partners, c.Username+rosterAgencySuffix+label+")")
+		partners = append(partners, s.partnerLabelLocked(c))
 	})
 	sort.Strings(names)
 	sort.Strings(partners)
 	own = len(names)
 	return append(names, partners...), own
+}
+
+// partnerLabelLocked: how a phone of another agency is shown c: "callsign
+// (Agency name)", or the agency's id when it has no name. Caller holds s.mu.
+func (s *Server) partnerLabelLocked(c *Client) string {
+	return c.Username + rosterAgencySuffix + s.agencyNameLocked(c.AgencyID) + ")"
 }
 
 // gatewayKeysLocked: the client keys (userKey) of every LMR bridge's
