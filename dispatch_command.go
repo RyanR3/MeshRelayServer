@@ -272,13 +272,20 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 			}
 		}
 		if s.groupMgr != nil {
+			// Copied first: add counts the listeners of the group's row, and
+			// that takes groupMgr.mu itself.
+			var groups []*adhocChannel
 			s.groupMgr.mu.Lock()
 			for key, g := range s.groupMgr.adhoc {
 				if strings.HasPrefix(key, id+":") {
-					add(g.channel, nonEmpty(g.name, "Group"), "adhoc", "")
+					groups = append(groups, g)
 				}
 			}
 			s.groupMgr.mu.Unlock()
+			sort.Slice(groups, func(i, j int) bool { return groups[i].channel < groups[j].channel })
+			for _, g := range groups { // channel and name never change
+				add(g.channel, nonEmpty(g.name, "Group"), "adhoc", "")
+			}
 		}
 	}
 	return agencies, out

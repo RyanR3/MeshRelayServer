@@ -797,15 +797,22 @@ func handsetProfileOf(a *Agency) handsetProfileJSON {
 	return out
 }
 
-// handsetAgencies: the agencies the caller sees (own; super admin: every
-// agency but guest events, or the one named in ?agency=).
-func (s *Server) handsetAgenciesLocked(r *http.Request) []*Agency {
-	agencyID, isSuper := s.callerAgency(r)
-	if isSuper {
+// handsetScope: the agencies the caller sees: its own (all false); a super
+// admin all of them, or the one named in ?agency=. Takes s.mu.
+func (s *Server) handsetScope(r *http.Request) (agencyID string, all bool) {
+	agencyID, all = s.callerAgency(r)
+	if all {
 		if q := r.URL.Query().Get("agency"); q != "" {
-			agencyID, isSuper = q, false
+			return q, false
 		}
 	}
+	return agencyID, all
+}
+
+// handsetAgenciesLocked: the agencies of a handsetScope, by name (guest
+// events only when named). Caller holds s.mu, so the scope is worked out
+// before: a second RLock hangs when a writer came in between.
+func (s *Server) handsetAgenciesLocked(agencyID string, isSuper bool) []*Agency {
 	var out []*Agency
 	for id, a := range s.agencies {
 		if (isSuper && !strings.HasPrefix(id, "event-")) || (!isSuper && id == agencyID) {
@@ -818,9 +825,10 @@ func (s *Server) handsetAgenciesLocked(r *http.Request) []*Agency {
 
 func (s *Server) handleGetHandsetProfile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	agencyID, all := s.handsetScope(r)
 	s.mu.RLock()
 	out := []handsetProfileJSON{}
-	for _, a := range s.handsetAgenciesLocked(r) {
+	for _, a := range s.handsetAgenciesLocked(agencyID, all) {
 		out = append(out, handsetProfileOf(a))
 	}
 	s.mu.RUnlock()
@@ -1014,8 +1022,9 @@ type agencyHandsetsJSON struct {
 func (s *Server) handleGetHandsets(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	now := time.Now()
+	agencyID, all := s.handsetScope(r)
 	s.mu.RLock()
-	ags := s.handsetAgenciesLocked(r)
+	ags := s.handsetAgenciesLocked(agencyID, all)
 	type view struct {
 		id, name string
 		version  uint32

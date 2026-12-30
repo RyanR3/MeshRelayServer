@@ -1368,6 +1368,7 @@ func (s *Server) StartPTT() error {
 
 	// Start heartbeat checker
 	go s.heartbeatChecker()
+	s.startLockWatchdog() // lock_watchdog.go
 
 	// Start network time-series recorder, activity log auto-save, and token cleanup
 	go s.startNetworkRecorder()

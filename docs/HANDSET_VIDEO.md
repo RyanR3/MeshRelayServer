@@ -90,8 +90,28 @@ is accepted only if the handset trusts its CA.
 - pass `Authorization` and `Content-Length` through, and do not log
   `Authorization`.
 
-Caddy's `reverse_proxy` does all of this by default, apart from a sign-on rule
-you added yourself. nginx needs:
+Caddy's `reverse_proxy` needs no settings for this, apart from an exception
+from a sign-on rule you added yourself. Two things to know:
+
+- Caddy 2.11.6 and newer cut a request off after 60 seconds without a byte
+  (`read_body_idle`). The app never pauses an upload for more than 55 seconds,
+  so this fits, but only just. For more room, raise it in the global options at
+  the top of the Caddyfile:
+
+  ```caddyfile
+  {
+      servers {
+          timeouts {
+              read_body_idle 120s
+          }
+      }
+  }
+  ```
+
+- Reloading Caddy ends an upload that is running once Caddy's grace period is
+  over; that recording has to be sent again from the start.
+
+nginx needs:
 
 ```nginx
 location = /handset-upload {

@@ -867,6 +867,12 @@ sudo systemctl stop ptt-server      # Stop
 journalctl -u ptt-server -f         # View logs
 ```
 
+If the server ever locks up inside (it runs, but serves nobody), it notices
+after about 90 seconds, writes `FATAL: the server has been locked up` with
+technical details to the log and ends with exit code 3, so that systemd (or
+Docker, with the compose file's `restart:` line) starts it again. Please report
+it with that part of the log.
+
 Names that come from phones or from the dashboard (usernames, callsigns,
 bridge and channel names) are written to the log in double quotes, Go
 style: `Auth failed: unknown user "Engine 7" from 203.0.113.5:41000`. A
