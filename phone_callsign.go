@@ -56,6 +56,11 @@ package main
 // is gone. The collision rules, the reservation and the sign-in field are
 // the same ones.
 //
+// Before both comes the callsign an admin chose for the account
+// (custom_callsign.go), under the same rules. While it is in effect the
+// account's automatic callsigns take part in no collision; while it can't be
+// used, the account is offered its automatic callsign.
+//
 // Locking: phoneCallsigns.mu is taken under s.mu (read or write) to read or
 // rebuild the copy, and under the sync's d.mu to hand over the
 // abbreviations. Nothing else is locked while it is held: the rebuild reads
@@ -183,14 +188,22 @@ type phoneCSEntry struct {
 type phoneCSView struct {
 	byAccount map[string]string // account key -> assigned callsign
 	why       map[string]string // account key -> why it has none (managed accounts only)
-	// handset: the accounts with a person assigned, or that had one
+	// handset: the accounts with a person assigned or a callsign of an
+	// admin's choice (custom_callsign.go), or that had one
 	// (handset_assign.go); handsetCS: the callsign the assignment makes;
 	// handsetWhy: why it is not the one offered.
 	handset    map[string]bool
 	handsetCS  map[string]string
 	handsetWhy map[string]string
-	owner      map[string]string // agency + "\x00" + upper-case callsign -> account key
-	entries    []phoneCSEntry
+	// handsetOwn: every callsign those accounts could be offered.
+	handsetOwn map[string][]string
+	// customWhy: why an account's custom callsign is not the one offered;
+	// auto: what an account whose custom callsign is offered would get
+	// without it.
+	customWhy map[string]string
+	auto      map[string]string
+	owner     map[string]string // agency + "\x00" + upper-case callsign -> account key
+	entries   []phoneCSEntry
 }
 
 // phoneCallsigns is the kept working-out (Server.phoneCS).
@@ -242,8 +255,8 @@ func (s *Server) phoneCallsignsOnLocked() bool {
 	return s.config != nil && s.config.DirectorySync.phoneCallsignMode() == phoneCSAgencyName
 }
 
-// phoneCSLocked: the current assignments, nil while the setting is off and
-// no handset has a person assigned.
+// phoneCSLocked: the current assignments, nil while the setting is off, no
+// handset has a person assigned and no account a custom callsign.
 // Caller holds s.mu (read or write).
 func (s *Server) phoneCSLocked() *phoneCSView {
 	on := s.phoneCallsignsOnLocked()
@@ -266,11 +279,12 @@ func (s *Server) phoneCSLocked() *phoneCSView {
 // Caller holds s.mu and phoneCallsigns.mu.
 func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 	v := &phoneCSView{byAccount: map[string]string{}, why: map[string]string{}, owner: map[string]string{},
-		handset: map[string]bool{}, handsetCS: map[string]string{}, handsetWhy: map[string]string{}}
+		handset: map[string]bool{}, handsetCS: map[string]string{}, handsetWhy: map[string]string{}, handsetOwn: map[string][]string{},
+		customWhy: map[string]string{}, auto: map[string]string{}}
 	on := s.phoneCallsignsOnLocked()
 	needed := on && len(s.users) > 0
 	for _, u := range s.users {
-		if needed = needed || u != nil && (u.HandsetUser != "" || u.HandsetUserPast); needed {
+		if needed = needed || u != nil && (u.HandsetUser != "" || u.HandsetUserPast || u.CustomCallsign != ""); needed {
 			break
 		}
 	}
@@ -297,15 +311,19 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		agency, account, cs string
 		why                 map[string]string
 	}
-	var cands []cand // an account's candidates in order of preference, next to each other
+	var cands []cand  // an account's candidates in order of preference, next to each other
+	var custom []cand // the custom callsigns
 	for key, u := range s.users {
 		if u == nil || gateways[key] || guestEvents[key] || u.GuestExpiresAt != nil || u.InvitedBy != "" {
 			continue
 		}
-		if u.HandsetUser != "" || u.HandsetUserPast {
+		if u.CustomCallsign != "" {
+			custom = append(custom, cand{u.AgencyID, key, u.CustomCallsign, v.customWhy})
+		}
+		if u.HandsetUser != "" || u.HandsetUserPast || u.CustomCallsign != "" {
 			v.handset[key] = true
 			if u.HandsetUser != "" {
-				if cs, why := s.handsetCallsignLocked(u, upperAlnum(agencyAbbr[u.AgencyID])); cs != "" {
+				if cs, why := s.handsetCallsignLocked(u, agencyAbbr); cs != "" {
 					v.handsetCS[key] = cs
 					cands = append(cands, cand{u.AgencyID, key, cs, v.handsetWhy})
 				} else {
@@ -327,15 +345,23 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		}
 		cands = append(cands, cand{u.AgencyID, key, cs, v.why})
 	}
-	// The last choice of a handset that has, or had, a person assigned: its
-	// login name, so that it does not stay on a callsign it no longer has.
+	// The last choice of a handset that has, or had, a person assigned, or of
+	// an account with a custom callsign: its login name, so that it does not
+	// stay on a callsign it no longer has.
 	for key := range v.handset {
 		if cs := handsetLoginCallsign(s.users[key].Username); cs != "" {
 			cands = append(cands, cand{s.users[key].AgencyID, key, cs, nil})
 		}
 	}
-	if len(cands) == 0 {
+	if len(cands)+len(custom) == 0 {
 		return v
+	}
+	for _, list := range [][]cand{custom, cands} {
+		for _, c := range list {
+			if v.handset[c.account] {
+				v.handsetOwn[c.account] = append(v.handsetOwn[c.account], c.cs)
+			}
+		}
 	}
 
 	// What a callsign may not be: logins (look-alike skeletons) by agency,
@@ -373,7 +399,7 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		return p
 	}
 	byName := map[string][]string{} // agency + "\x00" + callsign -> account keys
-	for _, c := range cands {
+	counts := func(c cand) {
 		k := c.agency + "\x00" + c.cs
 		byName[k] = append(byName[k], c.account)
 	}
@@ -385,15 +411,7 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		}
 		return false
 	}
-	for _, c := range cands {
-		if v.byAccount[c.account] != "" {
-			continue // it has a better one
-		}
-		if c.why == nil && strings.EqualFold(c.cs, s.users[c.account].Username) {
-			v.byAccount[c.account] = c.cs // its login name: its own already
-			v.owner[c.agency+"\x00"+c.cs] = c.account
-			continue
-		}
+	refused := func(c cand) string {
 		why := ""
 		skel := strings.TrimRight(callsignSkeleton(c.cs), ". ")
 		agencies := partnersOf(c.agency)
@@ -417,15 +435,65 @@ func (s *Server) buildPhoneCSLocked(abbrs map[string]string) *phoneCSView {
 		if why == "" && (reservedName(c.cs) || dirSyncActorName(c.cs) || s.newCallsignProblemLocked(c.cs) != "") {
 			why = phoneCSWhyReserved
 		}
-		if why != "" {
+		return why
+	}
+	// take: c is its account's callsign, unless it is refused; own: an
+	// account's own login name is its own already.
+	take := func(c cand, own bool) {
+		if own && strings.EqualFold(c.cs, s.users[c.account].Username) {
+			v.byAccount[c.account] = c.cs
+			v.owner[c.agency+"\x00"+c.cs] = c.account
+			return
+		}
+		if why := refused(c); why != "" {
 			if c.why != nil {
 				c.why[c.account] = why
 			}
-			continue
+			return
 		}
 		v.byAccount[c.account] = c.cs
 		v.owner[c.agency+"\x00"+c.cs] = c.account
-		v.entries = append(v.entries, phoneCSEntry{agency: c.agency, account: c.account, callsign: c.cs, skel: skel})
+		v.entries = append(v.entries, phoneCSEntry{agency: c.agency, account: c.account, callsign: c.cs,
+			skel: strings.TrimRight(callsignSkeleton(c.cs), ". ")})
+	}
+	// The custom callsigns first, against each other and the automatic ones
+	// of the accounts without one.
+	for _, c := range custom {
+		counts(c)
+	}
+	for _, c := range cands {
+		if s.users[c.account].CustomCallsign == "" {
+			counts(c)
+		}
+	}
+	for _, c := range custom {
+		take(c, true)
+	}
+	customOK := map[string]bool{}
+	for _, c := range custom {
+		customOK[c.account] = v.byAccount[c.account] != ""
+	}
+	for _, c := range cands {
+		if s.users[c.account].CustomCallsign != "" && !customOK[c.account] {
+			counts(c)
+		}
+	}
+	for _, c := range cands {
+		switch {
+		case customOK[c.account]: // only what it would be
+			if v.auto[c.account] != "" {
+				continue
+			}
+			if c.why == nil && strings.EqualFold(c.cs, s.users[c.account].Username) {
+				v.auto[c.account] = c.cs
+			} else if why := refused(c); why == "" {
+				v.auto[c.account] = c.cs
+			} else if c.why != nil {
+				c.why[c.account] = why
+			}
+		case v.byAccount[c.account] == "": // else it has a better one
+			take(c, c.why == nil)
+		}
 	}
 	return v
 }
@@ -436,6 +504,18 @@ func (v *phoneCSView) of(account string) string {
 		return ""
 	}
 	return v.byAccount[account]
+}
+
+// automatic: what account, which has a custom callsign, is offered without
+// it, or "".
+func (v *phoneCSView) automatic(account string) string {
+	if v == nil {
+		return ""
+	}
+	if a := v.auto[account]; a != "" || v.customWhy[account] == "" {
+		return a
+	}
+	return v.byAccount[account] // the custom one can't be used
 }
 
 // ownerOf: the account whose assigned callsign name is in agency (any
@@ -513,14 +593,22 @@ func (s *Server) phoneCallsignFieldLocked(u *UserAccount, msg string) string {
 
 // phoneCallsignSummaryLocked adds to a Users page entry the callsign the
 // server offers the account's phones, or why it has none, while the
-// setting is on and the directory manages the account, or a person is
-// assigned to it as a handset. Caller holds s.mu.
+// setting is on and the directory manages the account, a person is assigned
+// to it as a handset, or it has a custom callsign; and that one, with what it
+// would be without it. Caller holds s.mu.
 func (s *Server) phoneCallsignSummaryLocked(m map[string]interface{}, u *UserAccount) {
 	v := s.phoneCSLocked()
 	if v == nil || u == nil {
 		return
 	}
 	key := userKey(u.AgencyID, u.Username)
+	if u.CustomCallsign != "" {
+		m["custom_callsign"] = u.CustomCallsign
+		m["callsign_automatic"] = v.automatic(key)
+		if why := v.customWhy[key]; why != "" {
+			m["custom_callsign_why"] = handsetWhyText(u.CustomCallsign, why)
+		}
+	}
 	if !v.handset[key] && !(s.phoneCallsignsOnLocked() && dirManaged(u)) {
 		return
 	}

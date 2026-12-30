@@ -399,6 +399,12 @@ func ParsePacket(data []byte) (byte, interface{}, error) {
 	case PacketTypeChannelMembersRequest:
 		pkt, err := ParseChannelMembersRequest(payload) // channel_members.go
 		return packetType, pkt, err
+	case PacketTypeGroupMembersRequest:
+		pkt, err := ParseGroupMembersRequest(payload) // group_members.go
+		return packetType, pkt, err
+	case PacketTypeHandsetVideoReply:
+		pkt, err := ParseHandsetVideoReply(payload) // handset_video_wire.go
+		return packetType, pkt, err
 	default:
 		return packetType, nil, errors.New("unknown packet type")
 	}

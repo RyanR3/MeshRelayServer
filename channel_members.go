@@ -26,8 +26,9 @@ package main
 //     put a number on its always-listen list, or having tuned to it, is not
 //     enough. Every refusal is the same answer, whether the channel exists or
 //     not.
-//   - An ad-hoc group is answered to its members and names its members, on
-//     the exact membership the relay uses (adhoc_access.go).
+//   - An ad-hoc group is answered to its members and names those of its
+//     members that hear it (tuned, or always listening), on the exact
+//     membership the relay uses (adhoc_access.go).
 
 import (
 	"encoding/binary"
@@ -303,30 +304,9 @@ func (s *Server) channelMembersLocked(r *Client, ch int, now time.Time) channelM
 		return channelMembers{}
 	}
 	self := userKey(r.AgencyID, r.Username)
-	heard := au.people
-	var extraGw []*LMRBridge
-	if group != "" {
-		// A private group: its members, wherever they are tuned, and nobody
-		// else on the number (relayAudioOn's group passes).
-		members := s.groupMgr.membersSnapshot(group)
-		heard = map[string]struct{}{}
-		for _, k := range s.groupMgr.memberKeysOf(group) {
-			mc := s.clients[k]
-			if mc == nil || mc.Addr == nil || members == nil || !members.allows(mc) {
-				continue
-			}
-			if b := p.gateway(mc); b != nil {
-				if !s.gatewayPaused(mc) {
-					extraGw = append(extraGw, b)
-				}
-			} else if p.person(mc) {
-				heard[k] = struct{}{}
-			}
-		}
-	}
-	m := channelMembers{flags: p.flags(r, ch, au, extraGw, self)}
+	m := channelMembers{flags: p.flags(r, ch, au, self)}
 	var own, partners [2][]string // 0 tuned, 1 listening
-	for k := range heard {
+	for k := range au.people {
 		c := s.clients[k]
 		if k == self || c == nil {
 			continue

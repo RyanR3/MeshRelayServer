@@ -90,11 +90,10 @@ type Config struct {
 	// MCX Step 5: SIP gateway to an external MCX platform (FirstNet PTT, carrier
 	// MCPTT). Disabled by default — zero impact until an interop requirement exists.
 	SipGateway *SipGatewayConfig `json:"sip_gateway,omitempty"`
-	// AdhocGroupAudioTag sends ad-hoc group audio channel-tagged (0x14) to
-	// members who are on another channel, so it plays as the group's
-	// channel. Off by default: current phone apps drop tagged audio for a
-	// channel they are not listening to, so with it off members get the
-	// frame untagged, as before.
+	// AdhocGroupAudioTag is RETIRED: accepted so existing config files and
+	// API clients keep working, and without effect. Ad-hoc group audio now
+	// goes only to members on the group's channel (as is) or always
+	// listening to it (always tagged), like any channel (relayAudioOn).
 	AdhocGroupAudioTag bool `json:"adhoc_group_audio_tag,omitempty"`
 	// ExtendedChannels lets the server hand out channel numbers from the
 	// extension blocks (channel_ranges.go: shared 10000-14999, LMR
@@ -191,6 +190,16 @@ type Config struct {
 	// 2-second pause is enforced (0 = default 120).
 	RadioAirtimePerPhoneS int `json:"radio_airtime_per_phone_s,omitempty"`
 	RadioMaxContinuousS   int `json:"radio_max_continuous_s,omitempty"`
+	// Handset videos (handset_video.go, docs/HANDSET_VIDEO.md).
+	// HandsetVideoDir: where uploads wait for their download; default
+	// handset_video, created 0700. File and spool caps in MB (0 = the
+	// defaults, 2048 and 8192). HandsetUploadURL: the dashboard's address as
+	// the handsets reach it ("https://host[:port]"); unset = the address the
+	// admin's browser uses.
+	HandsetVideoDir        string `json:"handset_video_dir,omitempty"`
+	HandsetVideoFileMaxMB  int    `json:"handset_video_file_max_mb,omitempty"`
+	HandsetVideoSpoolMaxMB int    `json:"handset_video_spool_max_mb,omitempty"`
+	HandsetUploadURL       string `json:"handset_upload_url,omitempty"`
 	// DirectorySync: read-only sync of users and agencies from Authentik as
 	// TAK Portal manages them (directory_sync.go, docs/DIRECTORY_SYNC.md).
 	// Off unless "enabled". The API token is never stored here.

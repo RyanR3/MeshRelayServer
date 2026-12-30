@@ -6,17 +6,22 @@ package main
 // A person assigned to a handset (docs/HANDSETS.md, "Assigning a person").
 //
 // A handset signs in with a login of its own (SD7U1). An admin may assign
-// one of the agency's accounts to it on the Handsets page; the handset is
+// one of the server's accounts to it on the Handsets page, of any agency (the
+// handsets may belong to one agency and the people to others); the handset is
 // then shown as SD7U1-SMITH. This is a second source of the callsign the
 // server offers at sign-in (phone_callsign.go), before the directory's
 // ABBR-NAME one: the same collision rules, the same reservation (the account
 // may JOIN with it or with its login, nobody else with it or a look-alike)
 // and the same "|callsign=" field.
 //
+// The assignment is a label. It makes the callsign, in the handset's own
+// agency, and nothing else: neither the handset nor the person gets any
+// access in the other's agency.
+//
 // Stored on the handset's account: HandsetUser, the login name of the
-// person, always of the same agency. A rename of either account keeps it; a
-// move of either to another agency, or a delete of the person, clears it. A
-// disabled person stays assigned (the handset has a login of its own, and
+// person, and HandsetUserAgency, their agency when it is not the handset's.
+// It follows a rename and a move of either account; a delete of the person
+// clears it. A disabled person stays assigned (the handset has a login of its own, and
 // directory outages must not rename handsets).
 //
 // The name: the handset's login in capitals (A-Z, 0-9 and '-' kept), '-',
@@ -26,7 +31,8 @@ package main
 //
 // Clearing: an app keeps the callsign it was given when a sign-in offers
 // none. HandsetUserPast marks a handset that had a person: it is offered its
-// own login name until it reports under the callsign it is offered.
+// own login name until it reports under the callsign it is offered. What is
+// known of a handset by its callsign follows it: handset_rename.go.
 //
 // Delivery: a sign-in is the only thing that sets an app's callsign, so a
 // handset that is signed in with another offer than today's is asked to sign
@@ -167,7 +173,7 @@ func handsetLoginCallsign(login string) string {
 }
 
 // deriveHandsetCallsign: the callsign of handset login with the person
-// assigned to it (its display name and login name); abbr: the agency's
+// assigned to it (its display name and login name); abbr: the person's agency's
 // abbreviation in the directory (upperAlnum), taken off the login name like
 // in an ABBR-NAME callsign. "" and why when there is none.
 func deriveHandsetCallsign(login, name, person, abbr string) (string, string) {
@@ -201,90 +207,125 @@ func (s *Server) handsetPersonLocked(u *UserAccount) *UserAccount {
 	if u == nil || u.HandsetUser == "" {
 		return nil
 	}
-	return s.users[userKey(u.AgencyID, u.HandsetUser)]
+	return s.users[handsetUserKey(u)]
+}
+
+// handsetUserKey: the key of the account assigned to handset account u.
+func handsetUserKey(u *UserAccount) string {
+	if u.HandsetUserAgency != "" {
+		return userKey(u.HandsetUserAgency, u.HandsetUser)
+	}
+	return userKey(u.AgencyID, u.HandsetUser)
 }
 
 // handsetCallsignLocked: deriveHandsetCallsign for handset account u (which
-// has a person assigned). Caller holds s.mu.
-func (s *Server) handsetCallsignLocked(u *UserAccount, abbr string) (string, string) {
+// has a person assigned); abbrs: the directory's abbreviations by agency.
+// Caller holds s.mu.
+func (s *Server) handsetCallsignLocked(u *UserAccount, abbrs map[string]string) (string, string) {
 	p := s.handsetPersonLocked(u)
 	if p == nil {
 		return "", handsetWhyGone
 	}
-	return deriveHandsetCallsign(u.Username, p.Name, p.Username, abbr)
+	return deriveHandsetCallsign(u.Username, p.Name, p.Username, upperAlnum(abbrs[p.AgencyID]))
 }
 
 // --- keeping the link right -----------------------------------------------------
 
-// setHandsetUser assigns person to handset account u ("" clears). A handset
-// that had one is marked, so it goes back to its login name.
-func setHandsetUser(u *UserAccount, person string) {
+// setHandsetUser assigns person, of agency, to handset account u ("" clears).
+// A handset that had one is marked, so it goes back to its login name.
+func setHandsetUser(u *UserAccount, agency, person string) {
 	u.HandsetUserPast = person == "" && (u.HandsetUser != "" || u.HandsetUserPast)
-	u.HandsetUser = person
+	u.HandsetUser, u.HandsetUserAgency = person, ""
+	if person != "" && agency != u.AgencyID {
+		u.HandsetUserAgency = agency
+	}
+}
+
+// handsetPersonLabelLocked: the person assigned to u for the activity log:
+// the login name, and the agency when it is not the handset's. Caller holds
+// s.mu.
+func (s *Server) handsetPersonLabelLocked(u *UserAccount) string {
+	if a := u.HandsetUserAgency; a != "" && u.HandsetUser != "" {
+		return u.HandsetUser + " (" + s.agencyNameLocked(a) + ")"
+	}
+	return u.HandsetUser
 }
 
 // dropHandsetPersonLocked clears every assignment of person (agency's) and
-// says why in the activity log. The caller saves the users. Caller holds
-// s.mu for writing.
-func (s *Server) dropHandsetPersonLocked(agency, person, why string) {
+// says why in the activity log of the handset's agency; by: who did it, left
+// out for a handset of another agency. The caller saves the users. Caller
+// holds s.mu for writing.
+func (s *Server) dropHandsetPersonLocked(agency, person, why, by string) {
+	key := userKey(agency, person)
 	for _, u := range s.users {
-		if u != nil && u.AgencyID == agency && u.HandsetUser == person {
-			s.dropHandsetUserLocked(u, agency, why)
+		if u == nil || u.HandsetUser == "" || handsetUserKey(u) != key {
+			continue
 		}
+		if u.AgencyID != agency {
+			by = ""
+		}
+		s.activityLog.Add("handset_unassigned", u.Username, fmt.Sprintf("%s is no longer assigned to this handset: %s%s", s.handsetPersonLabelLocked(u), why, by), u.AgencyID)
+		setHandsetUser(u, "", "")
 	}
-}
-
-// dropHandsetUserLocked clears u's assignment, logged in agency. As
-// dropHandsetPersonLocked.
-func (s *Server) dropHandsetUserLocked(u *UserAccount, agency, why string) {
-	if u.HandsetUser == "" {
-		return
-	}
-	s.activityLog.Add("handset_unassigned", u.Username, fmt.Sprintf("%s is no longer assigned to this handset: %s", u.HandsetUser, why), agency)
-	setHandsetUser(u, "")
 }
 
 // renameHandsetLinksLocked: account u was renamed from oldName in oldAgency
-// (its record has the new name and agency). Assignments of it follow a
-// rename; a move to another agency ends its own and those of it. The caller
-// saves the users. Caller holds s.mu for writing.
+// or moved (its record has the new name and agency). Assignments follow: its
+// own, and those of it. The caller saves the users. Caller holds s.mu for
+// writing.
 func (s *Server) renameHandsetLinksLocked(u *UserAccount, oldAgency, oldName string) {
-	if u.AgencyID != oldAgency {
-		s.dropHandsetUserLocked(u, oldAgency, "the handset's account was moved to another agency")
-		s.dropHandsetPersonLocked(oldAgency, oldName, "the account was moved to another agency")
-		return
+	if u.HandsetUser != "" && u.HandsetUserAgency == "" {
+		u.HandsetUserAgency = oldAgency
 	}
+	key := userKey(oldAgency, oldName)
 	for _, h := range s.users {
-		if h != nil && h.AgencyID == oldAgency && h.HandsetUser == oldName {
-			h.HandsetUser = u.Username
+		if h == nil || h.HandsetUser == "" {
+			continue
+		}
+		if handsetUserKey(h) == key {
+			h.HandsetUser, h.HandsetUserAgency = u.Username, u.AgencyID
+		}
+		if h.HandsetUserAgency == h.AgencyID {
+			h.HandsetUserAgency = ""
 		}
 	}
 }
+
+// importedUnassigned is an assignment an import had to clear.
+type importedUnassigned struct{ agency, login, person string }
 
 // importHandsetLinks makes the assignments in users (an import's result)
 // right: one follows its person replaced under another letter case, and one
-// whose person did not come is cleared. Accounts are copied before a change.
-func importHandsetLinks(users map[string]*UserAccount) {
-	byFold := map[string]string{}
+// whose person is not there is cleared. Accounts are copied before a change.
+// Returns the cleared ones, for the activity log.
+func importHandsetLinks(users map[string]*UserAccount) []importedUnassigned {
+	var gone []importedUnassigned
+	byFold := map[string]*UserAccount{}
 	for k, u := range users {
-		byFold[strings.ToLower(k)] = u.Username
+		byFold[strings.ToLower(k)] = u
 	}
 	for k, u := range users {
-		if u.HandsetUser == "" || users[userKey(u.AgencyID, u.HandsetUser)] != nil {
+		if u.HandsetUser == "" || users[handsetUserKey(u)] != nil {
 			continue
 		}
 		cp := *u
-		if now := byFold[strings.ToLower(userKey(u.AgencyID, u.HandsetUser))]; now != "" {
-			cp.HandsetUser = now
+		if now := byFold[strings.ToLower(handsetUserKey(u))]; now != nil {
+			setHandsetUser(&cp, now.AgencyID, now.Username)
 		} else {
-			setHandsetUser(&cp, "")
+			person := u.HandsetUser
+			if u.HandsetUserAgency != "" {
+				person += " (" + u.HandsetUserAgency + ")"
+			}
+			gone = append(gone, importedUnassigned{u.AgencyID, u.Username, person})
+			setHandsetUser(&cp, "", "")
 		}
 		users[k] = &cp
 	}
+	return gone
 }
 
 // handsetReportedAsLocked: a handset signed in to account u reported under
-// callsign. Once a handset that had a person is back on the callsign it is
+// callsign, or a phone that is no handset JOINed under it. Once a handset that had a person is back on the callsign it is
 // offered, the mark is gone. Caller holds s.mu for writing.
 func (s *Server) handsetReportedAsLocked(u *UserAccount, callsign string) {
 	if u == nil || !u.HandsetUserPast || u.HandsetUser != "" ||
@@ -360,6 +401,8 @@ func (s *Server) handsetCallsignTick(now time.Time) {
 		addr          *net.UDPAddr
 		login, agency string
 		callsign      string
+		text          string
+		sid           uint64
 	}
 	var send []notice
 	keep := map[string]*handsetTold{}
@@ -377,14 +420,14 @@ func (s *Server) handsetCallsignTick(now time.Time) {
 		}
 	}
 	s.eachClientOfLocked(agencies, func(c *Client) {
-		if !c.HandsetReported || c.Addr == nil || !v.handset[c.Account] {
+		if c.Addr == nil || !v.handset[c.Account] || !s.handsetHereLocked(c) && !s.customCallsignLocked(c.Account) {
 			return
 		}
 		addr := c.Addr.String()
 		offer := v.of(c.Account)
 		sess, ok := s.authSessions[addr]
 		if !ok || keep[addr] != nil || s.authAccounts[addr] != c.Account ||
-			offer == "" || offer == c.Username || offer == sess.offered {
+			offer == "" || offer == c.Username || offer == sess.offered || !c.HandsetReported && !signsInAgain(sess.client) {
 			return
 		}
 		e := t.told[addr]
@@ -407,13 +450,27 @@ func (s *Server) handsetCallsignTick(now time.Time) {
 			return
 		}
 		e.n, e.at, e.since = e.n+1, now, now
-		send = append(send, notice{c.Addr, c.Account, c.AgencyID, offer})
+		text := handsetSignInAgain
+		if !c.HandsetReported && !s.handsets.has(c.AgencyID, strings.TrimPrefix(c.Account, c.AgencyID+":"), now) {
+			text = phoneSignInAgain
+		}
+		send = append(send, notice{c.Addr, c.Account, c.AgencyID, offer, text, sess.sid})
 	})
 	s.mu.RUnlock()
 	t.told = keep
+	if len(send) > 0 {
+		s.mu.Lock()
+		for _, n := range send {
+			if sess, ok := s.authSessions[n.addr.String()]; ok && sess.sid == n.sid {
+				sess.told = true
+				s.authSessions[n.addr.String()] = sess
+			}
+		}
+		s.mu.Unlock()
+	}
 	for _, n := range send {
-		log.Printf("Handset %q [%s] at %s asked to sign in again: its callsign is now %q", strings.TrimPrefix(n.login, n.agency+":"), n.agency, n.addr, n.callsign)
-		s.sendPacket(SerializeAuthResponse(&AuthResponsePacket{Success: false, Revoked: true, Message: handsetSignInAgain}), n.addr)
+		log.Printf("Phone %q [%s] at %s asked to sign in again: its callsign is now %q", strings.TrimPrefix(n.login, n.agency+":"), n.agency, n.addr, n.callsign)
+		s.sendPacket(SerializeAuthResponse(&AuthResponsePacket{Success: false, Revoked: true, Message: n.text}), n.addr)
 	}
 }
 
@@ -436,29 +493,43 @@ func (s *Server) channelTalkingLocked(c *Client, now time.Time) bool {
 
 // --- dashboard API --------------------------------------------------------------
 //
-// POST /api/my-agency/handsets/assign  {agency_id (super admin), login, user, preview}
-//      user: the login name of the person, "" clears. preview: true answers
-//      what it would be and changes nothing.
-//      -> {agency_id, login, user, name, callsign, why}
+// GET  /api/my-agency/handsets/people  [{agency_id, agency, username, name}]
+//      Who may be picked: the people of every agency on the server. An agency
+//      admin sees people of other agencies nowhere else, so an entry holds
+//      only what the picker needs (docs/HANDSETS.md, "What agency admins see").
+// POST /api/my-agency/handsets/assign  {agency_id (super admin), login, user, user_agency, preview}
+//      user: the login name of the person, "" clears; user_agency: their
+//      agency, "" = the handset's. preview: true answers what it would be and
+//      changes nothing.
+//      -> {agency_id, login, user, user_agency, name, callsign, why}
 
 type handsetAssignJSON struct {
 	AgencyID string `json:"agency_id"`
 	Login    string `json:"login"`
 	User     string `json:"user"`
-	Name     string `json:"name"`
+	// UserAgency: the person's agency when it is not the handset's.
+	UserAgency string `json:"user_agency,omitempty"`
+	Name       string `json:"name"`
 	// Callsign: what the handset is shown as; Why: why the person's name is
 	// not in it ("" when it is, or nobody is assigned).
 	Callsign string `json:"callsign"`
 	Why      string `json:"why"`
+	// Custom: the custom callsign in effect (it is Callsign then), and what
+	// the name is without it (custom_callsign.go).
+	Custom    string `json:"custom,omitempty"`
+	Automatic string `json:"automatic,omitempty"`
 }
 
 // handsetAssignmentLocked: what the page shows for handset account u.
 // Caller holds s.mu.
 func (s *Server) handsetAssignmentLocked(u *UserAccount, v *phoneCSView) handsetAssignJSON {
 	key := userKey(u.AgencyID, u.Username)
-	out := handsetAssignJSON{AgencyID: u.AgencyID, Login: u.Username, User: u.HandsetUser, Callsign: v.of(key)}
+	out := handsetAssignJSON{AgencyID: u.AgencyID, Login: u.Username, User: u.HandsetUser, UserAgency: u.HandsetUserAgency, Callsign: v.of(key)}
 	if p := s.handsetPersonLocked(u); p != nil {
 		out.Name = p.Name
+	}
+	if u.CustomCallsign != "" && v != nil && v.customWhy[key] == "" {
+		out.Custom, out.Automatic = u.CustomCallsign, v.automatic(key)
 	}
 	switch {
 	case v == nil:
@@ -470,6 +541,45 @@ func (s *Server) handsetAssignmentLocked(u *UserAccount, v *phoneCSView) handset
 	return out
 }
 
+// handsetPickableLocked: account p (key) may be assigned to a handset: a
+// person, not a guest, a guest event's login or a radio gateway. gateways:
+// gatewayKeysLocked. Caller holds s.mu.
+func (s *Server) handsetPickableLocked(key string, p *UserAccount, gateways map[string]bool) bool {
+	return p != nil && p.GuestExpiresAt == nil && p.InvitedBy == "" && !gateways[key] &&
+		!strings.HasPrefix(p.AgencyID, "event-")
+}
+
+type handsetPickJSON struct {
+	AgencyID string `json:"agency_id"`
+	Agency   string `json:"agency"`
+	Username string `json:"username"`
+	Name     string `json:"name"`
+}
+
+func (s *Server) handleHandsetPeople(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, isSuper := s.callerAgency(r)
+	now := time.Now()
+	s.mu.RLock()
+	gateways := s.gatewayKeysLocked()
+	out := []handsetPickJSON{}
+	for key, p := range s.users {
+		if !s.handsetPickableLocked(key, p, gateways) || p.HandsetUser != "" || s.handsets.has(p.AgencyID, p.Username, now) ||
+			!isSuper && s.isSuperAdminAccountLocked(p) {
+			continue // the handsets themselves are not people
+		}
+		out = append(out, handsetPickJSON{p.AgencyID, s.agencyNameLocked(p.AgencyID), p.Username, p.Name})
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AgencyID != out[j].AgencyID {
+			return out[i].AgencyID < out[j].AgencyID
+		}
+		return out[i].Username < out[j].Username
+	})
+	json.NewEncoder(w).Encode(out)
+}
+
 func (s *Server) handleAssignHandset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	agencyID, isSuper := s.callerAgency(r)
@@ -478,10 +588,11 @@ func (s *Server) handleAssignHandset(w http.ResponseWriter, r *http.Request) {
 		by = sess.Username
 	}
 	var req struct {
-		AgencyID string `json:"agency_id"` // super admin only
-		Login    string `json:"login"`
-		User     string `json:"user"`
-		Preview  bool   `json:"preview"`
+		AgencyID   string `json:"agency_id"` // super admin only: the handset's
+		Login      string `json:"login"`
+		User       string `json:"user"`
+		UserAgency string `json:"user_agency"` // "" = the handset's
+		Preview    bool   `json:"preview"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
@@ -505,22 +616,29 @@ func (s *Server) handleAssignHandset(w http.ResponseWriter, r *http.Request) {
 	}
 	var p *UserAccount
 	if req.User != "" {
-		p = s.users[userKey(agencyID, req.User)]
-		// A super admin's account is not shown to agency admins (GetUsers).
-		if p == nil || p.AgencyID != agencyID || !isSuper && p.Username != u.HandsetUser && s.isSuperAdminAccountLocked(p) {
+		if req.UserAgency == "" {
+			req.UserAgency = agencyID
+		}
+		key := userKey(req.UserAgency, req.User)
+		p = s.users[key]
+		pickable := s.handsetPickableLocked(key, p, s.gatewayKeysLocked())
+		// Not said to an agency admin: that there is a super admin's account
+		// (GetUsers) or, in another agency, a login that is no person's.
+		if p == nil || p.AgencyID != req.UserAgency ||
+			!isSuper && (p != s.handsetPersonLocked(u) && s.isSuperAdminAccountLocked(p) || !pickable && p.AgencyID != agencyID) {
 			writeJSONError(w, http.StatusNotFound, "user not found")
 			return
 		}
-		if p == u || p.GuestExpiresAt != nil || p.InvitedBy != "" || s.gatewayKeysLocked()[userKey(agencyID, p.Username)] {
+		if p == u || !pickable {
 			writeJSONError(w, http.StatusBadRequest, "pick a person: not the handset itself, a guest or a radio gateway")
 			return
 		}
 	}
 
 	// Try it: the callsigns worked out with the assignment in place.
-	oldUser, oldPast := u.HandsetUser, u.HandsetUserPast
-	setHandsetUser(u, req.User)
-	undo := func() { u.HandsetUser, u.HandsetUserPast = oldUser, oldPast }
+	oldUser, oldAgency, oldPast, oldLabel := u.HandsetUser, u.HandsetUserAgency, u.HandsetUserPast, s.handsetPersonLabelLocked(u)
+	setHandsetUser(u, req.UserAgency, req.User)
+	undo := func() { u.HandsetUser, u.HandsetUserAgency, u.HandsetUserPast = oldUser, oldAgency, oldPast }
 	s.phoneCallsignsChanged()
 	v := s.phoneCSLocked()
 	out := s.handsetAssignmentLocked(u, v)
@@ -548,7 +666,7 @@ func (s *Server) handleAssignHandset(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "not assigned: "+out.Why)
 		return
 	}
-	if oldUser != req.User {
+	if oldUser != u.HandsetUser || oldAgency != u.HandsetUserAgency {
 		if err := s.saveUsers(); err != nil {
 			undo()
 			s.phoneCallsignsChanged()
@@ -556,11 +674,11 @@ func (s *Server) handleAssignHandset(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if p != nil {
-			s.activityLog.Add("handset_assigned", u.Username, fmt.Sprintf("%s assigned to this handset by %s, shown as %s", p.Username, by, out.Callsign), agencyID)
+			s.activityLog.Add("handset_assigned", u.Username, fmt.Sprintf("%s assigned to this handset by %s, shown as %s", s.handsetPersonLabelLocked(u), by, out.Callsign), agencyID)
 		} else {
-			s.activityLog.Add("handset_unassigned", u.Username, fmt.Sprintf("%s is no longer assigned to this handset: cleared by %s", oldUser, by), agencyID)
+			s.activityLog.Add("handset_unassigned", u.Username, fmt.Sprintf("%s is no longer assigned to this handset: cleared by %s", oldLabel, by), agencyID)
 		}
-		log.Printf("Handset %q [%s]: assigned to %q (was %q) by %q, callsign %q", u.Username, agencyID, req.User, oldUser, by, out.Callsign)
+		log.Printf("Handset %q [%s]: assigned to %q (was %q) by %q, callsign %q", u.Username, agencyID, s.handsetPersonLabelLocked(u), oldLabel, by, out.Callsign)
 	}
 	json.NewEncoder(w).Encode(out)
 }
@@ -573,11 +691,16 @@ func (s *Server) addAssignmentsLocked(agency string, list []handsetJSON) []hands
 	set := func(h *handsetJSON, u *UserAccount) {
 		a := s.handsetAssignmentLocked(u, v)
 		h.CallsignOffered = a.Callsign
+		if u.CustomCallsign != "" {
+			h.Custom, h.Automatic = u.CustomCallsign, v.automatic(userKey(agency, u.Username))
+			h.CustomWhy = handsetWhyText(u.CustomCallsign, v.customWhy[userKey(agency, u.Username)])
+		}
+		if !h.Online && a.Callsign != "" && (u.HandsetUser != "" || u.HandsetUserPast || u.CustomCallsign != "") {
+			h.Callsign = a.Callsign // what it gets at its next sign-in
+		}
 		h.AssignedWhy = a.Why
 		if u.HandsetUser != "" {
-			h.Assigned = &handsetPersonJSON{Username: a.User, Name: a.Name}
-			p := s.handsetPersonLocked(u)
-			h.Assigned.Disabled = p != nil && p.Disabled != nil
+			h.Assigned = s.handsetPersonJSONLocked(u)
 		}
 	}
 	listed := map[string]bool{}
@@ -604,15 +727,31 @@ func (s *Server) addAssignmentsLocked(agency string, list []handsetJSON) []hands
 type handsetPersonJSON struct {
 	Username string `json:"username"`
 	Name     string `json:"name"`
+	// Their agency, only when it is not the handset's.
+	AgencyID string `json:"agency_id,omitempty"`
+	Agency   string `json:"agency,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
+}
+
+// handsetPersonJSONLocked: the person assigned to handset account u (which
+// has one). Caller holds s.mu.
+func (s *Server) handsetPersonJSONLocked(u *UserAccount) *handsetPersonJSON {
+	out := &handsetPersonJSON{Username: u.HandsetUser, AgencyID: u.HandsetUserAgency}
+	if out.AgencyID != "" {
+		out.Agency = s.agencyNameLocked(out.AgencyID)
+	}
+	if p := s.handsetPersonLocked(u); p != nil {
+		out.Name, out.Disabled = p.Name, p.Disabled != nil
+	}
+	return out
 }
 
 // assignedPersonLocked: the person assigned to the handset account c is
 // signed in to, nil for anybody else. Caller holds s.mu.
 func (s *Server) assignedPersonLocked(c *Client) *handsetPersonJSON {
-	p := s.handsetPersonLocked(s.accountFor(c))
-	if p == nil {
+	u := s.accountFor(c)
+	if s.handsetPersonLocked(u) == nil {
 		return nil
 	}
-	return &handsetPersonJSON{Username: p.Username, Name: p.Name, Disabled: p.Disabled != nil}
+	return s.handsetPersonJSONLocked(u)
 }

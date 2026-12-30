@@ -459,8 +459,8 @@ func TestCountsMatchRelay(t *testing.T) {
 	}
 }
 
-// An ad-hoc group across a mutual-aid link: its members hear it wherever
-// they are tuned, so they count.
+// An ad-hoc group across a mutual-aid link: the members on it or always
+// listening to it count, others and non-members do not.
 func TestCountsAdhocGroup(t *testing.T) {
 	s, sink := ccServer(t)
 	s.mutualAidLinks["l1"] = &MutualAidLink{ID: "l1", Agencies: []string{"a1", "a2"}, Channel: 50, ChannelName: "MA", Active: true}
@@ -475,6 +475,10 @@ func TestCountsAdhocGroup(t *testing.T) {
 	if containsInt(ccList(s, "a2", "o"), 60) {
 		t.Fatal("a non-member is given the group")
 	}
+	ccWant(t, "member on another channel", ccValue(s, "a1", "r", 60), 0, 0)
+	s.handleMonitorChannels(&MonitorChannelsPacket{Channels: []int{60}}, m)
+	s.handleMonitorChannels(&MonitorChannelsPacket{Channels: []int{60}}, o)
+	ccWant(t, "non-member", ccValue(s, "a2", "o", 60), 0, 0)
 	v := ccValue(s, "a1", "r", 60)
 	join(s, r, "r", 60)
 	sink.reset()

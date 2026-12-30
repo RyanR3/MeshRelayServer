@@ -30,6 +30,9 @@ tak_connections.json
 # Radio traffic recordings
 recordings/
 
+# Body cam recordings waiting for their download (handset_video.go)
+handset_video/
+
 # Other runtime state
 guest_events.json
 

@@ -70,6 +70,9 @@ type Client struct {
 	// (channel_members.go). Guarded by s.mu.
 	membersAt  time.Time
 	membersReq *ChannelMembersRequest
+	// groupReq: this phone's requests about its groups' members
+	// (group_members.go). Guarded by s.mu.
+	groupReq groupReqState
 	// lastPing: when the server last sent this low-power client a keepalive.
 	lastPing time.Time
 	// lastHBRelay: when one of this unit's heartbeats was last copied to
@@ -314,11 +317,20 @@ type UserAccount struct {
 	ExternalID     string `json:"external_id,omitempty"`
 	ExternalSource string `json:"external_source,omitempty"`
 	// HandsetUser: this is a handset's login and the account of this name in
-	// the same agency is the person who has it, chosen on the Handsets page;
+	// HandsetUserAgency ("" = the handset's own agency) is the person who has
+	// it, chosen on the Handsets page: a label, it gives no access anywhere;
 	// HandsetUserPast: it had one, and has not been seen back on its login
 	// name yet (handset_assign.go).
-	HandsetUser     string `json:"handset_user,omitempty"`
-	HandsetUserPast bool   `json:"handset_user_past,omitempty"`
+	HandsetUser       string `json:"handset_user,omitempty"`
+	HandsetUserAgency string `json:"handset_user_agency,omitempty"`
+	HandsetUserPast   bool   `json:"handset_user_past,omitempty"`
+	// HandsetNames: the callsigns assignments gave this handset and it was
+	// on the network with, newest last (handset_rename.go).
+	HandsetNames []string `json:"handset_names,omitempty"`
+	// CustomCallsign: the callsign an admin chose for this account's phones,
+	// before every automatic one (custom_callsign.go). The two fields above
+	// serve it too: the names it gave, and that it was cleared.
+	CustomCallsign string `json:"custom_callsign,omitempty"`
 	// DirectoryManaged: the directory sync owns this account (it created it,
 	// or a super admin handed it over), under its external ID of source
 	// "authentik" (directory_sync.go). Set and cleared in the same save as
@@ -672,6 +684,8 @@ type Server struct {
 	counts countsState   // listener counts for phones that asked (channel_counts.go)
 	// handsets: the last report of each handset, memory only (handsets.go).
 	handsets handsetStore
+	// hv: video access to handsets, memory only (handset_video.go).
+	hv hvStore
 
 	// When each last-channel entry was used and by whom (memory only), and
 	// new callsign records per account (last_channels.go).
@@ -1172,6 +1186,7 @@ func NewServer(config *Config, configFile string) *Server {
 				s.imagesTick()
 				s.countsTick(time.Now())
 				s.handsetCallsignTick(time.Now())
+				s.hvTick(time.Now())
 				s.preauthLog.flush()
 				if line := s.hsGate.report(time.Now()); line != "" {
 					log.Print(line)
@@ -1330,6 +1345,7 @@ func (s *Server) StartPTT() error {
 	s.conn = conn
 	log.Printf("MeshRelay server listening on UDP port %d", s.config.PTTPort)
 	setUDPBuffers(conn) // udp_buffers.go
+	s.hvEmptySpool()    // handset_video.go
 	s.recorder = NewRecorder(s, s.config.RecordingDir, s.config.RecordingRetentionDays)
 	log.Printf("Recording radio traffic to %s/ (kept %d days)", s.recorder.dir, s.recorder.retention)
 	s.transcriber = NewTranscriber(s, s.config.TranscribeDir)
@@ -1523,6 +1539,10 @@ func (s *Server) handlePlainPacket(data []byte, addr *net.UDPAddr) {
 		s.handleHandsetReport(payload.(*HandsetReport), addr) // handsets.go
 	case PacketTypeChannelMembersRequest:
 		s.handleChannelMembersRequest(payload.(*ChannelMembersRequest), addr) // channel_members.go
+	case PacketTypeGroupMembersRequest:
+		s.handleGroupMembersRequest(payload.(*GroupMembersRequest), addr) // group_members.go
+	case PacketTypeHandsetVideoReply:
+		s.handleHandsetVideoReply(payload.(*HandsetVideoReply), addr) // handset_video.go
 	}
 }
 
@@ -1820,7 +1840,8 @@ func (s *Server) relayAudioOn(client *Client, packet *AudioPacket, audioData []b
 	// (lmr_shared_link.go): its gateway gets the frame too.
 	radio := s.radioTargetLocked(client)
 	// A private ad-hoc group on this number (its agency's or a partner's):
-	// only its members get the frame, wherever they sit (adhoc_access.go).
+	// only those of its members that are on it or always listen to it get
+	// the frame (adhoc_access.go).
 	group := s.groupMgr.membersSnapshot(s.adhocKeyOnLocked(client.AgencyID, client.Channel))
 	s.mu.RUnlock()
 	if channel == nil {
@@ -1932,49 +1953,31 @@ func (s *Server) relayAudioOn(client *Client, packet *AudioPacket, audioData []b
 	}
 	s.mu.RUnlock()
 
-	// Ad-hoc group members invited from a mutual-aid partner agency sit on this
-	// channel under the CREATOR's agency key, so the agency-scoped fan-out above
-	// misses them. Deliver by group membership instead.
+	// Ad-hoc group members invited from a mutual-aid partner agency are on
+	// this number under their OWN agency, and no link joins the two records,
+	// so the passes above miss them: they are reached by membership. The same
+	// rule applies to them as to everyone: on the group's channel, or always
+	// listening to it (then tagged, like any always-listen copy). A member
+	// that is neither hears nothing of the group.
 	// Find the group by MEMBERSHIP, not by the speaker's agency key: the group
 	// lives under the creator's key, so an invited partner talking would
 	// otherwise match nothing and their audio would never leave their agency.
 	groupID := ""
 	if gkey := s.findAdhocForSpeaker(packet.Username, client.AgencyID, client.Channel); gkey != "" {
 		groupID = s.groupMgr.groupIDAt(gkey)
-		// Members are kept as their own agency and callsign (adhoc_access.go),
-		// so each resolves to exactly one record.
-		members := s.groupMgr.memberKeysOf(gkey)
-		// The record under a member's callsign must be the member's own
-		// account's (another account may take the callsign while the
-		// member is offline).
-		inGroup := s.groupMgr.membersSnapshot(gkey)
 		s.mu.RLock()
-		for _, mk := range members {
-			mc := s.clients[mk]
-			if mc == nil || mc.Addr == nil || (mc.Username == client.Username && mc.AgencyID == client.AgencyID) {
-				continue
+		s.adhocHearersLocked(gkey, client.Channel, func(_ string, mc *Client, tuned bool) {
+			if mc.Username == client.Username && mc.AgencyID == client.AgencyID || sentTo[mc.Addr.String()] {
+				return
 			}
-			if !inGroup.allows(mc) {
-				continue
-			}
-			if sentTo[mc.Addr.String()] || s.gatewayPaused(mc) {
-				continue
-			}
-			// A member joined to the group channel gets the frame as
-			// before. With adhoc_group_audio_tag on, one that is on
-			// another channel gets it tagged with the group's channel,
-			// like a monitor copy: untagged, it plays as if it were on
-			// the member's selected channel. Off (default), every member
-			// gets it untagged, because current apps drop tagged audio
-			// for a channel they are not listening to.
-			if s.config.AdhocGroupAudioTag && mc.Channel != client.Channel {
-				s.sendPacket(monitorAudioData(), mc.Addr)
-			} else {
+			if tuned {
 				s.sendPacket(audioData, mc.Addr)
+			} else {
+				s.sendPacket(monitorAudioData(), mc.Addr)
 			}
 			sentTo[mc.Addr.String()] = true
 			relayCount++
-		}
+		})
 		s.mu.RUnlock()
 	}
 
@@ -2641,6 +2644,9 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 
 	}
 
+	// A handset under a new callsign: nothing is left under its old one.
+	renamed := s.handsetJoinedLocked(client, time.Now()) // handset_rename.go
+
 	// Listener counts (channel_counts.go): the channels left and joined, and
 	// this phone's own list; a gateway coming or going can change any radio
 	// flag. A subscribed phone's new sign-in gets a FULL below.
@@ -2676,6 +2682,17 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		pkt := SerializeChannelSwitch(&ChannelSwitchPacket{Channel: a.channel, ChannelName: a.name, Active: true})
 		toSend = append(toSend, pendingPacket{pkt, addr, fmt.Sprintf("Sent %s channel %d (%q) to newly joined %q [%s]", a.kind, a.channel, a.name, packet.Username, agencyID)})
 	}
+	// And the live ad-hoc groups it is a member of, so a phone that restarted
+	// gets their rows back. On EVERY JOIN, like the channels above: an app
+	// keeps what a JOIN's reply announces, and takes a kept row away again
+	// when a later reply leaves it out.
+	if s.groupMgr.anyAdhoc() && s.adhocInvitableLocked(client) {
+		s.groupMgr.rejoined(agencyID, packet.Username, client.Account)
+		for _, a := range s.adhocGroupsOfLocked(client) {
+			pkt := SerializeChannelSwitch(&ChannelSwitchPacket{Channel: a.channel, ChannelName: a.name, Active: true})
+			toSend = append(toSend, pendingPacket{pkt, addr, fmt.Sprintf("Sent ad-hoc group channel %d (%q) to %q [%s], a member", a.channel, a.name, packet.Username, agencyID)})
+		}
+	}
 
 	s.mu.Unlock()
 
@@ -2700,6 +2717,9 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	if evicted != nil {
 		s.clientRemovedCleanup(evicted)
 	}
+	for _, c := range renamed {
+		s.clientRemovedCleanup(c)
+	}
 	s.finishAccountSessionEnds(sessionEnds)
 	s.deliverPending(agencyID, packet.Username, addr)
 	if signIn {
@@ -2723,7 +2743,7 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	s.sendGroupInfo(addr, agencyID, packet.Channel)
 
 	// Push an updated roster so everyone in the agency sees the new client.
-	if !exists {
+	if !exists || len(renamed) > 0 {
 		s.broadcastRoster(agencyID)
 	}
 }
@@ -4226,7 +4246,7 @@ func (s *Server) removeUserLocked(agencyID, username string, by ...string) ([]ex
 	// key an LMR radio (lmr_tx_policy.go), nor a dashboard login's link to
 	// this account (identity.go).
 	s.dropLMRTxUserLocked(key)
-	s.dropHandsetPersonLocked(agencyID, username, "the account was deleted"+byNote(by)) // handset_assign.go
+	s.dropHandsetPersonLocked(agencyID, username, "the account was deleted", byNote(by)) // handset_assign.go
 	if s.unlinkPhoneAccountLocked(key) {
 		if err := s.saveWebAdmins(); err != nil {
 			log.Printf("Warning: failed to save web admins for %q: %v", username, err)
@@ -4369,6 +4389,7 @@ func (s *Server) GetUsers(agencyFilter, callerRole, callerAgency, callerUsername
 			s.directoryUserSummaryLocked(u, user) // directory_sync_api.go
 			s.ssoDispatchSummaryLocked(u, user)   // sso_dispatch.go
 		}
+		s.phoneCallsignSummaryLocked(u, user) // phone_callsign.go
 		if b := s.lmrBridgeByUsername(user.AgencyID, user.Username); b != nil {
 			u["lmr_gateway"] = b.displayName()
 		}
@@ -4682,6 +4703,7 @@ func (s *Server) loadAgencies() {
 	}
 
 	for _, agency := range agencies {
+		agency.HandsetProfile.fixDualHold()
 		s.agencies[agency.ID] = agency
 		if m := agency.floorMode(); m != floorModeOff {
 			s.floorOn.Store(agency.ID, m)
@@ -5520,6 +5542,7 @@ func (s *Server) DeleteGuestEvent(eventID string) error {
 		for uKey, u := range s.users {
 			if u.AgencyID == ev.AgencyID {
 				delete(s.users, uKey)
+				s.dropHandsetPersonLocked(ev.AgencyID, u.Username, "the account was deleted", "") // handset_assign.go
 			}
 		}
 		for tok, et := range s.enrollmentTokens {

@@ -623,25 +623,142 @@
     // The person assigned to a handset (handset_assign.go).
     ok(/Jane <i>Smith<\/i>/.test(hsRows[0].textContent) && /jsmith \(disabled\)/.test(hsRows[0].textContent) && /becomes ALICE-SMITH/.test(hsRows[0].textContent)
        && /Nobody/.test(hsRows[1].textContent), 'handsets: assigned person shown, escaped');
-    window.__hsUsers = [{ username: 'jsmith', name: 'Jane <b>Smith</b>', agency_id: 'fire' }, { username: 'clash', name: 'Al Clash', agency_id: 'fire' },
-      { username: 'alice', name: '', agency_id: 'fire' }, { username: 'guest1', name: 'G', agency_id: 'fire', guest_expires_at: '2030-01-01T00:00:00Z' }];
-    hsRows[1].querySelector('button').click(); await wait(200);
+    // Nobody any more, the handset still on under the old name (handset_rename.go).
+    window.__hsList[0] = { ...window.__hsList[0], callsign: 'ALICE-SMITH', assigned: null, callsign_offered: 'ALICE' };
+    fetchHandsetList(); await wait(200);
+    ok(/Nobody\s*becomes ALICE(?!-)/.test(document.querySelector('#hs-table-body tr').cells[1].textContent), 'handsets: cleared, becomes its own name');
+    window.__hsList[0] = { ...window.__hsList[0], callsign: 'ALICE' };
+    fetchHandsetList(); await wait(200);
+    ok(!/becomes|SMITH/i.test(document.querySelector('#hs-table-body tr').textContent), 'handsets: cleared and back, nothing of the person left');
+    // A handset's custom name (custom_callsign.go).
+    showHandsetName(0); await wait(100);
+    ok($('handsetNameModal').classList.contains('active') && $('hs-name-mode').value === 'auto' && $('hs-name-input').style.display === 'none'
+       && /shown as ALICE\./.test($('hs-name-preview').textContent), 'handsets: name dialog, automatic: ' + $('hs-name-preview').textContent);
+    $('hs-name-mode').value = 'custom'; handsetNameChanged(); await wait(100);
+    ok($('hs-name-save').disabled && /Type a name/.test($('hs-name-preview').textContent), 'handsets: no save without a name');
+    $('hs-name-input').value = 'taken'; handsetNameChanged(); await wait(100);
+    ok($('hs-name-save').disabled && /Can't be used: TAKEN is already <b>/.test($('hs-name-preview').textContent) && !$('hs-name-preview').querySelector('b'), 'handsets: a taken name says why');
+    $('hs-name-input').value = 'engine-7'; handsetNameChanged(); await wait(100);
+    ok(!$('hs-name-save').disabled && /shown as ENGINE-7\. Automatic is ALICE\./.test($('hs-name-preview').textContent), 'handsets: custom name previewed with the automatic one');
+    saveHandsetName(); await wait(150);
+    const nmPost = window.__csPosts[window.__csPosts.length - 1];
+    ok(!$('handsetNameModal').classList.contains('active') && nmPost.callsign === 'ENGINE-7' && nmPost.username === 'alice' && nmPost.preview === false, 'handsets: custom name saved: ' + JSON.stringify(nmPost));
+    const hsKeep = window.__hsList[0];
+    window.__hsList[0] = { ...hsKeep, callsign: 'ENGINE-7', custom_callsign: 'ENGINE-7', callsign_automatic: 'ALICE-SMITH', assigned: { username: 'jsmith', name: 'Jane Smith' } };
+    fetchHandsetList(); await wait(200);
+    ok(/ENGINE-7\s*custom name \(automatic: ALICE-SMITH\)/.test(document.querySelector('#hs-table-body tr').cells[0].textContent)
+       && /Jane Smith/.test(document.querySelector('#hs-table-body tr').cells[1].textContent), 'handsets: custom name shown, the person still assigned');
+    window.__hsList[0] = { ...hsKeep, custom_callsign: 'X<i>', custom_callsign_why: 'taken <i>' };
+    fetchHandsetList(); await wait(200);
+    ok(/custom name X<i> not in use/.test(document.querySelector('#hs-table-body tr').cells[0].textContent) && !document.querySelector('#hs-table-body tr i'), 'handsets: a custom name that collides is flagged, escaped');
+    window.__hsList[0] = hsKeep; fetchHandsetList(); await wait(200);
+    window.__hsUsers = [{ username: 'jsmith', name: 'Pat Smith', agency_id: 'ems', agency: 'Amb & <u>EMS</u>' },
+      { username: 'jsmith', name: 'Jane <b>Smith</b>', agency_id: 'fire', agency: 'Fire Dept' }, { username: 'clash', name: 'Al Clash', agency_id: 'fire', agency: 'Fire Dept' }];
+    hsRows[1].querySelector('.hs-assign-btn').click(); await wait(200);
     const asSel = $('hs-assign-user'), asPrev = $('hs-assign-preview');
-    ok($('handsetAssignModal').classList.contains('active') && [...asSel.options].map(o => o.value).join() === ',clash,jsmith' && asSel.value === ''
-       && !asSel.querySelector('b'), 'handsets: assign dialog lists the people, no handsets or guests: ' + [...asSel.options].map(o => o.value).join());
-    asSel.value = 'clash'; asSel.dispatchEvent(new Event('change')); await wait(100);
+    ok($('handsetAssignModal').classList.contains('active') && [...asSel.options].map(o => o.value).join() === ',fire|clash,fire|jsmith,ems|jsmith' && asSel.value === ''
+       && !asSel.querySelector('b,u') && asSel.options[3].textContent === 'Pat Smith (jsmith) \u2014 Amb & <u>EMS</u>', 'handsets: assign dialog lists every agency\'s people, the own agency first: ' + [...asSel.options].map(o => o.value).join());
+    asSel.value = 'fire|clash'; asSel.dispatchEvent(new Event('change')); await wait(100);
     ok(/Can't be assigned: BOB-CLASH is already/.test(asPrev.textContent) && $('hs-assign-save').disabled, 'handsets: a name that is taken says why, no save');
+    const asShown = () => [...asSel.options].map(o => o.value).join();
+    $('hs-assign-search').value = 'ems'; renderHandsetAssignUsers();
+    const byAgency = asShown();
+    $('hs-assign-search').value = 'pat amb'; renderHandsetAssignUsers();
+    ok(byAgency === ',fire|clash,ems|jsmith' && asShown() === byAgency, 'handsets: people found by agency and by name with agency: ' + asShown());
+    const was = hsAssign.users;
+    hsAssign.users = Array.from({ length: 900 }, (_, i) => ({ key: 'ems|u' + i, username: 'u' + i, name: '', agency: 'EMS' }));
+    $('hs-assign-search').value = ''; renderHandsetAssignUsers();
+    ok(asSel.options.length === 302 && asSel.options[301].disabled && /600 more/.test(asSel.options[301].textContent), 'handsets: a long list is cut, the search finds the rest');
+    hsAssign.users = was;
     $('hs-assign-search').value = 'smi'; renderHandsetAssignUsers();
-    asSel.value = 'jsmith'; asSel.dispatchEvent(new Event('change')); await wait(100);
+    asSel.value = 'ems|jsmith'; asSel.dispatchEvent(new Event('change')); await wait(100);
     ok(/will be shown as BOB-SMITH/.test(asPrev.textContent) && !$('hs-assign-save').disabled && window.__hsAssigns.every(b => b.preview === true),
        'handsets: the name is shown before saving');
     window.__hsAssignRefuse = true; $('hs-assign-save').click(); await wait(100);
     ok($('handsetAssignModal').classList.contains('active') && /<b>taken<\/b>/.test(asPrev.textContent) && !asPrev.querySelector('b'), 'handsets: a refusal keeps the dialog open');
     window.__hsAssignRefuse = false; $('hs-assign-save').click(); await wait(200);
     const asPost = window.__hsAssigns[window.__hsAssigns.length - 1];
-    ok(!$('handsetAssignModal').classList.contains('active') && asPost.login === 'bob' && asPost.user === 'jsmith' && asPost.preview === false && asPost.agency_id === 'fire'
+    ok(!$('handsetAssignModal').classList.contains('active') && asPost.login === 'bob' && asPost.user === 'jsmith' && asPost.user_agency === 'ems' && asPost.preview === false && asPost.agency_id === 'fire'
        && /shown as BOB-SMITH/.test($('handsets-status').textContent), 'handsets: assign saved: ' + JSON.stringify(asPost));
+    // The person of another agency on the page; the dialog opens on them.
+    window.__hsList[0] = { ...window.__hsList[0], assigned: { username: 'jsmith', name: 'Pat Smith', agency_id: 'ems', agency: 'Amb <u>EMS</u>' }, callsign_offered: 'ALICE' };
+    fetchHandsetList(); await wait(200);
+    const crossRow = document.querySelector('#hs-table-body tr');
+    ok(/jsmith, Amb <u>EMS<\/u>/.test(crossRow.cells[1].textContent) && !crossRow.querySelector('u'), 'handsets: the person\'s other agency shown, escaped');
+    crossRow.querySelector('.hs-assign-btn').click(); await wait(200);
+    ok(asSel.value === 'ems|jsmith', 'handsets: the dialog opens on the person of the other agency');
+    closeModal('handsetAssignModal'); hsAssign = null;
     window.__hsUsers = null;
+    // Body cam videos (handset_video.go).
+    window.__hsList[0] = { ...window.__hsList[0], video: { state: '', items: 0 } };
+    window.__hsList[1] = { ...window.__hsList[1], online: true, video: { state: '', items: 0, why: 'The app on this handset is <i>too</i> old' } };
+    fetchHandsetList(); await wait(200);
+    const hvBtns = [...document.querySelectorAll('#hs-table-body .hs-video-btn')], hvEl = $('handsetVideoModal');
+    ok(hvBtns.length === 2 && !hvBtns[0].disabled && hvBtns[1].disabled && /too<\/i> old/.test(hvBtns[1].title),
+       'handsets: Videos button, disabled with its reason for an old app');
+    for (const tr of document.querySelectorAll('#hs-table-body tr')) {
+        const acts = [...tr.querySelectorAll('td.hs-act')], rects = acts.map(td => td.querySelector('button').getBoundingClientRect());
+        const mid = (r) => (r.top + r.bottom) / 2, row = tr.getBoundingClientRect();
+        const clear = acts.every((td, n) => {
+            const r = document.createRange(); r.selectNodeContents(td.querySelector('.hs-text'));
+            return r.getBoundingClientRect().right <= rects[n].left - 11 && rects[n].right <= td.getBoundingClientRect().right - 10;
+        });
+        ok(rects.length === 3 && rects.every(r => r.height === rects[0].height && Math.abs(mid(r) - mid(row)) <= 1) && clear, 'handsets: the buttons of a row on its centre line, beside the text');
+    }
+    ok(['.hs-name-btn', '.hs-assign-btn', '.hs-video-btn'].every(c => new Set([...document.querySelectorAll('#hs-table-body ' + c)].map(b => Math.round(b.getBoundingClientRect().right))).size === 1),
+       'handsets: each kind of button in one column');
+    window.__hv = { ...window.__hv, last: 'the access was ended by <b>x</b>', wait: 9 };
+    hvBtns[0].click(); await wait(200);
+    ok(hvEl.classList.contains('active') && $('hv-request').disabled && /ended by <b>x<\/b>/.test($('hv-access').textContent) && !$('hv-access').querySelector('b')
+       && /login=alice&agency=fire$/.test(window.__hvURL), 'videos: how the last one ended, not again at once: ' + $('hv-access').textContent);
+    window.__hv = { ...window.__hv, wait: 0 }; hvFetch(); await wait(100);
+    window.__hvRefuse = 'handsets upload over <i>HTTPS</i> only'; $('hv-request').click(); await wait(100);
+    ok($('hv-status').textContent === window.__hvRefuse, 'videos: a refusal is shown as text');
+    window.__hvRefuse = ''; window.__hvNext = { state: 'asking', by: 'admin', seconds: 119, last: '' };
+    $('hv-request').click(); await wait(100);
+    ok(window.__hvPosts.at(-1)[0] === 'request' && window.__hvPosts.at(-1)[1].login === 'alice' && window.__hvPosts.at(-1)[1].agency_id === 'fire'
+       && /Reaching the handset.*1:59 left/.test($('hv-access').textContent) && /Withdraw/.test($('hv-access').textContent), 'videos: asked: ' + $('hv-access').textContent);
+    window.__hv = { ...window.__hv, seconds: 80 }; hvFetch(); await wait(100);
+    ok(/not on the handset's screen yet: it may be in use.*1:20 left/.test($('hv-access').textContent), 'videos: a handset that has not shown the question');
+    window.__hv = { ...window.__hv, shown: true }; hvFetch(); await wait(100);
+    ok(/on the handset's screen/.test($('hv-access').textContent), 'videos: the question is shown there');
+    window.__hv = { ...window.__hv, state: 'open', seconds: 3500, list: 'loading' }; hvFetch(); await wait(100);
+    ok(/Access is open for another 58:20 /.test($('hv-access').textContent) && /Reading the list/.test($('hv-list').textContent), 'videos: open, list on its way');
+    window.__hv = { ...window.__hv, list: 'ready', cut: true, files: [
+      { id: 'f1', name: '"><img src=x onerror=window.__xssHv=1>.mp4', start: '2026-12-29T10:00:00Z', duration: 3725, size: 1073741824 },
+      { id: 'f2', name: 'two.mp4', size: 52428800 }, { id: 'f3', name: 'three.mp4', size: 9e9, why: 'Larger than the 2.0 GB this server takes.' }] };
+    hvFetch(); await wait(100);
+    const hvChecks = () => [...$('hv-list').querySelectorAll('input[type=checkbox]')];
+    ok(hvChecks().length === 3 && hvChecks()[2].disabled && !$('hv-list').querySelector('img') && window.__xssHv === undefined && /1:02:05/.test($('hv-list').textContent)
+       && !/length/.test(hvChecks()[1].parentElement.textContent) && /Time unknown/.test($('hv-list').textContent) && /Older recordings on the handset are not shown/.test($('hv-list').textContent) && $('hv-get').disabled, 'videos: list with time, length and size, escaped');
+    hvChecks()[0].click(); hvChecks()[1].click(); await wait(50);
+    ok($('hv-total').textContent === "2 chosen, 1.0 GB. Handset network: LTE. This uses the handset's mobile data." && !$('hv-get').disabled, 'videos: total and mobile data: ' + $('hv-total').textContent);
+    hvFetch(); await wait(100);
+    ok(hvChecks()[0].checked && hvChecks()[1].checked, 'videos: a refresh keeps the choice');
+    window.__hvNext = { items: [{ item: 'aa', file: 'f1', name: '<img src=x onerror=window.__xssHv=1>', size: 1000, state: 'uploading', got: 420, by: 'admin' },
+      { item: 'bb', file: 'f2', name: 'two.mp4', size: 52428800, state: 'queued', got: 0, by: 'admin' }] };
+    $('hv-get').click(); await wait(100);
+    ok(JSON.stringify(window.__hvPosts.at(-1)[1].files) === '["f1","f2"]' && /Uploading 42%/.test($('hv-items').textContent) && /Queued/.test($('hv-items').textContent)
+       && !$('hv-items').querySelector('img') && hvChecks().every(c => c.disabled) && /Nothing chosen/.test($('hv-total').textContent), 'videos: got one by one, with progress, escaped');
+    window.__hv = { ...window.__hv, items: [{ ...window.__hv.items[0], why: 'paused: <b>radio</b>' }, { ...window.__hv.items[1], why: 'waiting for the end' }] };
+    hvFetch(); await wait(100);
+    ok(/Uploading 42%, paused: <b>radio<\/b>/.test($('hv-items').textContent) && /Queued, waiting for the end/.test($('hv-items').textContent) && !$('hv-items').querySelector('b'), 'videos: a pause and a wait say why, escaped');
+    window.__hv = { ...window.__hv, items: [{ ...window.__hv.items[0], state: 'ready', until: '2026-12-30T10:00:00Z' }, { ...window.__hv.items[1], state: 'failed', why: 'the connection <b>broke</b> off' }] };
+    hvFetch(); await wait(100);
+    const hvLink = $('hv-items').querySelector('a');
+    ok(hvLink && hvLink.getAttribute('href') === '/api/my-agency/handsets/video/file/aa' && hvLink.hasAttribute('download') && /Failed: the connection <b>broke<\/b> off/.test($('hv-items').textContent)
+       && !$('hv-items').querySelector('b') && !hvChecks()[1].disabled, 'videos: ready to download, a failed one can be chosen again');
+    const hvAsk = window.confirm; let hvAsked = 0; window.confirm = () => { hvAsked++; return hvAsked > 1; };
+    const hvN = window.__hvPosts.length, hvRm = $('hv-items').querySelectorAll('button')[0];
+    hvRm.click(); await wait(50); const hvKept = window.__hvPosts.length === hvN; hvRm.click(); await wait(100);
+    ok(hvKept && window.__hvPosts.at(-1)[0] === 'remove' && window.__hvPosts.at(-1)[1].item === 'aa', 'videos: removing a copy nobody downloaded asks first');
+    window.confirm = hvAsk;
+    window.__hvNext = { state: '', files: [], list: '', last: 'the access was ended by admin' };
+    $('hv-access').querySelector('button').click(); await wait(100);
+    ok(window.__hvPosts.at(-1)[0] === 'end' && !hvChecks().length && !$('hv-request').disabled, 'videos: access ended');
+    const hvBox = hvEl.querySelector('.modal-content').getBoundingClientRect();
+    ok(hvBox.left >= 0 && hvBox.right <= innerWidth && hvBox.bottom <= innerHeight, 'videos: the window fits');
+    closeModal('handsetVideoModal');
     ok(/\?agency=fire$/.test(window.__hsURL || ''), 'handsets: super admin asks for the chosen agency: ' + window.__hsURL);
     ok(document.querySelectorAll('#hs-profile .hs-row').length === 12, 'handsets: 12 settings');
     const dia = document.querySelector('#hs-profile svg.hs-diagram');
@@ -666,16 +783,25 @@
     ok(st('top_display') === 'locked' && st('key_front_press') === 'set' && st('sos_key') === 'lockonly' && st('night_mode') === 'off'
        && $('hs-value-night_mode').disabled && !$('hs-value-key_front_press').disabled && $('hs-value-key_front_press').value === 'flashlight',
        'handsets: three states per setting');
-    ok(![...$('hs-value-key_button1_press').options].some(o => /^handset_/.test(o.value)) && $('hs-value-key_button1_press').options.length === 10,
-       'handsets: key slots offer the ten actions, no hidden ones');
+    ok(![...$('hs-value-key_button1_press').options].some(o => /^handset_/.test(o.value)) && $('hs-value-key_button1_press').options.length === 12,
+       'handsets: key slots offer the twelve actions, no hidden ones');
+    for (const [act, label, want] of [['contacts', 'Contacts (direct talk)', 'button1_press,button1_hold,button2_press,button2_hold,front_press,front_hold'],
+        ['dual', 'Dual PTT (channel B)', 'button1_press,button2_press,front_press']]) {
+        const withAct = ['button1_press', 'button1_hold', 'button2_press', 'button2_hold', 'front_press', 'front_hold', 'knob_tap']
+            .filter(k => [...$('hs-value-key_' + k).options].some(o => o.value === act && o.textContent === label));
+        ok(withAct.join() === want && $('hs-value-key_knob_tap').options.length === 10 && $('hs-value-key_front_hold').options.length === 11,
+           'handsets: ' + label + ' only on the keys that can have it: ' + withAct.join());
+    }
     ok(/XX/.test($('hs-pass').placeholder) && $('hs-pass').value === '' && $('hs-passphrase-wrap').style.display !== 'none',
        'handsets: password shows XX, never a value; SRT passphrase shown for SRT');
     window.__hsBodies = [];
     $('hs-state-night_mode').value = 'set'; hsStateChanged('night_mode'); $('hs-value-night_mode').value = 'false';
+    $('hs-state-key_button2_hold').value = 'set'; hsStateChanged('key_button2_hold'); $('hs-value-key_button2_hold').value = 'contacts';
+    $('hs-value-key_front_press').value = 'dual';
     saveHandsetProfile(); await wait(200);
     let hb = JSON.parse(window.__hsBodies[0] || '{}');
     ok(hb.agency_id === 'fire' && hb.sd7 && hb.sd7.values.top_display === true && hb.sd7.values.night_mode === false
-       && hb.sd7.values.key_front_press === 'flashlight' && !('sos_key' in hb.sd7.values)
+       && hb.sd7.values.key_front_press === 'dual' && hb.sd7.values.key_button2_hold === 'contacts' && !('sos_key' in hb.sd7.values)
        && hb.sd7.locked.includes('sos_key') && hb.sd7.locked.includes('top_display') && hb.sd7.locked.length === 2,
        'handsets: save sends values and locks: ' + window.__hsBodies[0]);
     ok(hb.bodycam && !('pass' in hb.bodycam) && !('passphrase' in hb.bodycam) && hb.bodycam.port === 8890 && hb.bodycam.quality === 'medium',
@@ -1123,6 +1249,29 @@
     ok(adhocRows.length === 2 && $('adhoc-count').textContent === '2 live', 'ad-hoc groups listed: ' + adhocRows.length);
     ok(adhocRows.some(r => /Car <b>wash<\/b>/.test(r.textContent)) && !$('adhoc-list').querySelector('b'), 'ad-hoc group names escaped');
     ok(adhocRows.some(r => /channel 52/.test(r.textContent) && /started by unit7/.test(r.textContent) && /3 members/.test(r.textContent)), 'ad-hoc row details');
+    // Its units, and inviting more (adhoc_members.go).
+    const g52 = adhocRows.find(r => /channel 52/.test(r.textContent));
+    ok(/medic<i>9<\/i> \(Amb <i>A<\/i>\)/.test(g52.textContent) && /unit8 \(invited\)/.test(g52.textContent) && !g52.querySelector('i')
+       && g52.querySelectorAll('.adhoc-unit').length === 3 && !g52.querySelector('.adhoc-unit button').closest('.adhoc-unit').textContent.includes('unit7'), 'ad-hoc units listed, escaped, the maker without Remove');
+    g52.querySelector('.adhoc-add').click(); await wait(200);
+    const adBox = () => [...document.querySelectorAll('#adhoc-add-list label')];
+    ok($('adhocAddModal').classList.contains('active') && adBox().length === 3 && /unit8/.test(adBox()[0].textContent) && /medic1/.test(adBox()[2].textContent)
+       && !$('adhoc-add-list').querySelector('b,i') && $('adhoc-add-send').disabled, 'add members: own agency first, escaped, nothing chosen: ' + adBox().map(l => l.textContent.trim()).join('|'));
+    adBox()[1].querySelector('input').click();
+    $('adhoc-add-search').value = 'amb medic'; renderAdhocPeople();
+    ok(adBox().length === 1, 'add members: search by agency and callsign');
+    adBox()[0].querySelector('input').click();
+    ok(/2 chosen/.test($('adhoc-add-status').textContent), 'add members: a choice survives the search');
+    $('adhoc-add-send').click(); await wait(300);
+    ok(JSON.stringify(window.__adhocPosts[0]) === JSON.stringify(['/api/adhoc-groups/fire/52/members', { id: 'g1', members: [{ agency_id: 'ems', username: 'medic1' }, { agency_id: 'fire', username: 'x<b>1</b>' }] }]),
+       'add members: sent: ' + JSON.stringify(window.__adhocPosts[0]));
+    ok(!$('adhocAddModal').classList.contains('active') && /Invited 2 units.*gone<b>1<\/b>/.test($('adhoc-status').textContent) && !$('adhoc-status').querySelector('b'), 'add members: result shown');
+    const okd = window.confirm; window.confirm = () => true;
+    document.querySelectorAll('#adhoc-list .adhoc-row')[1].querySelectorAll('.adhoc-unit button')[0].click(); await wait(200);
+    window.confirm = okd;
+    ok(window.__adhocPosts.length === 2 && window.__adhocPosts[1][0].endsWith('/members/remove') && window.__adhocPosts[1][1].username === 'medic<i>9</i>' && window.__adhocPosts[1][1].agency_id === 'ems',
+       'remove member: sent: ' + JSON.stringify(window.__adhocPosts[1]));
+    adhocRows = [...document.querySelectorAll('#adhoc-list .adhoc-row')];
     adhocRows.find(r => /channel 52/.test(r.textContent)).querySelector('.adhoc-remove').click(); await wait(300);
     ok(window.__adhocDeletes[0] === 'fire:52', 'Remove sends DELETE /api/adhoc-groups/fire/52: ' + window.__adhocDeletes.join(','));
     adhocRows = [...document.querySelectorAll('#adhoc-list .adhoc-row')];
@@ -1394,7 +1543,22 @@
     closeModal('editUserModal');
     showEditUser('gw1', 'fire'); await wait(100);
     ok($('editPhoneCallsign').style.display === 'none' && $('editPhoneCallsign').value === '', 'Edit: no phone callsign for a local account');
+    // A custom callsign (custom_callsign.go), on a directory account too.
+    ok($('editCallsignMode').value === 'auto' && $('editCallsign').style.display === 'none' && $('editCallsignBox').style.display === '', 'Edit: callsign Automatic');
     closeModal('editUserModal');
+    window.__csPosts = [];
+    showEditUser('jsmithacfd', 'fire'); await wait(100);
+    ok(!$('editCallsignMode').disabled && /Automatic: ACFD-JSMITH/.test($('editCallsignHint').textContent), 'Edit: automatic callsign named: ' + $('editCallsignHint').textContent);
+    $('editCallsignMode').value = 'custom'; editCallsignModeChanged();
+    saveUserEdits(); await wait(50);
+    ok(window.__csPosts.length === 0 && /Type a callsign/.test($('editCallsignHint').textContent), 'Edit: an empty custom callsign is not sent');
+    $('editCallsign').value = 'taken'; saveUserEdits(); await wait(150);
+    ok($('editUserModal').classList.contains('active') && /already <b>another<\/b>/.test($('editCallsignHint').textContent) && !$('editCallsignHint').querySelector('b'),
+       'Edit: a refused callsign keeps the dialog open with the reason');
+    $('editCallsign').value = ' medic-1 '; saveUserEdits(); await wait(200);
+    const csSaved = window.__csPosts[window.__csPosts.length - 1];
+    ok(!$('editUserModal').classList.contains('active') && csSaved.callsign === 'MEDIC-1' && csSaved.username === 'jsmithacfd' && csSaved.agency_id === 'fire' && csSaved.preview === false,
+       'Edit: callsign saved: ' + JSON.stringify(csSaved));
     window.__phoneCsUsers = false; fetchUsers(); await wait(300);
 
     // The create window at this (laptop) size.

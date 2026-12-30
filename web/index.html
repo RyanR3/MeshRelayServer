@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MeshRelay</title>
-    <link rel="stylesheet" href="style.css?v=43">
+    <link rel="stylesheet" href="style.css?v=48">
     <script src="vendor/qrcodejs/qrcode.min.js"></script>
     <script src="vendor/chartjs/chart.umd.js"></script>
 </head>
@@ -582,17 +582,19 @@
                     </div>
                 </div>
 
-                <!-- Ad-hoc groups (server admin): phones make these; they share
-                     the channel block with mutual-aid patches. -->
-                <section class="adhoc-section super-admin-only" id="adhoc-section">
+                <!-- Ad-hoc groups: phones make these; they share the channel
+                     block with mutual-aid patches. An agency admin sees its own
+                     agency's; only a super admin removes a whole group. -->
+                <section class="adhoc-section admin-only" id="adhoc-section">
                     <div class="adhoc-head">
                         <h3>Ad-hoc groups</h3>
                         <span class="dir-count" id="adhoc-count"></span>
                         <button class="dir-link" onclick="fetchAdhocGroups()">Refresh</button>
                     </div>
                     <p class="adhoc-hint">
-                        Groups that phones started for a call. They use the same channel numbers as mutual-aid patches
-                        and end on their own when unused; remove one to free its number now. Its members are moved off the channel.
+                        Groups that phones started. <strong>Add members</strong> sends more units the same invite the group's maker sends;
+                        they are in once they accept. Groups end on their own<span class="super-admin-only">, and use the same channel
+                        numbers as mutual-aid patches; remove one to free its number now. Its members are moved off the channel</span>.
                     </p>
                     <div id="adhoc-status" class="status-message" style="display: none;"></div>
                     <div class="dir-list" id="adhoc-list"><div class="dir-loading">Loading&hellip;</div></div>
@@ -1588,6 +1590,16 @@
             <input type="text" id="editPhoneCallsign" readonly style="display:none;"
                 title="The callsign the server offers this account's phones at sign-in (Directory sync page, Phone callsigns). Read-only.">
             <input type="text" id="editUsername" placeholder="Username">
+            <!-- The callsign of the account's phones (custom_callsign.go) -->
+            <div id="editCallsignBox">
+                <label class="modal-field-label" for="editCallsignMode">Callsign</label>
+                <select id="editCallsignMode" onchange="editCallsignModeChanged()">
+                    <option value="auto">Automatic</option>
+                    <option value="custom">Custom</option>
+                </select>
+                <input type="text" id="editCallsign" maxlength="32" placeholder="For example MEDIC-1" autocomplete="off" aria-label="Custom callsign">
+                <p class="modal-hint" id="editCallsignHint"></p>
+            </div>
             <select id="editAgency" class="super-admin-only">
                 <option value="">Select Agency</option>
             </select>
@@ -1643,12 +1655,66 @@
             <p class="modal-subtitle"><span id="hs-assign-title"></span></p>
             <p class="modal-hint">The handset is shown with this person's last name everywhere: phones, the console, the map and TAK.
                 It keeps signing in with its own login. If it is online it reconnects by itself, which takes a few seconds.</p>
-            <input type="text" id="hs-assign-search" placeholder="Search name or login" oninput="renderHandsetAssignUsers()">
+            <input type="text" id="hs-assign-search" placeholder="Search name, login or agency" oninput="renderHandsetAssignUsers()">
             <select id="hs-assign-user" size="8" onchange="previewHandsetAssign()" aria-label="Person"></select>
             <p class="modal-hint" id="hs-assign-preview" aria-live="polite"></p>
             <div class="modal-actions">
                 <button class="btn-primary" id="hs-assign-save" onclick="saveHandsetAssign()">Save</button>
                 <button class="btn-secondary" onclick="closeModal('handsetAssignModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- A handset's body cam videos (handset_video.go) -->
+    <div id="handsetVideoModal" class="modal">
+        <div class="modal-content hv-modal">
+            <h2>Body cam videos</h2>
+            <p class="modal-subtitle"><span id="hv-title"></span></p>
+            <p class="modal-hint">Recordings are on the handset. Its user has to allow access first; it lasts one hour. Copies you get
+                stay on this server until you download them, at most 24 hours. Nothing is deleted from the handset.</p>
+            <div id="hv-access" class="hv-access" aria-live="polite"></div>
+            <div id="hv-list"></div>
+            <div id="hv-items"></div>
+            <p class="modal-hint" id="hv-status" aria-live="polite"></p>
+            <div class="modal-actions">
+                <button class="btn-secondary" onclick="closeModal('handsetVideoModal')">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Invite more units to an ad-hoc group (adhoc_members.go) -->
+    <div id="adhocAddModal" class="modal">
+        <div class="modal-content">
+            <h2>Add members</h2>
+            <p class="modal-subtitle"><span id="adhoc-add-title"></span></p>
+            <p class="modal-hint">Units signed in now, of the group's agency and its mutual-aid partners. Each gets an invite on the phone and is in the
+                group once its user accepts.</p>
+            <input type="text" id="adhoc-add-search" placeholder="Search callsign or agency" oninput="renderAdhocPeople()">
+            <div id="adhoc-add-list" class="adhoc-people"></div>
+            <p class="modal-hint" id="adhoc-add-status" aria-live="polite"></p>
+            <div class="modal-actions">
+                <button class="btn-primary" id="adhoc-add-send" onclick="sendAdhocInvites()">Invite</button>
+                <button class="btn-secondary" onclick="closeModal('adhocAddModal')">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- A handset's name (custom_callsign.go) -->
+    <div id="handsetNameModal" class="modal">
+        <div class="modal-content">
+            <h2>Change name</h2>
+            <p class="modal-subtitle"><span id="hs-name-title"></span></p>
+            <p class="modal-hint">A custom name is shown instead of the automatic one. An assigned person stays assigned. The handset keeps
+                signing in with its own login; if it is online it reconnects by itself, which takes a few seconds.</p>
+            <select id="hs-name-mode" onchange="handsetNameChanged()" aria-label="Name">
+                <option value="auto">Automatic</option>
+                <option value="custom">Custom</option>
+            </select>
+            <input type="text" id="hs-name-input" maxlength="32" placeholder="For example ENGINE-7" autocomplete="off" aria-label="Custom name" oninput="handsetNameChanged()">
+            <p class="modal-hint" id="hs-name-preview" aria-live="polite"></p>
+            <div class="modal-actions">
+                <button class="btn-primary" id="hs-name-save" onclick="saveHandsetName()">Save</button>
+                <button class="btn-secondary" onclick="closeModal('handsetNameModal')">Cancel</button>
             </div>
         </div>
     </div>
@@ -2054,7 +2120,7 @@
         </div>
     </div>
 
-    <script src="app.js?v=96"></script>
+    <script src="app.js?v=103"></script>
     <script src="notices.js?v=6"></script>
     <script src="directory_sync.js?v=9"></script>
     <script src="enroll-settings.js?v=3"></script>

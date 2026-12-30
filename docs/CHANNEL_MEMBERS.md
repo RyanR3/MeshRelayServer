@@ -78,9 +78,11 @@ With status 1 the flags and totals are 0 and both lists are empty.
 * The phone itself is never in a list.
 * A unit that is tuned to the channel and also always-listens to it is listed
   once, under tuned.
-* On an ad-hoc group's channel, a member that is on another channel still hears
-  the group. It is listed under listening, whether or not it has the number on
-  its always-listen list.
+* On an ad-hoc group's channel, only members are listed, and only those that hear
+  the group: tuned to it, or with it on their always-listen list. A member that
+  is neither hears nothing of the group and is not listed. This answer does not
+  say that there are such members; docs/GROUP_MEMBERS.md lists everyone in the
+  group.
 * Radio gateways and dispatch consoles are not named. RADIO and CONSOLE stand
   for them.
 * Two agencies may have the same name, so the same label can appear twice.
@@ -97,9 +99,7 @@ listen-only channel they still say who is listening.
 
 `tunedTotal + listeningTotal` is therefore the channel's current count. The
 number the phone shows from CHANNEL_COUNTS can differ for a few seconds, since a
-count that falls is held back, and on an ad-hoc group's channel, where the
-count can include a unit that listens to the number without being a member.
-Show the lists as they are.
+count that falls is held back. Show the lists as they are.
 
 **May ask:** a phone gets an answer for a channel it has:
 

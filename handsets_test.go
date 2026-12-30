@@ -805,3 +805,84 @@ func testHandsetBodycamFlag(t *testing.T, name string, get func(*HandsetBodycam)
 		t.Fatalf("import: %v", w)
 	}
 }
+
+// The lists of contacts and dual can be opened by the buttons (dual by a press
+// only), not by the knob tap that picks in them, and they are sent to the handset like any action.
+func TestHandsetListActions(t *testing.T) {
+	for _, action := range []string{"contacts", "dual"} {
+		t.Run(action, func(t *testing.T) { hsListAction(t, action) })
+	}
+}
+
+func hsListAction(t *testing.T, action string) {
+	s, sink, addrs := hsServer(t)
+	save := func(key string) int {
+		code, _ := hsSave(t, s, "tok-a1", map[string]interface{}{"sd7": map[string]interface{}{
+			"values": map[string]interface{}{key: action}, "locked": []string{}}})
+		return code
+	}
+	for id, kind := range handsetSettings {
+		want := 400
+		if kind == handsetAction && id != "key_knob_tap" && (action != "dual" || strings.HasSuffix(id, "_press")) {
+			want = 200
+		}
+		if code := save(id); code != want {
+			t.Errorf("%s on %s: %d, want %d", action, id, code, want)
+		}
+	}
+	hsProfilePackets(t, sink, addrs["alice"])
+	save("key_front_press")
+	hsSendReport(s, sink, addrs["alice"], hsReport(0))
+	got := hsProfilePackets(t, sink, addrs["alice"])
+	if len(got) == 0 || !bytes.Contains(got[len(got)-1], []byte(`"key_front_press":"`+action+`"`)) {
+		t.Fatalf("the handset was not sent the action: %q", got)
+	}
+}
+
+// dual on a hold, stored by an earlier build, is none after a load and an
+// import; the rest of the profile and its version stay.
+func TestHandsetDualHoldStored(t *testing.T) {
+	s, _, _ := hsServer(t)
+	s.config.AgenciesFile = filepath.Join(t.TempDir(), "agencies.json")
+	s.agencies["a1"].HandsetProfile = &HandsetProfile{SD7: &HandsetSD7{Locked: []string{"key_front_hold"}, Values: map[string]interface{}{
+		"key_front_press": "dual", "key_front_hold": "dual", "key_button1_hold": "contacts", "night_mode": true}}}
+	s.agencies["a1"].HandsetProfileVersion = 7
+	if err := s.saveAgencies(); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, a *Agency) {
+		t.Helper()
+		v := a.HandsetProfile.SD7.Values
+		if v["key_front_hold"] != "none" || v["key_front_press"] != "dual" || v["key_button1_hold"] != "contacts" || v["night_mode"] != true ||
+			len(a.HandsetProfile.SD7.Locked) != 1 || a.HandsetProfileVersion != 7 {
+			t.Errorf("%s: %v, version %d", what, a.HandsetProfile.SD7, a.HandsetProfileVersion)
+		}
+		if _, err := normalizeHandsetProfile(a.HandsetProfile); err != nil {
+			t.Errorf("%s: cannot be saved again: %v", what, err)
+		}
+	}
+	p, err := s.buildExport("a1", false, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := newSecTestServer(t)
+	s2.config.AgenciesFile = s.config.AgenciesFile
+	s2.loadAgencies()
+	check("load", s2.agencies["a1"])
+
+	f, err := sealExport(p, migPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := newSecTestServer(t)
+	dst.config.AgenciesFile = filepath.Join(t.TempDir(), "agencies.json")
+	delete(dst.agencies, "a1")
+	pp, _, err := openExport(f, migPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dst.applyImport(pp, allOn, "", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	check("import", dst.agencies["a1"])
+}

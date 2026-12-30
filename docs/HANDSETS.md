@@ -1,7 +1,7 @@
 # Handset management (Siyata SD7)
 
 An agency admin sets up the agency's Siyata SD7 handsets from the dashboard,
-and sees each handset's last status. It does five things:
+and sees each handset's last status. It does six things:
 
 1. **Settings profile**: the admin chooses SD7 settings (top display, key
    actions, channel knob, SOS key); every handset of the agency picks them up.
@@ -13,9 +13,13 @@ and sees each handset's last status. It does five things:
 4. **Device list**: the dashboard lists each handset with its model, app
    version, battery, network, body cam state and the profile it has applied.
 
-5. **Assigned person**: the admin picks which of the agency's users has a
+5. **Assigned person**: the admin picks which person, of any agency, has a
    handset, and the handset is shown with that person's name
    (`SD7U1-SMITH`). See **Assigning a person** below.
+
+6. **Body cam videos**: the admin asks the handset for its recordings, its user
+   answers yes or no on the handset, and the admin downloads the chosen ones.
+   See docs/HANDSET_VIDEO.md.
 
 There are no remote commands: the server cannot start or stop a body cam,
 change a channel or locate a handset.
@@ -24,9 +28,10 @@ While a handset's body cam is on, a dispatcher can watch it in the Command
 console, and the unit's TAK position carries a video link (see **Viewing a
 body cam in the console** and **The body cam on TAK maps** below).
 
-The server code is `handsets.go`, `handset_assign.go` and
-`handset_viewer.go`; the tests are `handsets_test.go`,
-`handset_assign_test.go`, `handset_viewer_test.go` and `tak_video_test.go`.
+The server code is `handsets.go`, `handset_assign.go`, `handset_rename.go`
+and `handset_viewer.go`; the tests are `handsets_test.go`,
+`handset_assign_test.go`, `handset_people_test.go`,
+`handset_rename_test.go`, `handset_viewer_test.go` and `tak_video_test.go`.
 
 ## For the admin
 
@@ -64,7 +69,26 @@ with three states:
 
 Key actions: None, Night mode, Speak channel, Repeat last transmission, Out
 of service, Always listen, Next channel, Previous channel, Flashlight, Body
-cam. Not every action is offered on every key of the handset; a handset
+cam, Contacts (direct talk), Dual PTT (channel B).
+
+**Contacts (direct talk)** opens a list of contacts on the top display; the
+channel knob scrolls it and a tap on the knob starts direct talk. Because the
+tap picks the contact, this action can be set on Button 1, Button 2 and the
+front button (press or hold), not on **Channel knob, tap**. It needs app
+V4.4.67 or later; an older app ignores it and keeps its own setting. Its id in
+the profile is `contacts`.
+
+**Dual PTT (channel B)**: a short click on the key opens a channel list on the
+top display to choose channel B. With dual on, holding the key talks on channel
+B while the PTT key talks on the selected channel (the key's own hold action is
+not used then); a short click reopens the list, to change B or turn dual off.
+It can be set on the **press** of Button 1, Button 2 and the front button only,
+not on a hold or on **Channel knob, tap**. Tip: set the key's hold action to
+None, so a hold with dual off does nothing. It needs app V4.4.67 or later; an
+older app ignores it and keeps its own setting. Its id in the profile is `dual`. A stored or imported
+profile that has `dual` on a hold is read as None there.
+
+Not every action is offered on every key of the handset; a handset
 ignores an action its key does not offer and keeps its own.
 
 **Body cam**: tick **Set up the body cam from the server**, then:
@@ -105,10 +129,19 @@ address or the read port) keeps the profile version and sends nothing.
 ## Assigning a person
 
 A handset signs in with a login of its own (`SD7U1`). In **Devices**, the
-**Assign** button in the **Assigned to** column picks the person who has it
-from the agency's users (accounts from the directory included), or
-**Nobody**. The dialog shows the name the handset gets before anything is
+**Assign** button in the **Assigned to** column picks the person who has it,
+or **Nobody**. The list has the people of **every agency on the server**
+(accounts from the directory included), each with their agency, the handset's
+own agency first; the search takes a name, a login or an agency, or several
+words of them. So the handsets may all belong to one agency and the people
+who carry them to others. Handsets, guests and radio gateway logins are not
+listed. The dialog shows the name the handset gets before anything is
 saved. Nothing is done on the handset, and it keeps signing in with `SD7U1`.
+
+**It is a label.** The handset stays in its own agency, with that agency's
+channels, profile and callsign rules. The assignment gives neither the
+handset nor the person, nor the admins of either agency, any access in the
+other one.
 
 **The name** is the handset's login, `-`, and the person's last name, in
 capitals:
@@ -123,7 +156,8 @@ capitals:
 The apps take `A-Z`, `0-9` and `-`, 32 characters at most: accents are
 dropped (`Núñez` is `NUNEZ`), other characters are left out, and a long name
 is cut at the end. Without a last name that can be written this way the
-person's login name is used (without the agency's directory abbreviation).
+person's login name is used (without the directory abbreviation of the
+person's agency).
 
 **It is refused, with the reason**, when that name is, or looks like, another
 account's login name or callsign in the agency or a mutual-aid partner, is a
@@ -134,6 +168,12 @@ that setting's `AGENCY-NAME` callsign, and works with the setting off.
 
 One person may have several handsets (`SD7U1-SMITH`, `SD7U2-SMITH`); a handset
 has one person. The person's own phone is not affected.
+
+**Change name** gives a handset a custom name (`ENGINE-7`) instead of the
+automatic one, which the page shows next to it. It wins over the person's
+name; the person is still shown under **Assigned to** and the name follows
+them again once the handset is set back to **Automatic**. The rules, and what
+happens with two phones on one login, are in `IDENTITY.md`, "Custom callsign".
 
 **When it takes effect.** A handset that is signed in is asked to sign in
 again at once: it plays its connection-lost tone, shows that it is
@@ -147,7 +187,10 @@ at its next sign-in. A callsign fixed by the handset's own device management
 **Clearing** (Nobody) returns the handset to its login name in the same way,
 in capitals (`sd7u1` becomes `SD7U1`), or to its `AGENCY-NAME` callsign when
 it has one. The server offers it until the handset has reported under it;
-from then on the callsign can be changed on the handset again. A callsign of
+from then on the callsign can be changed on the handset again. Until the
+handset has signed in again the page shows `becomes SD7U1`. A handset that
+later comes back under the name of a person it no longer has (an app that
+kept it) is offered its own name again. A callsign of
 its own that a user had typed before the assignment does not come back. A
 login name with no letter A-Z or digit can't be sent: that handset keeps the
 name it has until it is changed in its Profile.
@@ -159,14 +202,21 @@ name it has until it is changed in its Profile.
 | The person's display name changes | stays; the handset gets the new name |
 | The person or the handset is renamed | stays; the name follows |
 | The person is disabled | stays (the handset has its own login); the page shows "disabled" |
-| The person or the handset moves to another agency | cleared |
+| The person or the handset moves to another agency | stays; it follows the move |
 | The person is deleted | cleared |
+| The person's agency is deleted | cleared (it can be deleted only after its people) |
+| The handset has a custom name | stays; the custom name is shown |
 | A new name turns out to be taken | stays, but the handset shows its login name; the page says why |
 
 Assigning and clearing are in the activity log with who did it, and why when
-the server did it. The assignment is stored with the handset's account and
+the server did it: in the log of the **handset's** agency only (super admins
+see all). The person's agency gets no entry: nothing changes there. When the
+person's account is deleted in another agency, the entry does not say by
+whom. The assignment is stored with the handset's account and
 goes with it in **Settings, Move users**; one whose person is not in the file
-or on the new server is cleared.
+or on the new server (an export of only the handset's agency, say) is
+cleared, with an entry in the activity log. A person of another agency is
+looked for on the new server by agency ID and login name.
 
 **What a new name changes.** The handset is a new unit to everything kept by
 callsign:
@@ -178,6 +228,9 @@ callsign:
   the old name closes;
 - a text sent to the old name while the handset was offline waits for a unit
   of that name;
+- its unit under the old name goes when it signs in under the new one, even
+  if it could not sign off, and what it sends under the old name counts as
+  from the new one;
 - in TAK its dot has a new uid: the old dot goes and a new one appears;
 - **the body cam's stream path**, when it holds `{callsign}`: from the next
   start of the camera the handset streams to `SD7U1-SMITH` instead of
@@ -187,7 +240,9 @@ callsign:
 
 LMR transmit lists, the profile and everything else kept by login are
 unchanged. The console shows the person with the unit ("Assigned to Jane Smith
-(jsmith)"), and its unit search finds the handset by the person's name.
+(jsmith)", with the person's agency when it is not the handset's: "Assigned to
+Jane Smith (jsmith), Example Fire"), and its unit search finds the handset by
+the person's name.
 
 ## Who may do what
 
@@ -196,7 +251,21 @@ unchanged. The console shows the person with the unit ("Assigned to Jane Smith
 | Read the profile | its own agency | any agency |
 | Save or remove the profile | its own agency | any agency |
 | See the device list | its own agency | any agency |
-| Assign a person to a handset | its own agency | any agency |
+| Assign a person to a handset | its own agency's handsets | any handset |
+| Ask for body cam videos and download them | its own agency's handsets | any handset |
+| See the list of people to pick from | every agency's people | every agency's people |
+
+**What agency admins see of other agencies.** The list of people to pick from
+shows **every agency admin on the server** the **display name, login name and
+agency (name and ID) of every person on it**, whichever agency they are in,
+also when the agencies share nothing and are not in the agency directory.
+Nowhere else does an agency admin see another agency's people. The list holds
+nothing more: no role, e-mail, external ID, callsign, whether the account is
+disabled or online. Super admins' accounts are left out for agency admins.
+Dispatchers can't read the list, but the console shows them, with a handset of
+their agency, the name, login and agency of the person assigned to it, and so
+do the Handsets page and the name the handset has on phones and in TAK. There
+is no setting to limit the list to the admin's own agency.
 
 Dispatch accounts have no access. A super admin's account can be assigned by
 a super admin only (agency admins do not see it). An agency admin's `agency_id` (in a save)
@@ -247,6 +316,10 @@ fields are ignored. `net` is one of wifi, lte, 5g, cell, none; `sig` is the
 level (0-4) of that network; `cam` is one of off, starting, live,
 reconnecting, failed; `profile` is the version of the profile the handset has
 applied (0 = none).
+
+`video` (added 2026-12-29) is 1 when the app can be asked for its body cam
+recordings (docs/HANDSET_VIDEO.md); a handset that does not send it is never
+asked.
 
 `url` (added 2026-12-24) is sent while the body cam is on: the address the
 handset publishes to, login included, in the body cam QR code's format. At
@@ -640,7 +713,7 @@ default. It is stored with the profile and never sent to handsets.
 saves and sends the profile; the answer is the agency's
 entry as above. Refused (400) with a message: an unknown setting id, a value
 of the wrong type (a `watermark`, `audio` or `on_emergency` that is not true or false included), a key action that is not in the list above (the handset's
-hidden `handset_*` actions included), an unknown protocol, read protocol or quality, a port
+hidden `handset_*` actions included), `contacts` on `key_knob_tap`, `dual` on anything but a `_press`, an unknown protocol, read protocol or quality, a port
 or read port outside 1-65535, a server address that is not a host name or IP address, a
 stream path or username with other characters, a password or passphrase that
 breaks its rules, and a profile over 1100 bytes.
@@ -665,9 +738,13 @@ nothing: it keeps its own); `assigned_why` says why the person's name is not in
 it. A handset with a person that has not reported since the server started is
 listed with `"no_report":true` and no status.
 
+`GET /api/my-agency/handsets/people` lists who may be picked (admins only):
+`[{"agency_id":"fire","agency":"Example Fire","username":"jsmith","name":"Jane Smith"}]`.
+
 `POST /api/my-agency/handsets/assign` with `{"agency_id": (super admin only),
-"login": "unit12", "user": "jsmith", "preview": true|false}` assigns the person
-(`"user":""` clears); with `preview` it only answers what it would be:
+"login": "unit12", "user": "jsmith", "user_agency": "fire", "preview": true|false}`
+assigns the person (`"user":""` clears; without `user_agency` the person is of
+the handset's agency); with `preview` it only answers what it would be:
 
 ```json
 {"agency_id":"fire","login":"unit12","user":"jsmith","name":"Jane Smith",
@@ -680,4 +757,6 @@ the agency (it must have reported, or have a person) or no such user. 400: a
 guest, a radio gateway login, or the handset itself as the person.
 
 The console's unit list (`GET /api/dispatch/clients` and its live updates)
-carries `"assigned"` in the same form on a handset's unit.
+carries `"assigned"` in the same form on a handset's unit. For a person of
+another agency than the handset's, `assigned` also has `"agency_id"` and
+`"agency"` (its name), and the answer above `"user_agency"`.

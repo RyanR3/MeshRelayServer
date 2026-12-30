@@ -351,6 +351,50 @@ below splits on them). Accounts that already have such a name (allowed
 before v4.14) keep signing in and can be edited; the import still accepts
 them; a sign-in reply simply carries no login hint for them.
 
+### Custom callsign
+
+An admin can give one account's phones a callsign that differs from every
+automatic one (`custom_callsign.go`): **Edit** on the Users page, **Callsign:
+Custom**, or **Change name** on the Handsets page. Agency admins for their own
+agency, super admins for any; not for guests, guest event logins or radio
+gateway logins. `POST /api/my-agency/callsign` with `{username, callsign,
+preview}` (super admin: and `agency_id`), `callsign: ""` for Automatic.
+
+- `A-Z`, `0-9` and `-`, 1 to 32 characters, not starting or ending with `-`;
+  saved in capitals.
+- **Order:** the custom callsign, then the name of the person assigned to a
+  handset (`SD7U1-SMITH`, `HANDSETS.md`), then `AGENCY-NAME`
+  (`DIRECTORY_SYNC.md`), then the phone's own.
+- **Refused, with the reason,** by the rules of **Phone callsigns** in
+  `DIRECTORY_SYNC.md`: another account's callsign or login name, or one that
+  looks like it, in the agency or a mutual-aid partner; a reserved name; or a
+  name another unit is online with now. Once set nobody else may take it.
+- **It stays with the account** through a rename, a move, a restart, export
+  and import, and directory passes. If it collides later (the account moved
+  to an agency where the name is taken, say) it is kept but not offered, the
+  page says why, and the account is offered its automatic callsign, or its
+  login name in capitals: its phones would otherwise JOIN under a name the
+  server refuses. Once the name is free it is offered again.
+- **When it takes effect:** at the next sign-in. A signed-in **Android** phone
+  (SD7 handsets included) is asked to sign in again, which takes 3 to 5
+  seconds, never while it talks, is in a call or has an emergency
+  (`HANDSETS.md`, "When it takes effect"). An **iPhone** or the ATAK plugin is
+  not asked, because it would stay signed out: it takes the callsign the next
+  time it signs in (reopen the app). Phones whose app does not know
+  `callsign=`, or whose callsign is set by device management, keep theirs.
+- **Automatic again:** the phone goes back to the automatic callsign; without
+  one, to its login name in capitals, offered until a phone was back under it.
+  A callsign somebody had typed on the phone does not come back by itself.
+- In the activity log as `callsign_changed`, with who did it.
+
+**One callsign per login, not per phone.** Two phones signed in with one login
+get the same callsign, and one callsign is one unit: when the second phone
+JOINs, the server ends the first one's sign-in; that phone notices, signs in
+again and ends the second one's, and so on. Neither works properly. (This is so
+for every callsign the server offers. Without one, two phones of a login work
+side by side as long as each has its own callsign typed in.) Give such phones a
+login each.
+
 ### A move with a rename: the callsign
 
 The phones of a moved account still JOIN under their old callsign (usually

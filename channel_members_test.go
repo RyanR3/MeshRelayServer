@@ -130,7 +130,7 @@ func TestMembersAdhocGroup(t *testing.T) {
 	s, sink := ccServer(t)
 	s.mutualAidLinks["l1"] = &MutualAidLink{ID: "l1", Agencies: []string{"a1", "a2"}, Channel: 50, ChannelName: "MA", Active: true}
 	r := ccPhone(t, s, sink, "a1", "r", 0, 0)
-	ccPhone(t, s, sink, "a2", "m", 0, 0)
+	m := ccPhone(t, s, sink, "a2", "m", 0, 0)
 	out := ccPhone(t, s, sink, "a1", "out", 0, 0)
 	cmMon(s, out, 60)
 	ccPhone(t, s, sink, "a2", "r", 60, 0) // a partner's unit with the creator's callsign
@@ -139,7 +139,9 @@ func TestMembersAdhocGroup(t *testing.T) {
 	s.mu.RLock()
 	n1, n2 := " ("+s.agencyNameLocked("a1")+")", " ("+s.agencyNameLocked("a2")+")"
 	s.mu.RUnlock()
-	// A member hears the group wherever it is tuned: listening.
+	// A member on another channel does not hear the group: not named.
+	cmWant(t, "member elsewhere", cmAsk(s, "a1", "r", 60), "", "", 0)
+	cmMon(s, m, 60)
 	cmWant(t, "creator", cmAsk(s, "a1", "r", 60), "", "m"+n2, 0)
 	join(s, r, "r", 60)
 	cmWant(t, "invited partner", cmAsk(s, "a2", "m", 60), "r"+n1, "", 0)

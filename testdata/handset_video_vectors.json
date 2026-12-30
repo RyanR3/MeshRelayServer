@@ -1,0 +1,382 @@
+{
+  "spec": "docs/HANDSET_VIDEO.md (handset video access, version 1)",
+  "notes": [
+    "hex is the PLAINTEXT packet (0x4F or 0x50 and its body); on the wire it travels inside the secure session (0x44).",
+    "decoded is absent for a packet the receiver must ignore. pin is hex, \"\" when there is none.",
+    "A phone must build each client-\u003eserver packet with a decoded part byte for byte.",
+    "token is an example; real ones are random and never logged."
+  ],
+  "vectors": [
+    {
+      "name": "ask",
+      "direction": "server-\u003eclient",
+      "hex": "4f01011a2b3c4d0078003c00084a616e6520446f65000c4578616d706c652046697265",
+      "decoded": {
+        "access": 439041101,
+        "access_minutes": 60,
+        "agency": "Example Fire",
+        "answer_seconds": 120,
+        "op": 1,
+        "version": 1,
+        "who": "Jane Doe"
+      },
+      "expect": "show the question and send answer_shown"
+    },
+    {
+      "name": "ask_super_admin_utf8",
+      "direction": "server-\u003eclient",
+      "hex": "4f01011a2b3c4d005f003c0007c389717569706500145365727665722061646d696e6973747261746f72",
+      "decoded": {
+        "access": 439041101,
+        "access_minutes": 60,
+        "agency": "Server administrator",
+        "answer_seconds": 95,
+        "op": 1,
+        "version": 1,
+        "who": "Équipe"
+      },
+      "expect": "95 seconds are left; lengths count bytes"
+    },
+    {
+      "name": "state_open",
+      "direction": "server-\u003eclient",
+      "hex": "4f01021a2b3c4d010000000e10",
+      "decoded": {
+        "access": 439041101,
+        "op": 2,
+        "reason": 0,
+        "seconds_left": 3600,
+        "state": 1,
+        "version": 1
+      },
+      "expect": "the access is open for 3600 seconds; stop repeating the answer"
+    },
+    {
+      "name": "state_over_admin",
+      "direction": "server-\u003eclient",
+      "hex": "4f01021a2b3c4d000100000000",
+      "decoded": {
+        "access": 439041101,
+        "op": 2,
+        "reason": 1,
+        "seconds_left": 0,
+        "state": 0,
+        "version": 1
+      },
+      "expect": "over: take the question or the access sign away, stop any upload"
+    },
+    {
+      "name": "state_over_time",
+      "direction": "server-\u003eclient",
+      "hex": "4f01021a2b3c4d000200000000",
+      "decoded": {
+        "access": 439041101,
+        "op": 2,
+        "reason": 2,
+        "seconds_left": 0,
+        "state": 0,
+        "version": 1
+      },
+      "expect": "over: a running upload may finish, nothing else"
+    },
+    {
+      "name": "state_over_unknown",
+      "direction": "server-\u003eclient",
+      "hex": "4f01021a2b3c4d000000000000",
+      "decoded": {
+        "access": 439041101,
+        "op": 2,
+        "reason": 0,
+        "seconds_left": 0,
+        "state": 0,
+        "version": 1
+      },
+      "expect": "over: the server does not know this access"
+    },
+    {
+      "name": "list_all",
+      "direction": "server-\u003eclient",
+      "hex": "4f01031a2b3c4d00000007ffffffff",
+      "decoded": {
+        "access": 439041101,
+        "list": 7,
+        "op": 3,
+        "version": 1,
+        "want": 4294967295
+      },
+      "expect": "send every page of list 7"
+    },
+    {
+      "name": "list_pages_1_and_3",
+      "direction": "server-\u003eclient",
+      "hex": "4f01031a2b3c4d000000070000000a",
+      "decoded": {
+        "access": 439041101,
+        "list": 7,
+        "op": 3,
+        "version": 1,
+        "want": 10
+      },
+      "expect": "send pages 1 and 3 of list 7 again, the same bytes"
+    },
+    {
+      "name": "fetch",
+      "direction": "server-\u003eclient",
+      "hex": "4f01041a2b3c4d0102030400037231320000000036614a4e003c20f571aa6a2e69072f2de07b0723172eebc5f8fdee1f3a0ecc63229830773b58f0002c68747470733a2f2f64617368626f6172642e6578616d706c652e6f72672f68616e647365742d75706c6f6164002b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838",
+      "decoded": {
+        "access": 439041101,
+        "id": "r12",
+        "op": 4,
+        "order": 16909060,
+        "pin": "f571aa6a2e69072f2de07b0723172eebc5f8fdee1f3a0ecc63229830773b58f0",
+        "size": 912345678,
+        "start_seconds": 60,
+        "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "url": "https://dashboard.example.org/handset-upload",
+        "version": 1
+      },
+      "expect": "send upload_starts, then PUT the file"
+    },
+    {
+      "name": "fetch_no_pin",
+      "direction": "server-\u003eclient",
+      "hex": "4f01041a2b3c4d010203050003723131000000012a05f200003c00002568747470733a2f2f3139322e302e322e373a383434332f68616e647365742d75706c6f6164002b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838",
+      "decoded": {
+        "access": 439041101,
+        "id": "r11",
+        "op": 4,
+        "order": 16909061,
+        "pin": "",
+        "size": 5000000000,
+        "start_seconds": 60,
+        "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "url": "https://192.0.2.7:8443/handset-upload",
+        "version": 1
+      },
+      "expect": "no pin: ordinary certificate checks only"
+    },
+    {
+      "name": "cancel",
+      "direction": "server-\u003eclient",
+      "hex": "4f01051a2b3c4d01020304",
+      "decoded": {
+        "access": 439041101,
+        "op": 5,
+        "order": 16909060,
+        "version": 1
+      },
+      "expect": "break this upload off"
+    },
+    {
+      "name": "other_version",
+      "direction": "server-\u003eclient",
+      "hex": "4f02011a2b3c4d0078003c00084a616e6520446f65000c4578616d706c652046697265",
+      "expect": "ignored"
+    },
+    {
+      "name": "unknown_op",
+      "direction": "server-\u003eclient",
+      "hex": "4f01631a2b3c4d0078003c00084a616e6520446f65000c4578616d706c652046697265",
+      "expect": "ignored"
+    },
+    {
+      "name": "truncated",
+      "direction": "server-\u003eclient",
+      "hex": "4f01041a2b3c4d0102030400037231320000000036614a4e003c20f571aa6a2e69072f2de07b0723172eebc5f8fdee1f3a0ecc63229830773b58f0002c68747470733a2f2f64617368626f6172642e6578616d706c652e6f72672f68616e647365742d75706c6f6164002b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b61477877644868",
+      "expect": "ignored"
+    },
+    {
+      "name": "trailing_bytes",
+      "direction": "server-\u003eclient",
+      "hex": "4f01011a2b3c4d0078003c00084a616e6520446f65000c4578616d706c652046697265aabb",
+      "decoded": {
+        "access": 439041101,
+        "access_minutes": 60,
+        "agency": "Example Fire",
+        "answer_seconds": 120,
+        "op": 1,
+        "version": 1,
+        "who": "Jane Doe"
+      },
+      "expect": "read as ask: bytes after the last field are ignored"
+    },
+    {
+      "name": "answer_shown",
+      "direction": "client-\u003eserver",
+      "hex": "5001011a2b3c4d00",
+      "decoded": {
+        "access": 439041101,
+        "answer": 0,
+        "op": 1,
+        "version": 1
+      },
+      "expect": "the server stops repeating ASK"
+    },
+    {
+      "name": "answer_yes",
+      "direction": "client-\u003eserver",
+      "hex": "5001011a2b3c4d01",
+      "decoded": {
+        "access": 439041101,
+        "answer": 1,
+        "op": 1,
+        "version": 1
+      },
+      "expect": "the server answers state_open, then list"
+    },
+    {
+      "name": "answer_no",
+      "direction": "client-\u003eserver",
+      "hex": "5001011a2b3c4d02",
+      "decoded": {
+        "access": 439041101,
+        "answer": 2,
+        "op": 1,
+        "version": 1
+      },
+      "expect": "the server answers state over"
+    },
+    {
+      "name": "answer_busy",
+      "direction": "client-\u003eserver",
+      "hex": "5001011a2b3c4d03",
+      "decoded": {
+        "access": 439041101,
+        "answer": 3,
+        "op": 1,
+        "version": 1
+      },
+      "expect": "the server answers state over"
+    },
+    {
+      "name": "files",
+      "direction": "client-\u003eserver",
+      "hex": "5001021a2b3c4d000000070001000200020003723132001953443755315f32303236313232395f3130313530302e6d7034000001a2c25e7520000007260000000036614a4e0003723131000dc389717569706520372e6d7034000000000000000000000000000000012a05f200",
+      "decoded": {
+        "access": 439041101,
+        "files": [
+          {
+            "duration": 1830,
+            "id": "r12",
+            "name": "SD7U1_20261229_101500.mp4",
+            "size": 912345678,
+            "start_ms": 1798557300000
+          },
+          {
+            "duration": 0,
+            "id": "r11",
+            "name": "Équipe 7.mp4",
+            "size": 5000000000,
+            "start_ms": 0
+          }
+        ],
+        "flags": 0,
+        "list": 7,
+        "op": 2,
+        "page": 0,
+        "pages": 1,
+        "total": 2,
+        "version": 1
+      },
+      "expect": "the whole list: two recordings, the second without time and length"
+    },
+    {
+      "name": "files_none",
+      "direction": "client-\u003eserver",
+      "hex": "5001021a2b3c4d00000008000100000000",
+      "decoded": {
+        "access": 439041101,
+        "files": [],
+        "flags": 0,
+        "list": 8,
+        "op": 2,
+        "page": 0,
+        "pages": 1,
+        "total": 0,
+        "version": 1
+      },
+      "expect": "an empty list is one page"
+    },
+    {
+      "name": "files_page_1_of_3_cut",
+      "direction": "client-\u003eserver",
+      "hex": "5001021a2b3c4d000000070103002801010003723132001953443755315f32303236313232395f3130313530302e6d7034000001a2c25e7520000007260000000036614a4e",
+      "decoded": {
+        "access": 439041101,
+        "files": [
+          {
+            "duration": 1830,
+            "id": "r12",
+            "name": "SD7U1_20261229_101500.mp4",
+            "size": 912345678,
+            "start_ms": 1798557300000
+          }
+        ],
+        "flags": 1,
+        "list": 7,
+        "op": 2,
+        "page": 1,
+        "pages": 3,
+        "total": 40,
+        "version": 1
+      },
+      "expect": "one page of three; the handset has older recordings that are not listed"
+    },
+    {
+      "name": "upload_starts",
+      "direction": "client-\u003eserver",
+      "hex": "5001031a2b3c4d010203040100",
+      "decoded": {
+        "access": 439041101,
+        "op": 3,
+        "order": 16909060,
+        "reason": 0,
+        "status": 1,
+        "version": 1
+      },
+      "expect": "the server stops repeating FETCH"
+    },
+    {
+      "name": "upload_failed_certificate",
+      "direction": "client-\u003eserver",
+      "hex": "5001031a2b3c4d010203040203",
+      "decoded": {
+        "access": 439041101,
+        "op": 3,
+        "order": 16909060,
+        "reason": 3,
+        "status": 2,
+        "version": 1
+      },
+      "expect": "the page shows why"
+    },
+    {
+      "name": "end",
+      "direction": "client-\u003eserver",
+      "hex": "5001041a2b3c4d",
+      "decoded": {
+        "access": 439041101,
+        "op": 4,
+        "version": 1
+      },
+      "expect": "the server answers state over"
+    },
+    {
+      "name": "check",
+      "direction": "client-\u003eserver",
+      "hex": "5001051a2b3c4d",
+      "decoded": {
+        "access": 439041101,
+        "op": 5,
+        "version": 1
+      },
+      "expect": "the server answers state, or ask when it still waits for an answer"
+    },
+    {
+      "name": "files_truncated",
+      "direction": "client-\u003eserver",
+      "hex": "5001021a2b3c4d000000070001000200020003723132001953443755315f32303236313232395f3130313530302e6d7034000001a2c25e7520000007260000000036614a4e0003723131000dc389717569706520372e6d7034000000000000000000000000000000012a05f2",
+      "expect": "ignored by the server"
+    }
+  ]
+}

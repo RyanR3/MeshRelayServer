@@ -113,7 +113,10 @@ the same rules the relay uses:
   never counted.
 * **LMR bridge or Zello channel:** the phones of the agencies the bridge or
   mapping reaches, tuned or always-listening.
-* **Ad-hoc group:** the members, as the relay delivers to them.
+* **Ad-hoc group:** the group's members (of every agency) that are tuned to C
+  or always-listening to it. A member that is neither hears nothing of the
+  group and is not counted, and neither is a unit that listens to the number
+  without being a member. A phone that is not a member is told 0.
 
 Never counted:
 

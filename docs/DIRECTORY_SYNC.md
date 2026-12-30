@@ -360,6 +360,7 @@ the next pass.
 | Phone callsigns: the account may JOIN with it and with its login (also on reconnect, and past the limit on new callsigns); another account is refused in any letter case and for a look-alike; with the setting off the name is free; a unit already online under it is not cut off | `TestPhoneCallsignJoinReservation`, `TestPhoneCallsignNotHeldBackAsNew` |
 | Phone callsigns: a new abbreviation in the directory changes the callsign and frees the old one; a login made later with the same name ends the assignment; a real pass assigns them | `TestPhoneCallsignFollowsTheAbbreviation`, `TestPhoneCallsignFromASyncPass` |
 | Phone callsigns: the setting is super admin only, checked, saved in `config.json` (the default is not written) and read back; the Users page shows the callsign or why there is none | `TestPhoneCallsignSettingAndUsersPage` |
+| A custom callsign on a synced account wins, settles a collision and survives a pass; the login name stays the directory's | `TestCustomCallsignOnADirectoryAccount`, `TestCustomCallsignSurvivesASyncPass` |
 
 Every change goes through the server's own code paths (the same as the Users
 page), so it is in the activity log under "directory sync", with the same
@@ -622,6 +623,14 @@ login is left, or when the callsign would be:
 A handset with a person assigned to it (`HANDSETS.md`, "Assigning a person") is
 offered that name instead, `SD7U1-SMITH`, whatever this setting is; the rules
 above apply to it too.
+
+An admin can set a **custom callsign** for one account (Users page, **Edit**;
+`IDENTITY.md`, "Custom callsign"), a synced one included. It is offered instead
+of the callsign made here, whatever this setting is. A pass never changes or
+clears it, and it is one of the few things of a synced account that can be set
+here. While it is in use the account's `AGENCY-NAME` callsign does not count in
+the collisions above, so it also settles one: of two accounts that would both
+be `ACFD-JSMITH`, give one a custom callsign and the other gets that name.
 
 Otherwise only accounts the sync manages get one: never an LMR bridge's gateway login,
 a guest, a guest event's login or an account made by hand. The Users page

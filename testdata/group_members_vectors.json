@@ -1,0 +1,568 @@
+{
+  "spec": "docs/GROUP_MEMBERS.md (group members, version 1)",
+  "notes": [
+    "hex is the PLAINTEXT packet (0x4D or 0x4E and its body); on the wire it travels inside the secure session (0x44).",
+    "decoded is absent for a packet the receiver must ignore; an empty list is left out of decoded.",
+    "Names, results and units keep their order on the wire. A client must build each request with a decoded part byte for byte."
+  ],
+  "vectors": [
+    {
+      "name": "request_list",
+      "direction": "client-\u003eserver",
+      "hex": "4d010001000000003c00",
+      "decoded": {
+        "version": 1,
+        "request_id": 1,
+        "op": 0,
+        "channel": 60
+      },
+      "expect": "the server lists the group on channel 60"
+    },
+    {
+      "name": "request_invite",
+      "direction": "client-\u003eserver",
+      "hex": "4d010002010000003c020007434841524c49450005425241564f",
+      "decoded": {
+        "version": 1,
+        "request_id": 2,
+        "op": 1,
+        "channel": 60,
+        "names": [
+          "CHARLIE",
+          "BRAVO"
+        ]
+      },
+      "expect": "the server invites the two units"
+    },
+    {
+      "name": "request_invite_partner_and_utf8",
+      "direction": "client-\u003eserver",
+      "hex": "4d01ffff01000027100200164d65646963203220284578616d706c652046697265290009c38971756970652037",
+      "decoded": {
+        "version": 1,
+        "request_id": 65535,
+        "op": 1,
+        "channel": 10000,
+        "names": [
+          "Medic 2 (Example Fire)",
+          "Équipe 7"
+        ]
+      },
+      "expect": "a partner agency's unit carries its name; lengths count bytes"
+    },
+    {
+      "name": "request_remove",
+      "direction": "client-\u003eserver",
+      "hex": "4d010004020000003c010005425241564f",
+      "decoded": {
+        "version": 1,
+        "request_id": 4,
+        "op": 2,
+        "channel": 60,
+        "names": [
+          "BRAVO"
+        ]
+      },
+      "expect": "the server takes BRAVO out"
+    },
+    {
+      "name": "request_other_version",
+      "direction": "client-\u003eserver",
+      "hex": "4d020002010000003c020007434841524c49450005425241564f",
+      "expect": "ignored: no answer"
+    },
+    {
+      "name": "request_truncated",
+      "direction": "client-\u003eserver",
+      "hex": "4d010002010000003c020007434841524c4945000542524156",
+      "expect": "ignored: no answer"
+    },
+    {
+      "name": "request_too_many_names",
+      "direction": "client-\u003eserver",
+      "hex": "4d010002010000003c330007434841524c49450005425241564f",
+      "expect": "ignored: no answer"
+    },
+    {
+      "name": "list_for_the_maker",
+      "direction": "server-\u003eclient",
+      "hex": "4e010001000000003c0001000200010000020d0005414c504841000005425241564f",
+      "decoded": {
+        "version": 1,
+        "request_id": 1,
+        "op": 0,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 2,
+        "page_index": 0,
+        "page_count": 1,
+        "units": [
+          {
+            "flags": 13,
+            "name": "ALPHA"
+          },
+          {
+            "flags": 0,
+            "name": "BRAVO"
+          }
+        ]
+      },
+      "expect": "complete: this phone, ALPHA, made the group; BRAVO is in it and offline"
+    },
+    {
+      "name": "list_for_a_member",
+      "direction": "server-\u003eclient",
+      "hex": "4e010007000000003c000000020001000002050014414c50484120284578616d706c652046697265290c0009c38971756970652037",
+      "decoded": {
+        "version": 1,
+        "request_id": 7,
+        "op": 0,
+        "channel": 60,
+        "status": 0,
+        "flags": 0,
+        "units_total": 2,
+        "page_index": 0,
+        "page_count": 1,
+        "units": [
+          {
+            "flags": 5,
+            "name": "ALPHA (Example Fire)"
+          },
+          {
+            "flags": 12,
+            "name": "Équipe 7"
+          }
+        ]
+      },
+      "expect": "complete: no MAKER flag, so no adding or removing; the maker is of another agency"
+    },
+    {
+      "name": "invited",
+      "direction": "server-\u003eclient",
+      "hex": "4e010002010000003c00010003000102000100030d0005414c504841000005425241564f060007434841524c4945",
+      "decoded": {
+        "version": 1,
+        "request_id": 2,
+        "op": 1,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 3,
+        "page_index": 0,
+        "page_count": 1,
+        "results": [
+          0,
+          1
+        ],
+        "units": [
+          {
+            "flags": 13,
+            "name": "ALPHA"
+          },
+          {
+            "flags": 0,
+            "name": "BRAVO"
+          },
+          {
+            "flags": 6,
+            "name": "CHARLIE"
+          }
+        ]
+      },
+      "expect": "complete: CHARLIE was invited and is waiting, BRAVO is a member already"
+    },
+    {
+      "name": "every_invite_result",
+      "direction": "server-\u003eclient",
+      "hex": "4e010008010000003c000100010001040001020300010d0005414c504841",
+      "decoded": {
+        "version": 1,
+        "request_id": 8,
+        "op": 1,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 1,
+        "page_index": 0,
+        "page_count": 1,
+        "results": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "units": [
+          {
+            "flags": 13,
+            "name": "ALPHA"
+          }
+        ]
+      },
+      "expect": "complete: invited, a member already, asked a moment ago, not available"
+    },
+    {
+      "name": "every_remove_result",
+      "direction": "server-\u003eclient",
+      "hex": "4e010009020000003c0001000100010300030400010d0005414c504841",
+      "decoded": {
+        "version": 1,
+        "request_id": 9,
+        "op": 2,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 1,
+        "page_index": 0,
+        "page_count": 1,
+        "results": [
+          0,
+          3,
+          4
+        ],
+        "units": [
+          {
+            "flags": 13,
+            "name": "ALPHA"
+          }
+        ]
+      },
+      "expect": "complete: taken out, not in the group, made the group"
+    },
+    {
+      "name": "not_available",
+      "direction": "server-\u003eclient",
+      "hex": "4e010003000000003d010000000001000000",
+      "decoded": {
+        "version": 1,
+        "request_id": 3,
+        "op": 0,
+        "channel": 61,
+        "status": 1,
+        "flags": 0,
+        "units_total": 0,
+        "page_index": 0,
+        "page_count": 1
+      },
+      "expect": "complete: status 1, no live group there that this phone is in"
+    },
+    {
+      "name": "not_the_maker",
+      "direction": "server-\u003eclient",
+      "hex": "4e010005010000003c020000000001000000",
+      "decoded": {
+        "version": 1,
+        "request_id": 5,
+        "op": 1,
+        "channel": 60,
+        "status": 2,
+        "flags": 0,
+        "units_total": 0,
+        "page_index": 0,
+        "page_count": 1
+      },
+      "expect": "complete: status 2, only the maker can invite"
+    },
+    {
+      "name": "two_pages_0",
+      "direction": "server-\u003eclient",
+      "hex": "4e010006010000003c0001003200020100002b040016552d30303020284578616d706c65204167656e637929040016552d30303120284578616d706c65204167656e637929040016552d30303220284578616d706c65204167656e637929040016552d30303320284578616d706c65204167656e637929040016552d30303420284578616d706c65204167656e637929040016552d30303520284578616d706c65204167656e637929040016552d30303620284578616d706c65204167656e637929040016552d30303720284578616d706c65204167656e637929040016552d30303820284578616d706c65204167656e637929040016552d30303920284578616d706c65204167656e637929040016552d30313020284578616d706c65204167656e637929040016552d30313120284578616d706c65204167656e637929040016552d30313220284578616d706c65204167656e637929040016552d30313320284578616d706c65204167656e637929040016552d30313420284578616d706c65204167656e637929040016552d30313520284578616d706c65204167656e637929040016552d30313620284578616d706c65204167656e637929040016552d30313720284578616d706c65204167656e637929040016552d30313820284578616d706c65204167656e637929040016552d30313920284578616d706c65204167656e637929040016552d30323020284578616d706c65204167656e637929040016552d30323120284578616d706c65204167656e637929040016552d30323220284578616d706c65204167656e637929040016552d30323320284578616d706c65204167656e637929040016552d30323420284578616d706c65204167656e637929040016552d30323520284578616d706c65204167656e637929040016552d30323620284578616d706c65204167656e637929040016552d30323720284578616d706c65204167656e637929040016552d30323820284578616d706c65204167656e637929040016552d30323920284578616d706c65204167656e637929040016552d30333020284578616d706c65204167656e637929040016552d30333120284578616d706c65204167656e637929040016552d30333220284578616d706c65204167656e637929040016552d30333320284578616d706c65204167656e637929040016552d30333420284578616d706c65204167656e637929040016552d30333520284578616d706c65204167656e637929040016552d30333620284578616d706c65204167656e637929040016552d30333720284578616d706c65204167656e637929040016552d30333820284578616d706c65204167656e637929040016552d30333920284578616d706c65204167656e637929040016552d30343020284578616d706c65204167656e637929040016552d30343120284578616d706c65204167656e637929040016552d30343220284578616d706c65204167656e637929",
+      "decoded": {
+        "version": 1,
+        "request_id": 6,
+        "op": 1,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 50,
+        "page_index": 0,
+        "page_count": 2,
+        "results": [
+          0
+        ],
+        "units": [
+          {
+            "flags": 4,
+            "name": "U-000 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-001 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-002 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-003 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-004 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-005 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-006 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-007 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-008 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-009 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-010 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-011 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-012 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-013 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-014 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-015 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-016 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-017 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-018 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-019 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-020 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-021 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-022 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-023 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-024 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-025 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-026 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-027 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-028 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-029 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-030 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-031 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-032 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-033 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-034 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-035 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-036 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-037 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-038 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-039 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-040 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-041 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-042 (Example Agency)"
+          }
+        ]
+      },
+      "expect": "one of 2 pages of request 6: the same result on both, 50 units in all; append them in page_index order"
+    },
+    {
+      "name": "two_pages_1",
+      "direction": "server-\u003eclient",
+      "hex": "4e010006010000003c00010032010201000007040016552d30343320284578616d706c65204167656e637929040016552d30343420284578616d706c65204167656e637929040016552d30343520284578616d706c65204167656e637929040016552d30343620284578616d706c65204167656e637929040016552d30343720284578616d706c65204167656e637929040016552d30343820284578616d706c65204167656e637929040016552d30343920284578616d706c65204167656e637929",
+      "decoded": {
+        "version": 1,
+        "request_id": 6,
+        "op": 1,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 50,
+        "page_index": 1,
+        "page_count": 2,
+        "results": [
+          0
+        ],
+        "units": [
+          {
+            "flags": 4,
+            "name": "U-043 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-044 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-045 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-046 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-047 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-048 (Example Agency)"
+          },
+          {
+            "flags": 4,
+            "name": "U-049 (Example Agency)"
+          }
+        ]
+      },
+      "expect": "one of 2 pages of request 6: the same result on both, 50 units in all; append them in page_index order"
+    },
+    {
+      "name": "trailing_bytes",
+      "direction": "server-\u003eclient",
+      "hex": "4e010001000000003c0001000200010000020d0005414c504841000005425241564faabb",
+      "decoded": {
+        "version": 1,
+        "request_id": 1,
+        "op": 0,
+        "channel": 60,
+        "status": 0,
+        "flags": 1,
+        "units_total": 2,
+        "page_index": 0,
+        "page_count": 1,
+        "units": [
+          {
+            "flags": 13,
+            "name": "ALPHA"
+          },
+          {
+            "flags": 0,
+            "name": "BRAVO"
+          }
+        ]
+      },
+      "expect": "read as list_for_the_maker: bytes after the units are ignored"
+    },
+    {
+      "name": "other_version",
+      "direction": "server-\u003eclient",
+      "hex": "4e020001000000003c0001000200010000020d0005414c504841000005425241564f",
+      "expect": "ignored"
+    },
+    {
+      "name": "truncated",
+      "direction": "server-\u003eclient",
+      "hex": "4e010001000000003c0001000200010000020d0005414c50484100000542524156",
+      "expect": "ignored"
+    },
+    {
+      "name": "results_beyond_packet",
+      "direction": "server-\u003eclient",
+      "hex": "4e010001000000003c000100020001ff00020d0005414c504841000005425241564f",
+      "expect": "ignored"
+    },
+    {
+      "name": "unit_count_beyond_packet",
+      "direction": "server-\u003eclient",
+      "hex": "4e010001000000003c00010002000100ff020d0005414c504841000005425241564f",
+      "expect": "ignored"
+    },
+    {
+      "name": "page_index_not_below_count",
+      "direction": "server-\u003eclient",
+      "hex": "4e010001000000003c0001000201010000020d0005414c504841000005425241564f",
+      "expect": "ignored"
+    }
+  ]
+}

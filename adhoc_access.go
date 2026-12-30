@@ -21,6 +21,10 @@ package main
 //   - a JOIN by a non-member does not put it on the channel (it hears
 //     nothing there and is told once);
 //   - its always-listen copy is not sent to non-members;
+//   - a member hears it as it hears any channel: tuned to it, or always
+//     listening to it. One that is neither gets nothing (adhocHearersLocked;
+//     before, every member got the audio wherever it was tuned, untagged, so
+//     it played as if it were on the member's own channel);
 //   - a non-member's audio and channel text are not relayed, and nobody
 //     but members gets the group's audio, text or floor packets, checked
 //     where they are sent (a unit tuned to the number before the group was
@@ -37,6 +41,7 @@ package main
 import (
 	"log"
 	"net"
+	"sort"
 	"time"
 )
 
@@ -60,19 +65,51 @@ func (gm *GroupManager) isMember(key, agencyID, user, account string) bool {
 	return ok && (acct == "" || account == "" || acct == account)
 }
 
-// memberKeysOf: the userKeys of the group's creator and members.
-func (gm *GroupManager) memberKeysOf(key string) []string {
-	gm.mu.Lock()
-	defer gm.mu.Unlock()
-	a := gm.adhoc[key]
-	if a == nil {
+// adhocGroupsOfLocked: the live groups c made or accepted, of its own agency
+// or one linked to it now (a partner's group cannot be used without the
+// link), by channel number. Caller holds s.mu.
+func (s *Server) adhocGroupsOfLocked(c *Client) []channelAnnouncement {
+	gm := s.groupMgr
+	if !gm.anyAdhoc() {
 		return nil
 	}
-	out := make([]string, 0, len(a.memberKeys))
-	for k := range a.memberKeys {
-		out = append(out, k)
+	reach := s.mutualAidAgenciesLocked(c.AgencyID)
+	gm.mu.Lock()
+	defer gm.mu.Unlock()
+	var out []channelAnnouncement
+	for key, a := range gm.adhoc {
+		acct, ok := a.memberKeys[userKey(c.AgencyID, c.Username)]
+		if reach[agencyFromKey(key)] && (a.isCreator(c.AgencyID, c.Username, c.Account) ||
+			ok && (acct == "" || c.Account == "" || acct == c.Account)) {
+			out = append(out, channelAnnouncement{a.channel, a.name, "ad-hoc group"})
+		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].channel < out[j].channel })
 	return out
+}
+
+// adhocHearersLocked calls fn for each member of the group on key (channel
+// number ch) that hears it now: signed in, and tuned to the channel or always
+// listening to it. The relay, the listener counts and the member lists all
+// use it, so they agree. A paused radio gateway is left out. Caller holds
+// s.mu (read is enough).
+func (s *Server) adhocHearersLocked(key string, ch int, fn func(k string, c *Client, tuned bool)) {
+	// The record under a member's callsign must be the member's own
+	// account's (another account may take the callsign while the member is
+	// offline): allows checks it.
+	in := s.groupMgr.membersSnapshot(key)
+	if in == nil {
+		return
+	}
+	for k := range in.keys {
+		c := s.clients[k]
+		if c == nil || c.Addr == nil || !in.allows(c) || s.gatewayPaused(c) {
+			continue
+		}
+		if tuned := c.Channel == ch; tuned || containsInt(c.MonitoredChannels, ch) {
+			fn(k, c, tuned)
+		}
+	}
 }
 
 // groupIDAt: the id of the group on key now, or "".

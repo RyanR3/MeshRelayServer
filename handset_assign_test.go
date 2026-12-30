@@ -30,7 +30,7 @@ func hsaServer(t *testing.T) (*Server, *secSink, http.Handler, *secPhone) {
 // callsign offered, or cur when none is; want: the callsign offered.
 func hsaSignIn(t *testing.T, s *Server, sink *secSink, port int, login, pw, cur, want string) *secPhone {
 	t.Helper()
-	p := &secPhone{t: t, s: s, sink: sink, addr: udp(port)}
+	p := &secPhone{t: t, s: s, sink: sink, addr: udp(port), client: "android 4.5.0"}
 	if st := p.signIn(login, "a1", pw); st != 1 {
 		t.Fatalf("sign-in of %s: %d %q", login, st, p.msg)
 	}
@@ -393,17 +393,14 @@ func TestHandsetAssignmentFollowsAccounts(t *testing.T) {
 	if b := doReq(h, "GET", "/api/my-agency/handsets", "a1admin", "").Body.String(); !strings.Contains(b, `"name":"Jane Brown","disabled":true`) || !strings.Contains(b, `"no_report":true`) {
 		t.Fatalf("list: %s", b)
 	}
-	// The person moves: cleared, logged, back to the login name.
+	// The person moves: still theirs.
 	s.users["a1:jsmith2"].Disabled = nil
 	put("jsmith2", `{"new_agency_id":"a2"}`)
 	if s.users["a2:jsmith2"] == nil {
 		t.Fatal("test: the person did not move")
 	}
-	if u := s.users["a1:SD7U9"]; u.HandsetUser != "" || !u.HandsetUserPast || hsaOffer(s, "SD7U9") != "SD7U9" {
+	if u := s.users["a1:SD7U9"]; u.HandsetUser != "jsmith2" || u.HandsetUserAgency != "a2" || hsaOffer(s, "SD7U9") != "SD7U9-BROWN" {
 		t.Fatalf("person moved: %+v", u)
-	}
-	if !activityHas(s, "handset_unassigned", "moved to another agency") {
-		t.Fatal("move not logged")
 	}
 	// The person is deleted.
 	hsaPost(t, h, "a1admin", `{"login":"SD7U9","user":"pjones"}`, 200)
@@ -437,6 +434,7 @@ func TestHandsetAssignPermissions(t *testing.T) {
 	hsaPost(t, h, "a2admin", body, 404)
 	hsaPost(t, h, "a2admin", `{"agency_id":"a1","login":"SD7U1","user":"jsmith"}`, 404) // its own agency only
 	hsaPost(t, h, "a1admin", `{"login":"SD7U1","user":"nobody"}`, 404)
+	hsaPost(t, h, "a1admin", `{"login":"SD7U1","user":"jsmith","user_agency":"a2"}`, 404)
 	hsaPost(t, h, "a1admin", `{"login":"SD7U1","user":"bigboss"}`, 404) // not shown to agency admins
 	hsaPost(t, h, "a1admin", `{"login":"SD7U1","user":"SD7U1"}`, 400)
 	hsaPost(t, h, "a1admin", `{"login":"SD7U1","user":"guest7"}`, 400)

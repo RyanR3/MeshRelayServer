@@ -34,6 +34,7 @@ package main
 //	MESHRELAY_DIRECTORY_TOKEN_FILE file holding its view-only API token
 //	MESHRELAY_DIRECTORY_TOKEN   the token itself (removed from the environment once read)
 //	MESHRELAY_DIRECTORY_CA_FILE PEM certificate(s) of a private CA for that address
+//	MESHRELAY_HANDSET_UPLOAD_URL dashboard address the handsets upload videos to (handset_video.go)
 //	MESHRELAY_SETUP_INVITE_MAX_HOURS longest life of a setup invite, 1-720 (setup_invites.go)
 
 import (
@@ -70,6 +71,7 @@ func applyEnvOverrides(c *Config) {
 	str("MESHRELAY_RECORDING_DIR", &c.RecordingDir)
 	str("MESHRELAY_TRANSCRIBE_DIR", &c.TranscribeDir)
 	str("MESHRELAY_TRANSCRIBE_HELPER_DIR", &c.TranscribeHelperDir)
+	str("MESHRELAY_HANDSET_UPLOAD_URL", &c.HandsetUploadURL)
 	if v := strings.TrimSpace(os.Getenv("MESHRELAY_TRUSTED_PROXIES")); v != "" {
 		c.TrustedProxies = nil
 		for _, p := range strings.Split(v, ",") {

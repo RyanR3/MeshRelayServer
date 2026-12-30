@@ -84,12 +84,12 @@ function navigateTo(pageName) {
             document.getElementById('ma-agency-view').style.display = 'none';
             document.getElementById('ma-superadmin-view').style.display = '';
             fetchMutualAid();
-            fetchAdhocGroups();
         } else {
             document.getElementById('ma-superadmin-view').style.display = 'none';
             document.getElementById('ma-agency-view').style.display = '';
             fetchAgencyMutualAid();
         }
+        fetchAdhocGroups();
     } else if (pageName === 'maps') {
         initMapsPage();
     } else if (pageName === 'channels') {
@@ -2446,6 +2446,7 @@ function showEditUser(username, agency) {
     const phoneCsText = dirOwned ? phoneCallsignText(editingUserData) : '';
     phoneCs.style.display = phoneCsText ? '' : 'none';
     phoneCs.value = phoneCsText;
+    showEditCallsign();
     document.getElementById('editAgency').disabled = dirOwned;
     document.getElementById('editAgency').title = dirTip;
     document.getElementById('editNewPassword').disabled = dirOwned;
@@ -2460,7 +2461,7 @@ function showEditUser(username, agency) {
 // setting is off. Plain text: callers escape it.
 function phoneCallsignText(user) {
     if (!user) return '';
-    if (user.phone_callsign) return 'Phone callsign: ' + user.phone_callsign;
+    if (user.phone_callsign) return 'Phone callsign: ' + user.phone_callsign + (user.custom_callsign === user.phone_callsign ? ' (custom)' : '');
     if (user.phone_callsign_none) return 'Phone callsign: login name (' + user.phone_callsign_none + ')';
     return '';
 }
@@ -2476,6 +2477,53 @@ function phoneCallsignLine(user) {
     return `<div class="phone-callsign" title="${escapeHtml(tip)}" style="font-size:12px; color:${user.phone_callsign ? '#58A6FF' : '#8B949E'};">${escapeHtml(t)}</div>`;
 }
 
+// --- Custom callsign (custom_callsign.go) ---
+
+// postCallsign sets (or, preview, tries) an account's custom callsign; ''
+// is the automatic one.
+function postCallsign(agency, username, callsign, preview) {
+    const body = { username, callsign, preview };
+    if (currentRole === 'super_admin') body.agency_id = agency;
+    return fetch('/api/my-agency/callsign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    }).then(r => r.json().then(data => {
+        if (!r.ok || data.error) throw new Error(data.error || `Server error (${r.status})`);
+        return data;
+    }));
+}
+
+function showEditCallsign() {
+    const u = editingUserData;
+    // Guests, gateway logins and dashboard-only dispatchers have none.
+    const can = !!u && !u.guest_expires_at && !u.lmr_gateway && u.role !== 'dispatch';
+    document.getElementById('editCallsignBox').style.display = can ? '' : 'none';
+    document.getElementById('editCallsignMode').value = can && u.custom_callsign ? 'custom' : 'auto';
+    document.getElementById('editCallsign').value = (can && u.custom_callsign) || '';
+    editCallsignModeChanged();
+}
+
+function editCallsignModeChanged() {
+    const u = editingUserData || {};
+    const custom = document.getElementById('editCallsignMode').value === 'custom';
+    document.getElementById('editCallsign').style.display = custom ? '' : 'none';
+    const auto = u.custom_callsign ? u.callsign_automatic : u.phone_callsign;
+    document.getElementById('editCallsignHint').textContent = custom
+        ? (u.custom_callsign_why ? `Not in use: ${u.custom_callsign_why}. ` : '')
+          + `Letters A-Z, digits and -. Every phone signed in with this login gets it, so use it for a login with one phone. Automatic would be ${auto || 'the login name'}.`
+        : `Automatic: ${auto || 'the login name, or what was typed on the phone'}.`;
+}
+
+// editedCallsign: the callsign chosen in the Edit dialog ('' automatic), or
+// null when it was not changed.
+function editedCallsign() {
+    if (document.getElementById('editCallsignBox').style.display === 'none') return null;
+    const cs = document.getElementById('editCallsignMode').value === 'custom'
+        ? document.getElementById('editCallsign').value.trim().toUpperCase() : '';
+    return cs === ((editingUserData && editingUserData.custom_callsign) || '') ? null : cs;
+}
+
 function saveUserEdits() {
     const name = document.getElementById('editName').value.trim();
     const newUsername = document.getElementById('editUsername').value.trim();
@@ -2483,6 +2531,12 @@ function saveUserEdits() {
 
     if (!newUsername) {
         showStatus('user-status', 'Username cannot be empty', 'warning');
+        return;
+    }
+    const callsign = editedCallsign();
+    if (document.getElementById('editCallsignBox').style.display !== 'none' && document.getElementById('editCallsignMode').value === 'custom'
+        && !document.getElementById('editCallsign').value.trim()) {
+        document.getElementById('editCallsignHint').textContent = 'Type a callsign, or choose Automatic.';
         return;
     }
 
@@ -2510,10 +2564,19 @@ function saveUserEdits() {
     if (clash && !confirm(clash + '\n\nMove anyway?')) return;
 
     const agencyParam = editingAgency ? `?agency=${encodeURIComponent(editingAgency)}` : '';
-    fetch(`/api/users/${encodeURIComponent(editingUsername)}${agencyParam}`, {
+    // The callsign first: a refusal keeps the dialog open with the reason and
+    // nothing else is saved.
+    const target = editingUserData;
+    let callsignSaved = '';
+    const first = callsign === null ? Promise.resolve()
+        : postCallsign(editingAgency, editingUsername, callsign, false).then(() => { if (target) target.custom_callsign = callsign; callsignSaved = 'The callsign was saved, the rest was not: '; });
+    first.then(() => fetch(`/api/users/${encodeURIComponent(editingUsername)}${agencyParam}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
+    }), err => {
+        document.getElementById('editCallsignHint').textContent = err.message;
+        throw err;
     })
     .then(r => r.text().then(text => ({ status: r.status, ok: r.ok, body: text })))
     .then(({ status, ok, body }) => {
@@ -2539,8 +2602,8 @@ function saveUserEdits() {
         fetchUsers();
     })
     .catch(err => {
-        showStatus('user-status', `Failed to update user: ${err.message}`, 'error');
-        addLog(`Failed to update user: ${err.message}`, 'error');
+        showStatus('user-status', `Failed to update user: ${callsignSaved}${err.message}`, 'error');
+        addLog(`Failed to update user: ${callsignSaved}${err.message}`, 'error');
     });
 }
 
@@ -3300,13 +3363,17 @@ function renderBuilderList(wrap, existingHtml, addBuilder) {
 let maBuilderSeq = 0;                 // unique id for each new-patch builder
 const maBuilders = {};                // builderId -> Set(agencyId)
 
-// --- Ad-hoc groups (Mutual Aid page, super admin) ---------------------------
-// GET /api/adhoc-groups lists the live ones; DELETE
-// /api/adhoc-groups/{agency}/{channel} dissolves one.
+// --- Ad-hoc groups (Mutual Aid page) ----------------------------------------
+// GET /api/adhoc-groups lists the live ones with their units; DELETE
+// /api/adhoc-groups/{agency}/{channel} dissolves one (super admin); more units
+// are invited, or one taken out, with adhoc_members.go.
+
+let adhocGroups = [];
+let adhocAdd = null;   // { group, people, picked } while the dialog is open
 
 function fetchAdhocGroups() {
     const list = document.getElementById('adhoc-list');
-    if (!list || currentRole !== 'super_admin') return;
+    if (!list || (currentRole !== 'super_admin' && currentRole !== 'agency_admin')) return;
     fetch('/api/adhoc-groups')
         .then(r => r.json())
         .then(groups => renderAdhocGroups(Array.isArray(groups) ? groups : []))
@@ -3322,7 +3389,9 @@ function renderAdhocGroups(groups) {
         return;
     }
     groups.sort((a, b) => String(a.agency_id).localeCompare(String(b.agency_id)) || a.channel - b.channel);
-    list.innerHTML = groups.map(g => {
+    adhocGroups = groups;
+    list.innerHTML = groups.map((g, i) => {
+        const units = (g.units || []).map((u, j) => `<span class="adhoc-unit${u.invited ? ' pending' : ''}"${u.online ? '' : ' title="Not signed in now"'}>${escapeHtml(adhocUnitText(u, g))}${u.invited ? ' (invited)' : u.online ? '' : ' (offline)'}${u.creator ? '' : `<button onclick="removeAdhocUnit(${i}, ${j})">${u.invited ? 'Withdraw' : 'Remove'}</button>`}</span>`).join('');
         const since = g.created_at ? new Date(g.created_at).toLocaleString() : '';
         const sub = [mapAgencyLabel(g.agency_id), 'channel ' + g.channel,
             g.created_by ? 'started by ' + g.created_by : '', since ? 'since ' + since : ''].filter(Boolean).join(' · ');
@@ -3330,11 +3399,104 @@ function renderAdhocGroups(groups) {
             <div class="dir-row-text">
                 <span class="dir-row-name">${escapeHtml(g.name || ('Group ' + g.channel))}</span>
                 <span class="dir-row-sub">${escapeHtml(sub)}</span>
+                <div class="adhoc-units">${units}</div>
             </div>
             <div class="dir-row-badges"><span class="dir-badge">${escapeHtml(String(g.members || 0))} member${g.members === 1 ? '' : 's'}</span></div>
-            <button class="btn-secondary adhoc-remove" onclick="removeAdhocGroup(${jsArg(g.agency_id)}, ${jsArg(g.channel)}, ${jsArg(g.name || '')})">Remove</button>
+            <div class="adhoc-actions"><button class="btn-secondary adhoc-add" onclick="showAdhocAdd(${i})">Add members</button>
+            ${currentRole === 'super_admin' ? `<button class="btn-secondary adhoc-remove" onclick="removeAdhocGroup(${jsArg(g.agency_id)}, ${jsArg(g.channel)}, ${jsArg(g.name || '')})">Remove group</button>` : ''}</div>
         </div>`;
     }).join('');
+}
+
+// adhocUnitText: the callsign, with the agency when it is not the group's.
+function adhocUnitText(u, g) {
+    return u.username + (u.agency_id !== g.agency_id ? ` (${u.agency || u.agency_id})` : '');
+}
+
+function adhocCall(g, path, body) {
+    const url = '/api/adhoc-groups/' + encodeURIComponent(g.agency_id) + '/' + encodeURIComponent(g.channel) + path;
+    return fetch(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined)
+        .then(r => r.json().then(d => {
+            if (!r.ok || d.error) throw new Error(d.error || ('Server error ' + r.status));
+            return d;
+        }));
+}
+
+function removeAdhocUnit(i, j) {
+    const g = adhocGroups[i], u = g && (g.units || [])[j];
+    if (!u) return;
+    if (!u.invited && !confirm(`Take ${adhocUnitText(u, g)} out of the group "${g.name || g.channel}"?`)) return;
+    adhocCall(g, '/members/remove', { id: g.id, agency_id: u.agency_id, username: u.username })
+        .then(() => showStatus('adhoc-status', `${adhocUnitText(u, g)} is no longer ${u.invited ? 'invited to' : 'in'} "${g.name || g.channel}"`, 'success'))
+        .catch(err => showStatus('adhoc-status', 'Could not remove: ' + err.message, 'error'))
+        .then(fetchAdhocGroups);
+}
+
+function showAdhocAdd(i) {
+    const g = adhocGroups[i];
+    if (!g) return;
+    adhocAdd = { group: g, people: null, picked: new Set() };
+    document.getElementById('adhoc-add-title').textContent = `Group "${g.name || g.channel}"`;
+    document.getElementById('adhoc-add-search').value = '';
+    document.getElementById('adhoc-add-list').innerHTML = '';
+    document.getElementById('adhoc-add-status').textContent = 'Loading units...';
+    document.getElementById('adhoc-add-send').disabled = true;
+    showModal('adhocAddModal');
+    const target = adhocAdd;
+    adhocCall(g, '/people').then(people => {
+        if (adhocAdd !== target) return;
+        target.people = people.map(p => ({ ...p, key: p.agency_id + ':' + p.username }));
+        renderAdhocPeople();
+    }).catch(err => { if (adhocAdd === target) document.getElementById('adhoc-add-status').textContent = 'Failed to load units: ' + err.message; });
+}
+
+function renderAdhocPeople() {
+    if (!adhocAdd || !adhocAdd.people) return;
+    const words = document.getElementById('adhoc-add-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const own = adhocAdd.group.agency_id;
+    const cmp = (a, b) => (b.agency_id === own) - (a.agency_id === own)
+        || (a.agency || '').localeCompare(b.agency || '') || a.username.localeCompare(b.username);
+    const found = adhocAdd.people.map((p, i) => ({ p, i })).filter(({ p }) => {
+        const t = `${p.username} ${p.agency}`.toLowerCase();
+        return words.every(w => t.includes(w));
+    }).sort((a, b) => cmp(a.p, b.p));
+    const shown = found.slice(0, HS_ASSIGN_SHOWN);
+    document.getElementById('adhoc-add-list').innerHTML = shown.map(({ p, i }) =>
+        `<label><input type="checkbox" ${adhocAdd.picked.has(p.key) ? 'checked' : ''} onchange="pickAdhocPerson(${i}, this.checked)">
+            <span>${escapeHtml(p.username)} <span class="list-hint">${escapeHtml(p.agency || p.agency_id)}${p.invited ? ', invited already: sends it again' : ''}</span></span></label>`).join('')
+        + (found.length > shown.length ? `<div class="list-hint">${found.length - shown.length} more: search to find them</div>` : '');
+    adhocPickedText();
+}
+
+function adhocPickedText() {
+    const n = adhocAdd.picked.size;
+    document.getElementById('adhoc-add-status').textContent = !adhocAdd.people.length ? 'Nobody else is signed in who could be invited.'
+        : n ? `${n} chosen` : 'Choose who to invite.';
+    document.getElementById('adhoc-add-send').disabled = !n;
+}
+
+function pickAdhocPerson(i, on) {
+    const p = adhocAdd.people[i];
+    if (on) adhocAdd.picked.add(p.key); else adhocAdd.picked.delete(p.key);
+    adhocPickedText();
+}
+
+function sendAdhocInvites() {
+    if (!adhocAdd || !adhocAdd.picked.size) return;
+    const g = adhocAdd.group, send = document.getElementById('adhoc-add-send');
+    const members = adhocAdd.people.filter(p => adhocAdd.picked.has(p.key)).map(p => ({ agency_id: p.agency_id, username: p.username }));
+    send.disabled = true;
+    adhocCall(g, '/members', { id: g.id, members }).then(d => {
+        closeModal('adhocAddModal');
+        adhocAdd = null;
+        const missing = d.not_online || [];
+        showStatus('adhoc-status', `Invited ${d.invited} unit${d.invited === 1 ? '' : 's'} to "${g.name || g.channel}"`
+            + (missing.length ? `. Not signed in any more: ${missing.join(', ')}` : ''), missing.length ? 'warning' : 'success');
+        fetchAdhocGroups();
+    }).catch(err => {
+        send.disabled = false;
+        document.getElementById('adhoc-add-status').textContent = err.message;
+    });
 }
 
 function removeAdhocGroup(agency, channel, name) {
@@ -7411,8 +7573,13 @@ const HS_ACTIONS = [
     ['none', 'None'], ['night_mode', 'Night mode'], ['speak_channel', 'Speak channel'],
     ['repeat_last', 'Repeat last transmission'], ['out_of_service', 'Out of service'],
     ['always_listen', 'Always listen'], ['next_channel', 'Next channel'],
-    ['previous_channel', 'Previous channel'], ['flashlight', 'Flashlight'], ['body_cam', 'Body cam']
+    ['previous_channel', 'Previous channel'], ['flashlight', 'Flashlight'], ['body_cam', 'Body cam'],
+    ['contacts', 'Contacts (direct talk)'], ['dual', 'Dual PTT (channel B)']
 ];
+// The lists of contacts and dual are worked with the channel knob, whose tap
+// picks, so the tap cannot open them; dual goes on a press only, as a hold of
+// its key talks on channel B (handsetActionOn in handsets.go).
+const hsActionsFor = (id) => HS_ACTIONS.filter(([a]) => a === 'contacts' ? id !== 'key_knob_tap' : a !== 'dual' || id.endsWith('_press'));
 const HS_PORTS = { rtsp: 8554, rtsps: 8554, rtmp: 1935, srt: 8890 };
 // The port SRT and RTMP streams are read back on (handset_viewer.go).
 const HS_READ_PORTS = { rtsp: 8554, rtsps: 8322 };
@@ -7479,6 +7646,9 @@ function fetchHandsetList() {
         .catch(() => {});
 }
 
+// A cell with an action: what it says on the left, its button on the right.
+const hsActCell = (text, button, cls = '') => `<td class="hs-act ${cls}"><div class="hs-cell"><div class="hs-text">${text}</div>${button}</div></td>`;
+
 function renderHandsetList(a) {
     const body = document.getElementById('hs-table-body');
     const empty = document.getElementById('hs-empty');
@@ -7488,25 +7658,31 @@ function renderHandsetList(a) {
     hsListAgency = a.agency_id || '';
     empty.style.display = list.length ? 'none' : '';
     body.innerHTML = list.map((h, i) => {
+        const becomes = h.online && h.callsign_offered && h.callsign_offered !== h.callsign
+            ? `<div class="list-hint">becomes ${escapeHtml(h.callsign_offered)}</div>` : '';
         const person = h.assigned
-            ? `${escapeHtml(h.assigned.name || h.assigned.username)}<div class="list-hint">${escapeHtml(h.assigned.username)}${h.assigned.disabled ? ' (disabled)' : ''}</div>`
+            ? `${escapeHtml(h.assigned.name || h.assigned.username)}<div class="list-hint">${escapeHtml(h.assigned.username)}${h.assigned.agency ? ', ' + escapeHtml(h.assigned.agency) : ''}${h.assigned.disabled ? ' (disabled)' : ''}</div>`
               + (h.assigned_why ? `<div class="hs-flag" title="${escapeHtml(h.assigned_why)}">name not shown</div>`
-                : h.online && h.callsign_offered && h.callsign_offered !== h.callsign
-                    ? `<div class="list-hint">becomes ${escapeHtml(h.callsign_offered)}</div>` : '')
-            : '<span class="list-hint">Nobody</span>';
-        const assign = `<td>${person}<button class="btn-secondary btn-sm hs-assign-btn" onclick="showHandsetAssign(${i})">${h.assigned ? 'Change' : 'Assign'}</button></td>`;
-        if (h.no_report) {
-            return `<tr><td>${escapeHtml(h.login)}</td>${assign}<td colspan="7"><span class="list-hint">Not heard from since the server started</span></td><td><span class="status-dot-offline"></span> Offline</td></tr>`;
+                : becomes)
+            : '<span class="list-hint">Nobody</span>' + becomes;
+        const assign = hsActCell(person, `<button class="btn-secondary btn-sm hs-assign-btn" onclick="showHandsetAssign(${i})">${h.assigned ? 'Change' : 'Assign'}</button>`);
+        // The custom name (custom_callsign.go) and what it would be without it.
+        const custom = h.custom_callsign_why
+            ? `<div class="hs-flag" title="${escapeHtml(h.custom_callsign_why)}">custom name ${escapeHtml(h.custom_callsign)} not in use</div>`
+            : h.custom_callsign ? `<div class="list-hint">custom name (automatic: ${escapeHtml(h.callsign_automatic || h.login)})</div>` : '';
+        const user = hsActCell(escapeHtml(h.login) + (h.callsign && h.callsign !== h.login
+            ? `<div class="list-hint">${escapeHtml(h.callsign)}</div>` : '') + custom,
+            `<button class="btn-secondary btn-sm hs-name-btn" onclick="showHandsetName(${i})">Change name</button>`);
+        if (h.no_report) {   // no body cam videos to ask for either
+            return `<tr>${user}${assign}<td colspan="7"><span class="list-hint">Not heard from since the server started</span></td><td><span class="status-dot-offline"></span> Offline</td></tr>`;
         }
-        const user = escapeHtml(h.login) + (h.callsign && h.callsign !== h.login
-            ? `<div class="list-hint">${escapeHtml(h.callsign)}</div>` : '');
         const model = escapeHtml([h.make, h.model].filter(Boolean).join(' ')) +
             (h.android ? `<div class="list-hint">Android SDK ${escapeHtml(h.android)}</div>` : '');
         const app = escapeHtml(h.app) + (h.vc ? ` <span class="list-hint">(${escapeHtml(h.vc)})</span>` : '');
         const batt = `${escapeHtml(h.batt)}%${h.chg ? ' <span class="list-hint">charging</span>' : ''}`;
         const net = escapeHtml(HS_NET[h.net] || h.net || '') +
             (h.net && h.net !== 'none' ? ` <span class="list-hint">signal ${escapeHtml(h.sig)}/4</span>` : '');
-        const cam = escapeHtml(HS_CAM[h.cam] || h.cam || '');
+        const cam = handsetCamCell(h, i);
         let prof = h.profile ? 'Version ' + escapeHtml(h.profile) : 'None';
         if (h.profile !== a.version) {
             prof += ` <span class="hs-flag" title="The agency's profile is ${a.version ? 'version ' + escapeHtml(a.version) : 'removed'}; the handset gets it at its next report">not current</span>`;
@@ -7514,21 +7690,216 @@ function renderHandsetList(a) {
         const seen = h.last_seen ? new Date(h.last_seen) : null;
         const seenText = seen ? `<span title="${escapeHtml(seen.toLocaleString())}">${escapeHtml(timeSince(seen))}</span>` : '';
         const status = h.online ? '<span class="status-dot-online"></span> Online' : '<span class="status-dot-offline"></span> Offline';
-        return `<tr><td>${user}</td>${assign}<td>${model}</td><td>${app}</td><td>${batt}</td><td>${net}</td><td>${cam}</td><td>${prof}</td><td>${seenText}</td><td>${status}</td></tr>`;
+        return `<tr>${user}${assign}<td>${model}</td><td>${app}</td><td>${batt}</td><td>${net}</td>${cam}<td>${prof}</td><td>${seenText}</td><td>${status}</td></tr>`;
     }).join('');
 }
 
+// --- A handset's body cam videos (handset_video.go) ---
+// The admin asks, the handset's user answers on the handset; with a yes the
+// recordings are listed and the chosen ones come to the server one by one, to
+// be downloaded from here. File names come from the handset: escaped.
+
+let hvOpen = null;   // { login, agency, picked: Set, data, drawn } while the window is open
+let hvPoll = null;
+
+function handsetCamCell(h, i) {
+    const cam = escapeHtml(HS_CAM[h.cam] || h.cam || ''), v = h.video;
+    if (!v) return `<td>${cam}</td>`;
+    // With an access or copies the window stays useful whatever the handset does.
+    const off = v.why && !v.state && !v.items;
+    const note = v.state === 'open' ? 'access\u00a0open' : v.state === 'asking' ? 'waiting\u00a0for an\u00a0answer' : v.items ? v.items + '\u00a0here' : '';
+    return hsActCell(cam + (note ? `<div class="list-hint">${escapeHtml(note)}</div>` : ''),
+        `<button class="btn-secondary btn-sm hs-video-btn" onclick="showHandsetVideo(${i})"${off ? ` disabled title="${escapeHtml(v.why)}"` : ''}>Videos</button>`, 'hs-cam');
+}
+
+function showHandsetVideo(i) {
+    const h = hsList[i];
+    if (!h) return;
+    hvOpen = { login: h.login, agency: hsListAgency, picked: new Set(), data: null, drawn: {} };
+    document.getElementById('hv-title').textContent = 'Handset ' + h.login + (h.callsign && h.callsign !== h.login ? ' (' + h.callsign + ')' : '');
+    for (const id of ['hv-access', 'hv-list', 'hv-items']) document.getElementById(id).innerHTML = '';
+    hvSay('Loading...');
+    showModal('handsetVideoModal');
+    hvFetch();
+    if (!hvPoll) {
+        hvPoll = setInterval(() => {
+            if (!hvOpen || !document.getElementById('handsetVideoModal').classList.contains('active')) {
+                clearInterval(hvPoll); hvPoll = null; hvOpen = null;
+                return;
+            }
+            hvFetch();
+        }, 2000);
+    }
+}
+
+function hvSay(text) { document.getElementById('hv-status').textContent = text || ''; }
+
+function hvFetch() {
+    const target = hvOpen;
+    const latest = latestLoad('handset-video');
+    fetch('/api/my-agency/handsets/video?login=' + encodeURIComponent(target.login)
+        + (currentRole === 'super_admin' ? '&agency=' + encodeURIComponent(target.agency) : ''))
+        .then(r => r.json())
+        .then(data => {
+            if (hvOpen !== target || !latest()) return;
+            if (data.error) { hvSay(data.error); return; }
+            if (!target.data) hvSay('');
+            hvRender(data);
+        })
+        .catch(() => {});
+}
+
+function hvPost(action, extra) {
+    const target = hvOpen;
+    if (!target) return Promise.resolve();
+    const body = Object.assign({ login: target.login }, extra || {});
+    if (currentRole === 'super_admin') body.agency_id = target.agency;
+    hvSay('');
+    return fetch('/api/my-agency/handsets/video/' + action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (hvOpen !== target) return;
+            if (data.error) { hvSay(data.error); return; }
+            latestLoad('handset-video');   // an older answer on its way is not drawn over this one
+            if (action === 'fetch') target.picked.clear();
+            hvRender(data);
+        })
+        .catch(err => { if (hvOpen === target) hvSay('Failed: ' + err.message); });
+}
+
+const hvRequest = () => hvPost('request');
+const hvEnd = () => hvPost('end');
+const hvRefresh = () => hvPost('list');
+const hvGet = () => hvPost('fetch', { files: [...hvOpen.picked] });
+function hvRemove(n) {
+    const it = hvOpen && hvOpen.data.items[n];
+    if (!it) return;
+    if (it.state === 'ready' && !it.downloaded && !confirm('Delete the server\'s copy? It has not been downloaded. The recording stays on the handset.')) return;
+    hvPost('remove', { item: it.item });
+}
+function hvPick(n, on) {
+    const f = hvOpen && hvOpen.data.files[n];
+    if (!f) return;
+    if (on) hvOpen.picked.add(f.id); else hvOpen.picked.delete(f.id);
+    hvBar();
+}
+function hvPickAll(on) {
+    const here = hvHere();
+    hvOpen.picked = new Set(on ? hvOpen.data.files.filter(f => !f.why && !here.has(f.id)).map(f => f.id) : []);
+    hvOpen.drawn.list = '';
+    hvRender(hvOpen.data);
+}
+const hvHere = () => new Set(hvOpen.data.items.filter(it => it.state !== 'failed').map(it => it.file));
+
+function hvSize(n) {
+    if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    return Math.ceil(n / 1024) + ' KB';
+}
+function hvLength(s) {
+    if (!s) return '';
+    const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), p = (v) => String(v).padStart(2, '0');
+    return h ? `${h}:${p(m)}:${p(s % 60)}` : `${m}:${p(s % 60)}`;
+}
+
+// Draws a part only when it changed, so scrolling and ticking are not disturbed.
+function hvDraw(part, html) {
+    if (hvOpen.drawn[part] === html) return;
+    hvOpen.drawn[part] = html;
+    const el = document.getElementById('hv-' + part);
+    const box = el.querySelector('.hv-scroll'), top = box ? box.scrollTop : 0;
+    el.innerHTML = html;
+    if (box && el.querySelector('.hv-scroll')) el.querySelector('.hv-scroll').scrollTop = top;
+}
+
+function hvRender(d) {
+    hvOpen.data = d;
+    const left = `${Math.floor(d.seconds / 60) || 0}:${String((d.seconds || 0) % 60).padStart(2, '0')}`;
+    if (d.state === 'open') {
+        hvDraw('access', `<div>Access is open for another ${left} (asked by ${escapeHtml(d.by)}).${d.online ? '' : ' The handset is offline right now.'}</div>`
+            + '<button class="btn-secondary btn-sm" onclick="hvEnd()">End access</button>');
+    } else if (d.state === 'asking') {
+        hvDraw('access', `<div>${d.shown ? 'The question is on the handset\'s screen.' : (d.seconds > 108 ? 'Reaching the handset...' : 'The question is not on the handset\'s screen yet: it may be in use, or its screen off.')} Waiting for an answer, ${left} left.</div>`
+            + '<button class="btn-secondary btn-sm" onclick="hvEnd()">Withdraw</button>');
+    } else {
+        const why = d.why || (d.wait ? 'It can be asked again in a few seconds.' : '');
+        const last = d.last ? 'Last request: ' + d.last + '.' : '';
+        hvDraw('access', `<div>${escapeHtml(last)}${last && why ? '<br>' : ''}${escapeHtml(why)}</div>`
+            + `<button class="btn-primary btn-sm" id="hv-request" onclick="hvRequest()"${why ? ' disabled' : ''}>Request video access</button>`);
+    }
+
+    const here = hvHere();
+    const ids = new Set(d.files.map(f => f.id));
+    for (const id of [...hvOpen.picked]) if (!ids.has(id) || here.has(id)) hvOpen.picked.delete(id);
+    if (d.state !== 'open') {
+        hvDraw('list', '');
+    } else if (d.list === 'ready') {
+        const rows = d.files.map((f, n) => {
+            const off = f.why || (here.has(f.id) ? 'Already below.' : '');
+            const when = f.start ? new Date(f.start).toLocaleString() : 'Time unknown';
+            return `<label class="hv-row"><input type="checkbox"${off ? ' disabled' : ''}${hvOpen.picked.has(f.id) ? ' checked' : ''} onchange="hvPick(${n}, this.checked)">
+                <span class="hv-name">${escapeHtml(when)}${f.duration ? ' <span class="list-hint">length ' + hvLength(f.duration) + '</span>' : ''}<div class="list-hint">${escapeHtml(f.name)}${off ? ' - ' + escapeHtml(off) : ''}</div></span>
+                <span class="hv-size">${hvSize(f.size)}</span></label>`;
+        }).join('');
+        hvDraw('list', '<h3>On the handset</h3>' + (rows ? `<div class="hv-scroll">${rows}</div>` : '<p class="list-hint">No recordings on the handset.</p>')
+            + (d.cut ? '<p class="list-hint">Older recordings on the handset are not shown.</p>' : '')
+            + `<div class="hv-bar"><span id="hv-total"></span>${rows ? '<button class="btn-secondary btn-sm" onclick="hvPickAll(true)">All</button><button class="btn-secondary btn-sm" onclick="hvPickAll(false)">None</button>' : ''}`
+            + '<button class="btn-secondary btn-sm" onclick="hvRefresh()">Refresh list</button>'
+            + (rows ? '<button class="btn-primary btn-sm" id="hv-get" onclick="hvGet()">Get from handset</button>' : '') + '</div>');
+        hvBar();
+    } else {
+        hvDraw('list', '<h3>On the handset</h3><p class="list-hint">' + (d.list === 'failed' ? 'The handset did not send its list.' : 'Reading the list of recordings...') + '</p>'
+            + (d.list === 'failed' ? '<div class="hv-bar"><button class="btn-secondary btn-sm" onclick="hvRefresh()">Try again</button></div>' : ''));
+    }
+
+    const items = d.items.map((it, n) => {
+        let state = '', act = '';
+        if (it.state === 'queued') state = 'Queued' + (it.why ? ', ' + escapeHtml(it.why) : '');
+        else if (it.state === 'asked') state = 'Starting...';
+        else if (it.state === 'uploading') {
+            const pct = it.size ? Math.floor(100 * it.got / it.size) : 0;
+            state = `Uploading ${pct}%${it.why ? ', ' + escapeHtml(it.why) : ''}<progress max="100" value="${pct}"></progress>`;
+        } else if (it.state === 'failed') state = 'Failed: ' + escapeHtml(it.why);
+        else {
+            state = (it.downloaded ? 'Downloaded by ' + escapeHtml(it.downloaded) + '. ' : 'Ready. ') + 'Deleted here at ' + escapeHtml(new Date(it.until).toLocaleString());
+            act = `<a class="btn-primary btn-sm" href="/api/my-agency/handsets/video/file/${encodeURIComponent(it.item)}" download>Download</a>`;
+        }
+        return `<div class="hv-row"><span class="hv-name">${escapeHtml(it.name)}<div class="list-hint">${state}</div></span><span class="hv-size">${hvSize(it.size)}</span><span class="hv-acts">${act}
+            <button class="btn-secondary btn-sm" onclick="hvRemove(${n})">${/^(ready|failed)$/.test(it.state) ? 'Remove' : 'Cancel'}</button></span></div>`;
+    }).join('');
+    hvDraw('items', items ? '<h3>On this server</h3><div class="hv-scroll">' + items + '</div>' : '');
+}
+
+// The line under the list: how much is chosen, and over what network it comes.
+function hvBar() {
+    const d = hvOpen.data, total = document.getElementById('hv-total'), get = document.getElementById('hv-get');
+    const picked = d.files.filter(f => hvOpen.picked.has(f.id));
+    const net = HS_NET[d.net] || d.net || 'unknown';
+    const mobile = !['wifi', 'none', ''].includes(d.net || '');
+    if (total) total.textContent = (picked.length ? `${picked.length} chosen, ${hvSize(picked.reduce((a, f) => a + f.size, 0))}. ` : 'Nothing chosen. ')
+        + (d.online ? `Handset network: ${net}.` + (mobile ? ' This uses the handset\'s mobile data.' : '') : 'The handset is offline.');
+    if (get) get.disabled = !picked.length;
+}
+
 // --- Assign a person to a handset (handset_assign.go) ---
-// The admin picks one of the agency's users; the server works out the name
-// the handset gets and says why when it can't have it.
+// The admin picks a person of any agency on the server; the server works out
+// the name the handset gets and says why when it can't have it.
 
 let hsList = [], hsListAgency = '';
-let hsAssign = null;   // { login, user, users } while the dialog is open
+let hsAssign = null;   // { login, agency, user, users } while the dialog is open; user: hsPersonKey or ''
+const HS_ASSIGN_SHOWN = 300;   // people listed at once; the search finds the rest
+
+const hsPersonKey = (agency, login) => agency + '|' + login;   // an agency ID holds no "|"
 
 function showHandsetAssign(i) {
     const h = hsList[i];
     if (!h) return;
-    hsAssign = { login: h.login, agency: hsListAgency, user: h.assigned ? h.assigned.username : '', users: null };
+    hsAssign = { login: h.login, agency: hsListAgency, users: null,
+        user: h.assigned ? hsPersonKey(h.assigned.agency_id || hsListAgency, h.assigned.username) : '' };
     document.getElementById('hs-assign-title').textContent = 'Handset ' + h.login;
     document.getElementById('hs-assign-search').value = '';
     document.getElementById('hs-assign-user').innerHTML = '';
@@ -7536,17 +7907,19 @@ function showHandsetAssign(i) {
     document.getElementById('hs-assign-preview').textContent = 'Loading users...';
     showModal('handsetAssignModal');
     const target = hsAssign;
-    fetch('/api/users?agency=' + encodeURIComponent(hsAssign.agency))
+    fetch('/api/my-agency/handsets/people')
         .then(r => r.json())
         .then(users => {
             if (hsAssign !== target) return;
-            const handsets = new Set(hsList.map(x => x.login));
-            target.users = (Array.isArray(users) ? users : []).filter(u => u.agency_id === target.agency && !u.guest_expires_at
-                && (!handsets.has(u.username) || u.username === target.user))
-                .sort((a, b) => (a.name || a.username).localeCompare(b.name || b.username, undefined, { sensitivity: 'base' }));
+            if (!Array.isArray(users)) throw new Error((users && users.error) || 'no list');
+            const cmp = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' });
+            // The handset's agency first, then the others by name.
+            target.users = users.map(u => ({ ...u, key: hsPersonKey(u.agency_id, u.username) }))
+                .sort((a, b) => (b.agency_id === target.agency) - (a.agency_id === target.agency)
+                    || cmp(a.agency, b.agency) || cmp(a.name || a.username, b.name || b.username));
             // A person this admin's list does not hold (a super admin) stays selectable.
-            if (target.user && !target.users.some(u => u.username === target.user)) {
-                target.users.unshift({ username: target.user, name: (h.assigned && h.assigned.name) || '' });
+            if (target.user && !target.users.some(u => u.key === target.user)) {
+                target.users.unshift({ key: target.user, username: h.assigned.username, name: h.assigned.name || '', agency: h.assigned.agency || '' });
             }
             renderHandsetAssignUsers();
             previewHandsetAssign();
@@ -7559,14 +7932,21 @@ function renderHandsetAssignUsers() {
     const sel = document.getElementById('hs-assign-user');
     const q = document.getElementById('hs-assign-search').value.trim().toLowerCase();
     const opt = (v, text) => `<option value="${escapeHtml(v)}"${v === hsAssign.user ? ' selected' : ''}>${escapeHtml(text)}</option>`;
+    const text = u => (u.name ? `${u.name} (${u.username})` : u.username) + (u.agency ? ` \u2014 ${u.agency}` : '');
+    const words = q.split(/\s+/).filter(Boolean);
+    const found = hsAssign.users.filter(u => { const t = text(u).toLowerCase(); return words.every(w => t.includes(w)); });
+    const list = found.slice(0, HS_ASSIGN_SHOWN);
     // The person chosen stays listed whatever is searched for.
-    sel.innerHTML = opt('', 'Nobody (show the handset\'s login name)') + hsAssign.users
-        .filter(u => !q || u.username === hsAssign.user || (u.name || '').toLowerCase().includes(q) || u.username.toLowerCase().includes(q))
-        .map(u => opt(u.username, (u.name ? `${u.name} (${u.username})` : u.username) + (u.disabled ? ' (disabled)' : ''))).join('');
+    const chosen = hsAssign.users.find(u => u.key === hsAssign.user);
+    if (chosen && !list.includes(chosen)) list.unshift(chosen);
+    sel.innerHTML = opt('', 'Nobody (show the handset\'s login name)') + list.map(u => opt(u.key, text(u))).join('')
+        + (found.length > HS_ASSIGN_SHOWN ? `<option disabled>${found.length - HS_ASSIGN_SHOWN} more: search to find them</option>` : '');
 }
 
 function postHandsetAssign(preview) {
-    const body = { login: hsAssign.login, user: hsAssign.user, preview };
+    const cut = hsAssign.user.indexOf('|');
+    const body = { login: hsAssign.login, user: hsAssign.user.slice(cut + 1), preview };
+    if (cut >= 0) body.user_agency = hsAssign.user.slice(0, cut);
     if (currentRole === 'super_admin') body.agency_id = hsAssign.agency;
     return fetch('/api/my-agency/handsets/assign', {
         method: 'POST',
@@ -7588,7 +7968,7 @@ function previewHandsetAssign() {
         if (!latest() || hsAssign !== target) return;
         const blocked = !!(d.user && d.why);
         text.textContent = blocked ? 'Can\'t be assigned: ' + d.why + '.'
-            : 'The handset will be shown as ' + d.callsign + (d.why ? '. Note: ' + d.why : '') + '.';
+            : 'The handset will be shown as ' + d.callsign + (d.custom ? ` (its custom name; ${d.automatic || d.login} without it)` : '') + (d.why ? '. Note: ' + d.why : '') + '.';
         save.disabled = blocked;
     }).catch(err => { if (latest() && hsAssign === target) text.textContent = err.message; });
 }
@@ -7606,6 +7986,58 @@ function saveHandsetAssign() {
     }).catch(err => {
         save.disabled = false;
         document.getElementById('hs-assign-preview').textContent = err.message;
+    });
+}
+
+// --- A handset's name (custom_callsign.go) ---
+
+let hsName = null;   // { login, agency, custom } while the dialog is open
+
+function showHandsetName(i) {
+    const h = hsList[i];
+    if (!h) return;
+    hsName = { login: h.login, agency: hsListAgency, custom: h.custom_callsign || '' };
+    document.getElementById('hs-name-title').textContent = 'Handset ' + h.login;
+    document.getElementById('hs-name-mode').value = hsName.custom ? 'custom' : 'auto';
+    document.getElementById('hs-name-input').value = hsName.custom;
+    showModal('handsetNameModal');
+    handsetNameChanged();
+}
+
+function handsetNameChosen() {
+    return document.getElementById('hs-name-mode').value === 'custom'
+        ? document.getElementById('hs-name-input').value.trim().toUpperCase() : '';
+}
+
+function handsetNameChanged() {
+    if (!hsName) return;
+    const custom = document.getElementById('hs-name-mode').value === 'custom', cs = handsetNameChosen();
+    const save = document.getElementById('hs-name-save'), text = document.getElementById('hs-name-preview');
+    document.getElementById('hs-name-input').style.display = custom ? '' : 'none';
+    save.disabled = true;
+    const latest = latestLoad('handset-name'), target = hsName;
+    postCallsign(hsName.agency, hsName.login, cs, true).then(d => {
+        if (!latest() || hsName !== target) return;
+        const auto = d.automatic || d.username;
+        text.textContent = custom && !cs ? `Type a name: letters A-Z, digits and -. Automatic is ${auto}.`
+            : d.why ? `Can't be used: ${d.why}.`
+            : `The handset will be shown as ${cs || auto}.` + (cs ? ` Automatic is ${auto}.` : '');
+        save.disabled = custom && !cs || !!d.why;
+    }).catch(err => { if (latest() && hsName === target) text.textContent = err.message; });
+}
+
+function saveHandsetName() {
+    if (!hsName) return;
+    const save = document.getElementById('hs-name-save'), cs = handsetNameChosen(), login = hsName.login;
+    save.disabled = true;
+    postCallsign(hsName.agency, login, cs, false).then(d => {
+        closeModal('handsetNameModal');
+        showStatus('handsets-status', `${login} is shown as ${cs || d.automatic || login}`, 'success');
+        hsName = null;
+        fetchHandsetList();
+    }).catch(err => {
+        save.disabled = false;
+        document.getElementById('hs-name-preview').textContent = err.message;
     });
 }
 
@@ -7641,7 +8073,7 @@ function renderHandsetProfile() {
                 <option value="true"${v === true ? ' selected' : ''}>On</option>
                 <option value="false"${v === false ? ' selected' : ''}>Off</option></select>`;
         } else {
-            valueSel = `<select class="chn-input hs-value" id="hs-value-${s.id}">` + HS_ACTIONS.map(([id, label]) =>
+            valueSel = `<select class="chn-input hs-value" id="hs-value-${s.id}">` + hsActionsFor(s.id).map(([id, label]) =>
                 `<option value="${id}"${v === id ? ' selected' : ''}>${label}</option>`).join('') + '</select>';
         }
         return `<div class="hs-row" data-keys="${s.keys}">
@@ -7675,6 +8107,7 @@ function renderHandsetProfile() {
         <div class="hs-diagram-wrap">${HS_DIAGRAM}</div>
         <div class="hs-grid" id="hs-grid">${rows}</div>
         <div class="list-hint" style="margin-top: 6px;">A key action the handset doesn't offer on that key is ignored by the handset.</div>
+        <div class="list-hint" style="margin-top: 6px;">Dual PTT (channel B): Short click opens the channel list to choose channel B. With dual on, holding this key talks on channel B (the key's own hold action is not used then); a short click reopens the list. Tip: set this key's hold action to None, so a hold with dual off does nothing.</div>
 
         <h4 style="margin: 20px 0 8px;">Body cam</h4>
         <label class="hs-check"><input type="checkbox" id="hs-bc-enabled" ${b.enabled ? 'checked' : ''} onchange="hsBodycamToggle()"> Set up the body cam from the server</label>

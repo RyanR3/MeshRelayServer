@@ -784,7 +784,8 @@ func (p *countsPass) monitors(ch int) map[string][]*Client {
 
 // audience walks what relayAudioOn walks for a talker of agency on ch: the
 // channel record, the agency's always-listen phones, and the partner
-// agencies' records and always-listen phones.
+// agencies' records and always-listen phones; for an ad-hoc group's channel,
+// the group's members on either.
 func (p *countsPass) audience(agency string, ch int) *countsAudience {
 	key := channelKey(agency, ch)
 	if au := p.aud[key]; au != nil {
@@ -796,6 +797,12 @@ func (p *countsPass) audience(agency string, ch int) *countsAudience {
 	channel := s.channels[key]
 	if channel == nil || ch == EmergencyChannel {
 		au.none = true
+		return au
+	}
+	if group := p.group(agency, ch); group != "" {
+		// A private group: its members that hear it, and nobody else on the
+		// number (adhoc_access.go).
+		s.adhocHearersLocked(group, ch, func(_ string, c *Client, _ bool) { p.addPhone(au, c) })
 		return au
 	}
 	channel.mu.RLock()
@@ -827,6 +834,14 @@ func (p *countsPass) audience(agency string, ch int) *countsAudience {
 		au.gateways = map[string]*LMRBridge{}
 	}
 	return au
+}
+
+// group: the key of the ad-hoc group units of agency share on ch, or "".
+func (p *countsPass) group(agency string, ch int) string {
+	if !p.adhoc[ch] {
+		return ""
+	}
+	return p.s.adhocKeyOnLocked(agency, ch)
 }
 
 // consoles: the consoles a frame on (agency, ch) reaches
@@ -867,16 +882,13 @@ func (p *countsPass) value(r *Client, ch int) countVal {
 	if au.none {
 		return countVal{}
 	}
+	if g := p.group(r.AgencyID, ch); g != "" && !p.s.groupMgr.isMember(g, r.AgencyID, r.Username, r.Account) {
+		return countVal{} // a private group r is not in: its talk goes nowhere
+	}
 	self := userKey(r.AgencyID, r.Username)
 	n := len(au.people)
 	if _, in := au.people[self]; in {
 		n--
-	}
-	var extraGw []*LMRBridge
-	if p.adhoc[ch] {
-		extra, gws := p.adhocExtra(r, ch, au, self)
-		n += extra
-		extraGw = gws
 	}
 	if n > 0xFFFF {
 		n = 0xFFFF
@@ -884,16 +896,16 @@ func (p *countsPass) value(r *Client, ch int) countVal {
 	if n < 0 {
 		n = 0
 	}
-	return countVal{n: uint16(n), f: p.flags(r, ch, au, extraGw, self)}
+	return countVal{n: uint16(n), f: p.flags(r, ch, au, self)}
 }
 
 // flags: the RADIO and CONSOLE flags for phone r on channel ch, whose
-// audience is au (extraGw: gateways r's ad-hoc group there adds).
-func (p *countsPass) flags(r *Client, ch int, au *countsAudience, extraGw []*LMRBridge, self string) byte {
+// audience is au.
+func (p *countsPass) flags(r *Client, ch int, au *countsAudience, self string) byte {
 	rc := *r
 	rc.Channel = ch
 	var f byte
-	if p.s.countsMayTalkLocked(&rc) && p.radio(&rc, au, extraGw, self) {
+	if p.s.countsMayTalkLocked(&rc) && p.radio(&rc, au, self) {
 		f |= countsChRadio
 	}
 	for _, c := range p.consoles(au, r.AgencyID, ch) {
@@ -906,55 +918,9 @@ func (p *countsPass) flags(r *Client, ch int, au *countsAudience, extraGw []*LMR
 	return f
 }
 
-// adhocExtra: members of r's ad-hoc group on ch that the channel walk did
-// not reach (relayAudioOn's group pass).
-func (p *countsPass) adhocExtra(r *Client, ch int, au *countsAudience, self string) (int, []*LMRBridge) {
-	s := p.s
-	gkey := s.countsAdhocKeyLocked(r.Username, r.AgencyID, ch)
-	if gkey == "" {
-		return 0, nil
-	}
-	members := s.groupMgr.adhocMembersOf(gkey)
-	if a := s.groupMgr.adhocInfo(gkey); a != nil {
-		members = append(members, a.createdBy)
-	}
-	groupAgency := agencyFromKey(gkey)
-	reach := s.mutualAidAgenciesLocked(groupAgency)
-	seen := map[string]bool{}
-	extra := 0
-	var gws []*LMRBridge
-	for _, u := range members {
-		if u == "" || u == r.Username {
-			continue
-		}
-		mc := s.findClientInAgencies(u, reach, groupAgency)
-		if mc == nil || mc.Addr == nil || s.gatewayPaused(mc) {
-			continue
-		}
-		k := userKey(mc.AgencyID, mc.Username)
-		if k == self || seen[k] {
-			continue
-		}
-		seen[k] = true
-		if _, in := au.people[k]; in {
-			continue
-		}
-		if b := p.gateway(mc); b != nil {
-			if au.gateways[k] == nil {
-				gws = append(gws, b)
-			}
-			continue
-		}
-		if p.person(mc) {
-			extra++
-		}
-	}
-	return extra, gws
-}
-
 // radio: would r's talk on its channel (rc.Channel) go out over a radio or
 // into Zello? r may talk there (the caller checked).
-func (p *countsPass) radio(rc *Client, au *countsAudience, extra []*LMRBridge, self string) bool {
+func (p *countsPass) radio(rc *Client, au *countsAudience, self string) bool {
 	s := p.s
 	if isDirChannel(rc.Channel) {
 		// A linked radio, only while this talker's talk keys it.
@@ -965,11 +931,6 @@ func (p *countsPass) radio(rc *Client, au *countsAudience, extra []*LMRBridge, s
 	ok := func(b *LMRBridge) bool { return b.TxPolicy == LMRTxEveryone || b.mayTransmit(rc.AgencyID, acct) }
 	for k, b := range au.gateways {
 		if k != self && ok(b) {
-			return true
-		}
-	}
-	for _, b := range extra {
-		if ok(b) {
 			return true
 		}
 	}
@@ -1002,40 +963,6 @@ func (s *Server) countsMayTalkLocked(c *Client) bool {
 		return false
 	}
 	return guestsOK || !isGuestAccount(s.accountFor(c), c.AgencyID)
-}
-
-// countsAdhocKeyLocked is findAdhocForSpeaker for a caller holding s.mu.
-func (s *Server) countsAdhocKeyLocked(user, agencyID string, channel int) string {
-	if s.groupMgr == nil {
-		return ""
-	}
-	in := func(key string) bool {
-		a := s.groupMgr.adhocInfo(key)
-		if a == nil {
-			return false
-		}
-		if a.createdBy == user {
-			return true
-		}
-		for _, m := range s.groupMgr.adhocMembersOf(key) {
-			if m == user {
-				return true
-			}
-		}
-		return false
-	}
-	if own := channelKey(agencyID, channel); in(own) {
-		return own
-	}
-	for agency := range s.mutualAidAgenciesLocked(agencyID) {
-		if agency == agencyID {
-			continue
-		}
-		if k := channelKey(agency, channel); in(k) {
-			return k
-		}
-	}
-	return ""
 }
 
 // --- which channels a phone is given ------------------------------------------------
@@ -1087,21 +1014,9 @@ func (s *Server) countsChannelsLocked(c *Client, p *countsPass) []int {
 		}
 	}
 	var extra []int
-	if s.groupMgr != nil {
-		visible := s.mutualAidAgenciesLocked(c.AgencyID)
-		s.groupMgr.mu.Lock()
-		for key, g := range s.groupMgr.adhoc {
-			if visible[agencyFromKey(key)] && (g.createdBy == c.Username || g.members[c.Username]) {
-				extra = append(extra, g.channel)
-			}
-		}
-		s.groupMgr.mu.Unlock()
-		sort.Ints(extra)
-		for _, ch := range extra {
-			add(ch)
-		}
+	for _, g := range s.adhocGroupsOfLocked(c) {
+		add(g.channel)
 	}
-	extra = extra[:0]
 	for _, l := range s.mutualAidLinks {
 		if l.Active && containsString(l.Agencies, c.AgencyID) {
 			extra = append(extra, l.Channel)

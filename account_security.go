@@ -81,6 +81,8 @@ type authSession struct {
 	joined bool
 	// offered: the callsign its sign-in reply carried (phone_callsign.go).
 	offered string
+	// told: it was asked to sign in again for a new callsign (handset_assign.go).
+	told bool
 }
 
 func deviceCred(id string) string { return "dev:" + id }

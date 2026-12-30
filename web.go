@@ -158,7 +158,10 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/clients", s.handleClients).Methods("GET")
 	api.HandleFunc("/channels", s.handleChannels).Methods("GET")
 	api.HandleFunc("/groups", s.requireSuperAdmin(s.handleGroups)).Methods("GET")
-	api.HandleFunc("/adhoc-groups", s.requireSuperAdmin(s.handleAdhocGroups)).Methods("GET")
+	api.HandleFunc("/adhoc-groups", s.requireAdmin(s.handleAdhocGroups)).Methods("GET")
+	api.HandleFunc("/adhoc-groups/{agency}/{channel}/people", s.requireAdmin(s.handleAdhocPeople)).Methods("GET") // adhoc_members.go
+	api.HandleFunc("/adhoc-groups/{agency}/{channel}/members", s.requireAdmin(s.handleAdhocInvite)).Methods("POST")
+	api.HandleFunc("/adhoc-groups/{agency}/{channel}/members/remove", s.requireAdmin(s.handleAdhocRemoveMember)).Methods("POST")
 	api.HandleFunc("/adhoc-groups/{agency}/{channel}", s.requireSuperAdmin(s.handleDissolveAdhocGroup)).Methods("DELETE")
 	// MCX Step 4: get/set a channel's MCX group type.
 	api.HandleFunc("/channel-group-types", s.handleGetChannelGroupTypes).Methods("GET")
@@ -231,7 +234,10 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/my-agency/handset-profile", s.requireAdmin(s.handleUpdateHandsetProfile)).Methods("PUT")
 	api.HandleFunc("/my-agency/handset-profile/clear", s.requireAdmin(s.handleClearHandsetProfile)).Methods("POST")
 	api.HandleFunc("/my-agency/handsets", s.requireAdmin(s.handleGetHandsets)).Methods("GET")
+	api.HandleFunc("/my-agency/handsets/people", s.requireAdmin(s.handleHandsetPeople)).Methods("GET")  // handset_assign.go
 	api.HandleFunc("/my-agency/handsets/assign", s.requireAdmin(s.handleAssignHandset)).Methods("POST") // handset_assign.go
+	s.registerHandsetVideoRoutes(r, api)                                                                // handset_video_web.go
+	api.HandleFunc("/my-agency/callsign", s.requireAdmin(s.handleSetCallsign)).Methods("POST")          // custom_callsign.go
 	api.HandleFunc("/recordings", s.requireDispatchOrAdmin(s.handleListRecordings)).Methods("GET")
 	api.HandleFunc("/recordings/{id}/audio", s.requireDispatchOrAdmin(s.handleRecordingAudio)).Methods("GET")
 	api.HandleFunc("/my-agency/tak/groups", s.requireAdmin(s.handleGetTakGroups)).Methods("GET")
@@ -416,6 +422,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			path == "/api/managed/tak" ||
 			selfEnrollPublicPath(path) || // self_enroll.go: its own session, never this one
 			setupPublicPath(path) || // setup_invites.go: a static page, no session at all
+			path == handsetUploadPath || // handset_video_web.go: a one-time token, no session
 			webGuestPublicPath(path) || // web_guest.go: the event token, never this session
 			path == "/login.html" || path == "/dispatch.html" || path == "/dispatch" || path == "/command" ||
 			path == "/dispatch.js" || path == "/dispatch.css" ||
@@ -873,11 +880,19 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(groups)
 }
 
-// handleAdhocGroups lists the live ad-hoc groups (super admin): they share
-// the 50-98 block with mutual aid, so a full block can be cleared here.
+// handleAdhocGroups lists the live ad-hoc groups with their units (an agency
+// admin: its own agency's): they share the 50-98 block with mutual aid, so a
+// super admin can clear a full block here.
 func (s *Server) handleAdhocGroups(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(s.groupMgr.adhocGroupList())
+	agencyID, isSuper := s.callerAgency(r)
+	if isSuper {
+		agencyID = ""
+	} else if agencyID == "" {
+		writeJSONError(w, http.StatusForbidden, "no agency")
+		return
+	}
+	json.NewEncoder(w).Encode(s.adhocGroupsFor(agencyID))
 }
 
 // handleDissolveAdhocGroup dissolves one ad-hoc group (super admin).

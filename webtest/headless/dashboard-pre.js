@@ -124,8 +124,13 @@ window.__hsList = [
   { login: 'bob', callsign: 'bob', make: 'Siyata', model: 'SD7 <i>x</i>', android: 34, app: '4.4.44', vc: 139,
     batt: 40, chg: false, net: 'lte', sig: 1, cam: 'off', profile: 3, last_seen: new Date(Date.now() - 3600e3).toISOString(), online: false }];
 window.__hsAssigns = [];
+// A handset's body cam videos (handset_video_web.go).
+window.__hvPosts = [];
+window.__hv = { agency_id: 'fire', login: 'alice', callsign: 'alice', online: true, net: 'lte', state: '', shown: false, list: '', files: [], items: [], file_max: 2147483648 };
 window.__adhoc = [
-  { agency_id: 'fire', channel: 52, name: 'Car <b>wash</b>', created_by: 'unit7', created_at: '2026-12-02T10:00:00Z', members: 3 },
+  { agency_id: 'fire', channel: 52, name: 'Car <b>wash</b>', id: 'g1', created_by: 'unit7', created_at: '2026-12-02T10:00:00Z', members: 3, units: [
+      { agency_id: 'fire', agency: 'Fire Dept', username: 'unit7', creator: true, online: true }, { agency_id: 'ems', agency: 'Amb <i>A</i>', username: 'medic<i>9</i>', online: true },
+      { agency_id: 'fire', agency: 'Fire Dept', username: 'unit8', invited: true, online: true }] },
   { agency_id: 'ems', channel: 51, name: 'Ambulance 2', created_by: 'medic1', created_at: '2026-12-02T09:00:00Z', members: 1 }
 ];
 window.__adhocDeletes = [];
@@ -159,6 +164,13 @@ window.fetch = async (url, opts) => {
     if (b.web && b.app) return json({ status: 'ok', id: 'e5', name: b.name, username: 'guest-5', token: 'newapp', channel: 61,
       agency_id: 'event-5', web_token: 'newweb', web_agency_id: 'fire', channels: [61].concat(b.channels) });
     return json({ status: 'ok', id: 'e3', name: b.name, type: 'incident', web_token: 'newtok_-1', channels: b.channels, agency_id: 'fire' });
+  }
+  const aq = url.match(/^\/api\/adhoc-groups\/([^/]+)\/(\d+)\/(people|members|members\/remove)$/);   // adhoc_members.go
+  if (aq && aq[3] === 'people') return json([{ agency_id: 'ems', agency: 'Amb <i>A</i>', username: 'medic1', online: true },
+    { agency_id: 'fire', agency: 'Fire Dept', username: 'x<b>1</b>', online: true }, { agency_id: 'fire', agency: 'Fire Dept', username: 'unit8', invited: true, online: true }]);
+  if (aq) {
+    (window.__adhocPosts = window.__adhocPosts || []).push([url, JSON.parse(opts.body)]);
+    return json(aq[3] === 'members' ? { invited: 2, not_online: ['gone<b>1</b>'] } : { ok: true });
   }
   const am = url.match(/^\/api\/adhoc-groups\/([^/]+)\/(\d+)$/);
   if (am && method === 'DELETE') {
@@ -207,6 +219,22 @@ window.fetch = async (url, opts) => {
     return json(Object.assign({}, window.__hsProfile, { version: window.__hsProfile.version + 1 }));
   }
   if (url.startsWith('/api/my-agency/handset-profile')) { window.__hsURL = url; return json([window.__hsProfile]); }
+  if (url === '/api/my-agency/callsign' && method === 'POST') {   // custom_callsign.go
+    const b = JSON.parse(opts.body);
+    (window.__csPosts = window.__csPosts || []).push(b);
+    const why = b.callsign === 'TAKEN' ? 'TAKEN is already <b>another</b> account\'s callsign' : '';
+    if (why && !b.preview) return new Response(JSON.stringify({ error: 'callsign not changed: ' + why }), { status: 409 });
+    return json({ agency_id: 'fire', username: b.username, callsign: b.callsign, automatic: b.username.toUpperCase(), why, phones: 1 });
+  }
+  if (url.startsWith('/api/my-agency/handsets/video')) {   // handset_video_web.go
+    if (method === 'GET') { window.__hvURL = url; return json(window.__hv); }
+    const b = JSON.parse(opts.body);
+    window.__hvPosts.push([url.split('/').pop(), b]);
+    if (window.__hvRefuse) return new Response(JSON.stringify({ error: window.__hvRefuse }), { status: 409 });
+    if (window.__hvNext) { window.__hv = Object.assign({}, window.__hv, window.__hvNext); window.__hvNext = null; }
+    return json(window.__hv);
+  }
+  if (url === '/api/my-agency/handsets/people') return json(window.__hsUsers || []);
   if (url === '/api/my-agency/handsets/assign' && method === 'POST') {   // handset_assign.go
     const b = JSON.parse(opts.body);
     window.__hsAssigns.push(b);
@@ -214,7 +242,6 @@ window.fetch = async (url, opts) => {
     return json({ agency_id: 'fire', login: b.login, user: b.user, name: b.user ? 'Jane <b>Smith</b>' : '',
       callsign: b.user ? 'BOB-SMITH' : 'BOB', why: b.user === 'clash' ? 'BOB-CLASH is already another account\'s callsign' : '' });
   }
-  if (url.startsWith('/api/users?agency=fire') && window.__hsUsers) return json(window.__hsUsers);
   if (url.startsWith('/api/my-agency/handsets')) return json([{ agency_id: 'fire', agency_name: 'Fire Dept', version: 3, handsets: window.__hsList }]);
   if (url === '/api/channel-images' && method === 'POST') {
     const f = {}; for (const [k, v] of opts.body.entries()) f[k] = typeof v === 'string' ? v : 'file:' + v.name;

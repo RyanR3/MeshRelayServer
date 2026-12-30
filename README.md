@@ -202,13 +202,24 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   after 20 failed sign-ins for the login name.
 
 - **Handset management (docs/HANDSETS.md)**: the dashboard's **Handsets** page sets a profile
-  for an agency's Siyata SD7 handsets (top display, key actions, channel knob, SOS key, each
-  not managed, set, or set and locked) and their body cam stream setup, sent to every handset
+  for an agency's Siyata SD7 handsets (top display, key actions including Contacts and Dual PTT,
+  channel knob, SOS key, each not managed, set, or set and locked) and their body cam stream setup, sent to every handset
   of the agency inside its secure session. The body cam password is write-only (shown as XX).
   The page also lists each handset's last report: model, app version, battery, network, body
-  cam state, applied profile version and whether it is online. A person of the agency can be
-  assigned to a handset there: it is then shown as `SD7U1-SMITH` (handset login and last name)
-  on phones, the console and TAK, with no change on the handset, which reconnects by itself.
+  cam state, applied profile version and whether it is online. A person of any agency on the
+  server can be assigned to a handset there (a label, it gives no access): it is then shown
+  as `SD7U1-SMITH` (handset login and last name) on phones, the console and TAK, with no change
+  on the handset, which reconnects by itself.
+- **Body cam videos from a handset (docs/HANDSET_VIDEO.md)**: an admin asks a handset for its
+  recordings on the Handsets page (**Videos**); its user answers yes or no on the handset. A yes
+  lets the agency's admins list the recordings for an hour and pick some, which the handset
+  uploads to the server over HTTPS, to be downloaded in the browser. Every step is in the
+  activity log.
+- **Custom callsign (docs/IDENTITY.md)**: an admin can give one account's phones a callsign of
+  its own (**Edit** on the Users page, **Change name** on the Handsets page), also on an account
+  the directory manages. It wins over the directory's `AGENCY-NAME` and a handset's
+  `SD7U1-SMITH`; back on **Automatic** those apply again. It is per login: use it for logins
+  with one phone.
 - **Body cam viewer (docs/HANDSETS.md)**: while a handset's body cam is on, the Command console can
   watch it (same access as the unit's position): the stream is relayed by the server itself
   (no media server setting, the stream login never reaches the browser; AAC sound too, muted
@@ -695,6 +706,10 @@ server {
 (nginx's `$proxy_add_x_forwarded_for` works too: the server reads the last entry, the one
 the proxy added.) Restart the server after changing `config.json`.
 
+Handsets upload body cam videos to `/handset-upload` through the same proxy. nginx needs a
+`location` of its own for it, and a proxy with single sign-on in front must let it through
+without one: see docs/HANDSET_VIDEO.md, section 2.
+
 ### Where the server keeps its files
 
 Relative paths in `config.json` (`users_file`, `web_admins_file`, `agencies_file`, ...),
@@ -712,6 +727,9 @@ move the rest:
 - `transcribe_helper_dir`: a folder of speech-to-text helper builds shipped with the server
   (named like the release assets, e.g. `mrtranscribe-linux-amd64`), used instead of
   downloading the helper from the GitHub release. The Docker image sets it.
+- `handset_video_dir`: body cam recordings an admin got from a handset, until they are
+  downloaded (at most 24 hours). Default `handset_video` in the working directory. See
+  docs/HANDSET_VIDEO.md.
 - `web_dir`: the dashboard files. Default `web` in the working directory.
 - `managed`: the name of a platform that installs and updates this server (for example
   `infratak`). The dashboard then does not offer its own update and says who updates the
@@ -785,7 +803,7 @@ An installer can set `MESHRELAY_DIRECTORY_URL` and `MESHRELAY_DIRECTORY_TOKEN_FI
 
 `tak_strict_server_cert` (default `false`): see "How the TAK server is recognised".
 
-`adhoc_group_audio_tag` (default `false`): send ad-hoc group audio channel-tagged to members who are on another channel; leave it off until the phone apps play tagged audio for groups they have not selected.
+`adhoc_group_audio_tag`: retired. It is still accepted and has no effect: an ad-hoc group's audio goes only to members who are on the group's channel or have it on always-listen (see "Ad-hoc groups").
 
 `extended_channels` (default `false`): let the server hand out channel numbers from the
 extension blocks once a block is full: mutual aid and ad-hoc groups 10000-14999 (after
@@ -1072,6 +1090,18 @@ See docs/SETUP_INVITES.md.
 |---|---|---|
 | `setup_invite_max_hours` (`config.json`, Settings API) | `72` | The longest a setup invite may last, in hours (1-720). `MESHRELAY_SETUP_INVITE_MAX_HOURS` overrides it. |
 
+### Body cam videos from handsets
+
+See docs/HANDSET_VIDEO.md. Handsets upload over HTTPS to the dashboard's address, so they
+must be able to reach it; a proxy with single sign-on in front must let `/handset-upload`
+through. The recordings wait in `handset_video_dir`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `handset_upload_url` (`config.json`) | the address the admin's browser uses | The dashboard's address for handsets, `https://host[:port]`. `MESHRELAY_HANDSET_UPLOAD_URL` overrides it. |
+| `handset_video_file_max_mb` (`config.json`, Settings API) | `2048` | The largest recording taken, in MB. |
+| `handset_video_spool_max_mb` (`config.json`, Settings API) | `8192` | The most all recordings waiting on the server may take, in MB. |
+
 ### Server capacity (`max_clients`)
 
 `max_clients` caps the unit records the server holds at once. What counts:
@@ -1152,16 +1182,50 @@ signed in to this server (or belong to an agency with no mutual-aid link,
 which is told the same way), the group is still made and the creator gets a
 text naming up to 5 of them. One login account may have 3 live groups and one agency 10; a group
 that nobody but its creator has joined within 15 minutes is dissolved. Only
-someone who was invited can join a group, matched by exact agency and
+someone who was invited can join a group (the unit that made it or an admin can invite more, below), matched by exact agency and
 callsign (a partner unit using the creator's callsign, or another letter case
 of an invited name, is not a member). A group is private: on its channel a
 unit that is not a member hears nothing when tuned to or always-listening to
 it, its audio and channel text are not relayed, and the phones' history and
 recording download of the channel are for members only and list only that
 group's recordings (a dissolved group's recordings stay on the dashboard).
-Dispatch consoles of the agency hear and record its groups as before. The super admin can list them with
-`GET /api/adhoc-groups` and dissolve one with
-`DELETE /api/adhoc-groups/{agency}/{channel}` (not yet on the dashboard).
+Dispatch consoles of the agency hear and record its groups as before.
+
+A member hears its group like any other channel: when its phone is on the
+group's channel, or has it on always-listen. A member on another channel
+without always-listen hears nothing from the group. (Before, every member
+heard the group wherever it was tuned, as if it were on the member's own
+channel, and turning always-listen off did not stop it.) The listener counts
+and the "who's on this channel" list follow the same rule.
+
+A member stays in the group when its phone restarts or loses its connection:
+every JOIN's reply names the unit's live groups again, so the group is back in
+its channel list without a new invite. "Remove group" on the phone of the unit
+that made the group ends it for everyone; on another member's phone it takes
+that unit out, and it comes back only with a new invite. A group ends at once
+when the last member on its channel signs out and nobody else is in it.
+
+The dashboard's **Mutual Aid** page lists the live groups with their units
+(an agency admin: those its agency's units made; a super admin: all).
+**Add members** invites more units to a group that is on: phones signed in
+now, of the group's agency and its mutual-aid partners. It is the invite the
+phones send when a group is made (0x28), so every app that knows groups shows
+it, and the unit is in once its user accepts. The others notice nothing, and
+the 4 hours a group lives at most are not extended. **Remove** next to a unit takes it out: the
+channel goes from its phone, and it can come back only with a new invite. The
+unit that made the group stays; only a super admin can remove a whole group.
+Both are in the agency's activity log. Browser guests, dispatch consoles and
+radio gateways can't be invited here. The routes: `GET /api/adhoc-groups`,
+`GET .../{agency}/{channel}/people`, `POST .../{agency}/{channel}/members`
+(`{id, members: [{agency_id, username}]}`), `POST .../members/remove`
+(`{id, agency_id, username}`) and, super admin only,
+`DELETE /api/adhoc-groups/{agency}/{channel}`.
+
+The phone that made a group can do the same from the app (Android V4.4.67 or
+later): list who is in the group and who has not answered, invite more units and
+take units out (`docs/GROUP_MEMBERS.md`). Only the maker's phone can change the
+group; the other members can only see who is in it. An invite that was declined
+is no longer waiting, and the unit can be invited again.
 
 ### Recordings and history on the phones
 
@@ -1378,7 +1442,8 @@ otherwise unaffected.
   `max_sessions_per_guest_event`, `max_guest_event_sessions_per_address`, `max_sessions_per_guest`,
   `max_orphan_emergencies_per_account`,
   `agency_share_percent`, `agency_max_clients`, `radio_airtime_per_phone_s`,
-  `radio_max_continuous_s`, `setup_invite_max_hours`. Applied at once and saved to the
+  `radio_max_continuous_s`, `setup_invite_max_hours`, `handset_video_file_max_mb`,
+  `handset_video_spool_max_mb`. Applied at once and saved to the
   file given with `-config`. Paths, ports, bind addresses, TLS files, proxy trust, the SIP
   gateway and debug switches are file-only: a request that changes one is refused (400)
   and changes nothing; sending one back with its current value is accepted.

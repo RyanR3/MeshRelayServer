@@ -61,7 +61,7 @@ func (s *Server) senderClient(claimed string, addr *net.UDPAddr) *Client {
 			return c
 		}
 	}
-	return nil
+	return s.handsetOldNameLocked(agencyID, names[len(names)-1], addr) // handset_rename.go
 }
 
 // senderBlocked reports whether a packet from addr names a callsign that is

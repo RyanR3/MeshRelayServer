@@ -1327,7 +1327,6 @@ func (s *Server) directoryUserSummaryLocked(m map[string]interface{}, u *UserAcc
 			m["directory_callsign"] = r.Callsign
 		}
 	})
-	s.phoneCallsignSummaryLocked(m, u) // phone_callsign.go
 }
 
 // --- accounts linked by hand ------------------------------------------------------------

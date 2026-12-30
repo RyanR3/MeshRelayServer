@@ -656,10 +656,12 @@ function isTalking(agency, user) {
 function locAge(u) { return u.location ? Date.now() - Date.parse(u.location.at) : Infinity; }
 
 // assignedText: the person an admin assigned to a handset (handset_assign.go),
-// "Jane Smith (jsmith)"; '' for any other unit. Plain text: callers escape it.
+// "Jane Smith (jsmith)", with the person's agency when it is not the unit's:
+// "Jane Smith (jsmith), Example Fire"; '' for any other unit. Plain text:
+// callers escape it.
 function assignedText(u) {
     const p = u && u.assigned;
-    return p ? (p.name && p.name !== p.username ? `${p.name} (${p.username})` : p.username) : '';
+    return p ? (p.name && p.name !== p.username ? `${p.name} (${p.username})` : p.username) + (p.agency ? `, ${p.agency}` : '') : '';
 }
 
 function renderUnits() {

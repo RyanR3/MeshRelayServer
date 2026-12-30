@@ -3577,7 +3577,16 @@ body.mp-noscroll { overflow: hidden; }
 .adhoc-hint { color: #8B949E; font-size: 13px; margin: 0 0 12px; max-width: 760px; }
 .adhoc-row { grid-template-columns: minmax(0, 1fr) auto auto; cursor: default; }
 .adhoc-row:hover { background: none; }
-.adhoc-remove { padding: 6px 14px; font-size: 13px; }
+.adhoc-remove, .adhoc-add { padding: 6px 14px; font-size: 13px; }
+.adhoc-row .adhoc-actions { display: flex; gap: 8px; }
+.adhoc-units { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.adhoc-unit { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #30363D; border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+.adhoc-unit.pending { color: #8B949E; border-style: dashed; }
+.adhoc-unit button { background: none; border: 0; padding: 0; color: #8B949E; cursor: pointer; font-size: 12px; }
+.adhoc-unit button:hover, .adhoc-unit button:focus-visible { color: #58A6FF; text-decoration: underline; }
+.adhoc-people { max-height: 280px; overflow-y: auto; margin: 8px 0; }
+.adhoc-people label { display: flex; align-items: center; gap: 8px; padding: 6px 4px; cursor: pointer; }
+.adhoc-people input { width: auto; margin: 0; }
 
 /* Guest event create window: one size whatever is ticked. The body scrolls;
    the title and the Create / Cancel buttons stay in view. */
@@ -3707,8 +3716,56 @@ body.mp-noscroll { overflow: hidden; }
 .hs-inline .chn-input { flex: 1; }
 .hs-check { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 14px; cursor: pointer; }
 .hs-disabled { opacity: 0.45; pointer-events: none; }
-.hs-assign-btn { margin-top: 4px; }
+/* Devices table: a cell with an action has its text on the left and its button
+   at the right edge, so each kind of button forms one column down the table.
+   Everything in a row shares its centre line. */
+.table-scroll:has(> #hs-table) { overflow-x: auto; border-radius: 14px; }
+#hs-table th, #hs-table td { padding-left: 10px; padding-right: 10px; white-space: nowrap; }
+#hs-table tr > :first-child { padding-left: 16px; }
+#hs-table tr > :last-child { padding-right: 16px; }
+#hs-table td { vertical-align: middle; line-height: 20px; }
+#hs-table td.hs-act { padding-right: 24px; }
+#hs-table td.hs-act:nth-child(1) { min-width: 250px; }
+#hs-table td.hs-act:nth-child(2) { min-width: 230px; }
+.hs-cell { display: flex; align-items: center; gap: 12px; }
+.hs-text { flex: 1 1 0; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+/* Body cam: no wider than its longest value, so Videos stays next to it. */
+#hs-table td.hs-cam { width: 1px; }
+.hs-cam .hs-text { flex: 1 0 auto; white-space: nowrap; }
+#hs-table .hs-cam .list-hint { white-space: normal; overflow-wrap: normal; width: min-content; }
+.hs-cell button { flex: none; min-width: 72px; height: 28px; padding: 0 12px; background: transparent; font-family: inherit; line-height: 1; white-space: nowrap; }
+#hs-table .list-hint { display: block; color: #8B949E; font-size: 12px; line-height: 18px; }
+#hs-table button:disabled:hover { background: transparent; color: #8B949E; }
+#hs-table button:disabled, .hv-modal button:disabled { opacity: 0.45; cursor: not-allowed; }
+#hs-table .hs-flag { display: block; width: fit-content; box-sizing: border-box; max-width: 100%; margin: 4px 0 0; line-height: 16px; }
 #hs-assign-user { height: auto; }
+.hv-modal { box-sizing: border-box; width: min(720px, calc(100vw - 24px)); min-width: 0; max-height: calc(100vh - 24px); overflow-y: auto; color-scheme: dark; }
+.hv-modal .modal-actions { margin-top: 20px; }
+.hv-access { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0; font-size: 14px; }
+.hv-access > div { flex: 1 1 260px; min-width: 0; }
+.hv-scroll { max-height: 260px; overflow-y: auto; border: 1px solid #1E2733; border-radius: 8px; }
+.hv-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; font-size: 14px; border-bottom: 1px solid #1E2733; }
+.hv-row:last-child { border-bottom: none; }
+label.hv-row { cursor: pointer; }
+.hv-row input { width: auto; margin: 0; flex: none; }
+.hv-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.hv-size { flex: none; min-width: 64px; text-align: right; color: #8B949E; font-variant-numeric: tabular-nums; }
+.hv-acts { flex: none; display: flex; justify-content: flex-end; gap: 8px; min-width: 172px; }
+.hv-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 16px; font-size: 14px; }
+.hv-bar span { flex: 1 1 200px; }
+.hv-modal .list-hint { color: #8B949E; font-size: 13px; }
+.hv-modal p.list-hint { margin: 8px 0; }
+.hv-modal .btn-sm {
+    display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 28px; padding: 0 12px;
+    border: 1px solid transparent; font-family: inherit; font-weight: 500; line-height: 1; white-space: nowrap; text-decoration: none; flex: none;
+}
+.hv-modal .btn-secondary.btn-sm { border-color: #2A3441; }
+.hv-modal h3 { font-size: 15px; margin: 14px 0 8px; }
+.hv-modal progress { display: block; width: 100%; height: 6px; margin-top: 6px; appearance: none; border: 0; border-radius: 3px; overflow: hidden; background: #2A3441; }
+.hv-modal progress::-webkit-progress-bar { background: #2A3441; }
+.hv-modal progress::-webkit-progress-value { background: #1F6FEB; }
+.hv-modal progress::-moz-progress-bar { background: #1F6FEB; }
+@media (max-width: 600px) { .hv-row { flex-wrap: wrap; } .hv-name { flex-basis: 60%; } .hv-acts { flex-basis: 100%; } .hv-bar span { flex-basis: 100%; } }
 .hs-flag {
     display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
     color: #58A6FF; background: rgba(31, 111, 235, 0.12); border: 1px solid rgba(88, 166, 255, 0.35);

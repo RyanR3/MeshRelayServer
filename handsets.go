@@ -103,6 +103,36 @@ var handsetActions = map[string]bool{
 	"none": true, "night_mode": true, "speak_channel": true, "repeat_last": true,
 	"out_of_service": true, "always_listen": true, "next_channel": true,
 	"previous_channel": true, "flashlight": true, "body_cam": true,
+	"contacts": true, // app V4.4.67; an older app ignores it
+	"dual":     true, // newer than contacts; same
+}
+
+// handsetActionOn: may action be set on the key setting id? The lists of
+// contacts and dual are worked with the channel knob, whose tap picks, so the
+// tap cannot open them. With dual on, a hold of its key talks on channel B: it
+// goes on a press only.
+func handsetActionOn(id, action string) bool {
+	switch action {
+	case "contacts":
+		return id != "key_knob_tap"
+	case "dual":
+		return strings.HasSuffix(id, "_press")
+	}
+	return handsetActions[action]
+}
+
+// fixDualHold turns dual on a hold, which an earlier build accepted, into none
+// in a stored or imported profile, as the handset does. The version stays: the
+// handset has it as none already.
+func (p *HandsetProfile) fixDualHold() {
+	if p == nil || p.SD7 == nil {
+		return
+	}
+	for id, v := range p.SD7.Values {
+		if v == "dual" && strings.HasSuffix(id, "_hold") {
+			p.SD7.Values[id] = "none"
+		}
+	}
 }
 
 // handsetDefaultPorts: the port a protocol uses when none is given.
@@ -196,7 +226,7 @@ func normalizeHandsetProfile(p *HandsetProfile) (*HandsetProfile, error) {
 				sd7.Values[id] = b
 			case handsetAction:
 				a, ok := v.(string)
-				if !ok || !handsetActions[a] {
+				if !ok || !handsetActionOn(id, a) {
 					return nil, fmt.Errorf("setting %s: %q is not a key action that can be set", id, printable(fmt.Sprint(v), 40))
 				}
 				sd7.Values[id] = a
@@ -402,6 +432,9 @@ type HandsetReport struct {
 	// (handset_viewer.go). Kept only on the session's client record, never
 	// in the device list, on disk or in a log; "" when absent or invalid.
 	URL string `json:"url,omitempty"`
+	// Video: the version of the video access packets the app knows
+	// (docs/HANDSET_VIDEO.md); 0 = none, it is never asked.
+	Video int `json:"video,omitempty"`
 }
 
 // ParseHandsetReport parses the body after the type byte. Unknown fields are
@@ -427,6 +460,7 @@ func ParseHandsetReport(data []byte) (*HandsetReport, error) {
 		Cam     string   `json:"cam"`
 		Profile float64  `json:"profile"`
 		URL     string   `json:"url"`
+		Video   float64  `json:"video"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, errors.New("handset report is not valid JSON")
@@ -458,6 +492,7 @@ func ParseHandsetReport(data []byte) (*HandsetReport, error) {
 		Cam:     str(raw.Cam),
 		Profile: uint32(clamp(raw.Profile, 0, math.MaxUint32)),
 		URL:     validReportURL(raw.URL), // an invalid address is left out, the rest kept
+		Video:   int(clamp(raw.Video, 0, 255)),
 	}, nil
 }
 
@@ -503,7 +538,8 @@ type handsetEntry struct {
 	Callsign string
 	Report   HandsetReport
 	At       time.Time
-	addr     string // the session that sent it
+	addr     string // the session that sent it, or its next one (joined)
+	joined   bool   // Callsign and addr are a later sign-in's (handset_rename.go)
 }
 
 type handsetStore struct {
@@ -550,6 +586,27 @@ func (h *handsetStore) pruneLocked(agency string, now time.Time) {
 	}
 	if len(m) == 0 {
 		delete(h.agencies, agency)
+	}
+}
+
+// get returns a copy of login's entry.
+func (h *handsetStore) get(agency, login string) (handsetEntry, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e := h.agencies[agency][strings.ToLower(login)]; e != nil && e.Login == login {
+		return *e, true
+	}
+	return handsetEntry{}, false
+}
+
+// moved: login's handset signed in as callsign at addr. Its last report stays.
+func (h *handsetStore) moved(agency, login, callsign, addr string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e := h.agencies[agency][strings.ToLower(login)]; e != nil && e.Login == login {
+		cp := *e // list hands out copies; entries are replaced, not changed
+		cp.Callsign, cp.addr, cp.joined = callsign, addr, true
+		h.agencies[agency][strings.ToLower(login)] = &cp
 	}
 }
 
@@ -680,8 +737,10 @@ func (s *Server) pushHandsetProfile(agencyID string) int {
 //      (an agency admin: its own agency; a super admin: every agency, or ?agency=)
 // PUT  /api/my-agency/handset-profile        {agency_id (super admin), sd7, bodycam}
 // POST /api/my-agency/handset-profile/clear  {agency_id (super admin)}
+// GET  /api/my-agency/handsets/people        (handset_assign.go)
 // POST /api/my-agency/handsets/assign        (handset_assign.go)
 // GET  /api/my-agency/handsets               [{agency_id, agency_name, version, handsets[]}]
+// .../handsets/video...                      (handset_video_web.go)
 //
 // The body cam password and SRT passphrase are write-only: a read says only
 // whether one is set ("pass_set", "passphrase_set"); a save without the field
@@ -936,6 +995,13 @@ type handsetJSON struct {
 	CallsignOffered string             `json:"callsign_offered"`
 	AssignedWhy     string             `json:"assigned_why"`
 	NoReport        bool               `json:"no_report,omitempty"`
+	// The custom callsign (custom_callsign.go; "" none), the name without it,
+	// and why it can't be used.
+	Custom    string `json:"custom_callsign,omitempty"`
+	Automatic string `json:"callsign_automatic,omitempty"`
+	CustomWhy string `json:"custom_callsign_why,omitempty"`
+	// Its body cam videos (handset_video.go).
+	Video *handsetVideoSummary `json:"video,omitempty"`
 }
 
 type agencyHandsetsJSON struct {
@@ -964,8 +1030,10 @@ func (s *Server) handleGetHandsets(w http.ResponseWriter, r *http.Request) {
 	for _, v := range views {
 		entries := s.handsets.list(v.id, now)
 		ah := agencyHandsetsJSON{AgencyID: v.id, AgencyName: v.name, Version: v.version, Handsets: []handsetJSON{}}
+		videoOf := map[string]int{}
 		s.mu.RLock()
 		for _, e := range entries {
+			videoOf[e.Login] = e.Report.Video
 			ah.Handsets = append(ah.Handsets, handsetJSON{
 				Login: e.Login, Callsign: e.Callsign, Make: e.Report.Make, Model: e.Report.Model,
 				Android: e.Report.Android, App: e.Report.App, VC: e.Report.VC, Batt: e.Report.Batt,
@@ -976,6 +1044,10 @@ func (s *Server) handleGetHandsets(w http.ResponseWriter, r *http.Request) {
 		}
 		ah.Handsets = s.addAssignmentsLocked(v.id, ah.Handsets)
 		s.mu.RUnlock()
+		for i := range ah.Handsets {
+			h := &ah.Handsets[i]
+			h.Video = s.handsetVideoSummaryOf(v.id, h, videoOf[h.Login])
+		}
 		sort.Slice(ah.Handsets, func(i, j int) bool {
 			return strings.ToLower(ah.Handsets[i].Login) < strings.ToLower(ah.Handsets[j].Login)
 		})
@@ -984,12 +1056,13 @@ func (s *Server) handleGetHandsets(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
-// handsetOnlineLocked: the session that sent the entry's report is still
-// signed in as the same callsign. Caller holds s.mu.
+// handsetOnlineLocked: the session that sent the entry's report (or the
+// handset's next one) is still signed in as the same callsign. Caller holds
+// s.mu.
 func (s *Server) handsetOnlineLocked(agency string, e handsetEntry) bool {
 	if _, ok := s.authenticatedAddrs[e.addr]; !ok {
 		return false
 	}
 	c := s.clients[userKey(agency, e.Callsign)]
-	return c != nil && c.HandsetReported && c.Addr != nil && c.Addr.String() == e.addr
+	return c != nil && (c.HandsetReported || e.joined) && c.Addr != nil && c.Addr.String() == e.addr
 }

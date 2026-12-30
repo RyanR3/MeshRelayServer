@@ -415,6 +415,7 @@ func checkImportAgency(a *Agency) (*Agency, error) {
 	// The handset profile goes with the agency (handsets.go), checked like
 	// a save from the dashboard.
 	if a.HandsetProfile != nil {
+		a.HandsetProfile.fixDualHold()
 		p, err := normalizeHandsetProfile(a.HandsetProfile)
 		if err != nil {
 			return nil, fmt.Errorf("handset profile: %v", err)
@@ -495,6 +496,20 @@ func checkImportUser(u *UserAccount) (*UserAccount, error) {
 	}
 	if u.HandsetUser != "" && !validFreeText(u.HandsetUser, 200) {
 		return nil, errors.New("the person assigned to the handset is not valid")
+	}
+	if u.HandsetUserAgency != "" && (u.HandsetUser == "" || validateAgencyID(u.HandsetUserAgency) != nil) {
+		return nil, errors.New("the agency of the person assigned to the handset is not valid")
+	}
+	if len(u.HandsetNames) > handsetNamesMax {
+		return nil, errors.New("too many former handset callsigns")
+	}
+	for _, n := range u.HandsetNames {
+		if !validHandsetCallsign(n) {
+			return nil, errors.New("a former handset callsign is not valid")
+		}
+	}
+	if u.CustomCallsign != "" && !validHandsetCallsign(u.CustomCallsign) {
+		return nil, errors.New("the custom callsign is not valid")
 	}
 	if len(u.Devices) > migrationMaxDevice {
 		return nil, errors.New("too many phone keys")
@@ -1307,7 +1322,7 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 		}
 	}
 
-	importHandsetLinks(newUsers) // handset_assign.go
+	unassigned := importHandsetLinks(newUsers) // handset_assign.go
 
 	// Backups, then the writes.
 	stamp := now.Format("20060102-150405")
@@ -1377,6 +1392,9 @@ func (s *Server) applyImport(p *exportPayload, opt migrationOptions, importer, b
 				s.floorOn.Store(it.key, m)
 			}
 		}
+	}
+	for _, h := range unassigned {
+		s.activityLog.Add("handset_unassigned", h.login, h.person+" is no longer assigned to this handset: the account is not on this server (user import)", h.agency)
 	}
 	// Phones of a replaced account: a session whose credential (the password,
 	// or its phone key) is no longer valid in the imported account ends, as

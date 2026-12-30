@@ -238,6 +238,10 @@
     renderUnits(); pop.innerHTML = unitPopup('ag|Medic5');
     ok(/Jane <i>Smith<\/i> \(jsmith\)/.test(rowOf('Medic5').textContent) && /Assigned to Jane <i>Smith<\/i> \(jsmith\)/.test(pop.textContent)
        && !pop.querySelector('i') && !/Assigned/.test(unitPopup('ag|Engine1')), 'assigned person in the units list and popup');
+    med.assigned = { username: 'jsmith', name: 'Jane Smith', agency_id: 'x', agency: 'EMS <u>Co</u>' };
+    pop.innerHTML = unitPopup('ag|Medic5'); renderUnits();
+    ok(/Jane Smith \(jsmith\), EMS <u>Co<\/u>/.test(rowOf('Medic5').textContent) && /Assigned to Jane Smith \(jsmith\), EMS <u>Co<\/u>/.test(pop.textContent)
+       && !pop.querySelector('u'), 'assigned person of another agency: the agency is named');
     delete med.assigned; renderUnits();
     const gpop = document.createElement('div'); gpop.innerHTML = unitPopup('ag|Gateway1');
     const gbtn = [...gpop.querySelectorAll('.popup-actions button')].find(b => b.textContent.trim() === 'Talk to unit');
@@ -807,6 +811,24 @@
     sock.push(upd);
     await wait(50);
     window.__bc.relay = '';
+    sock.push(window.__UPDATE_FOR_TEST);
+    await wait(50);
+
+    // A handset's callsign changed (handset_rename.go): the list, the map and
+    // the talker have the new name only.
+    const ren = (from, to, person) => { const d = JSON.parse(JSON.stringify(window.__UPDATE_FOR_TEST));
+      const c = (d.data || d).clients.find(x => x.username === 'Medic5'); c.username = to; if (person) c.assigned = person; return d; };
+    sock.push(ren('', 'Medic5-SMITH', { username: 'jsmith', name: 'Jane Smith' }));
+    sock.push({ type: 'talk', agency: 'ag', channel: 3, user: 'Medic5-SMITH' });
+    await wait(300);
+    const named = n => units.filter(u => u.username === n).length + (markers.has('ag|' + n) ? 1 : 0);
+    ok(named('Medic5-SMITH') === 2 && /Jane Smith/.test(document.getElementById('units-list').textContent), 'renamed handset: listed and on the map with its person');
+    await wait(1500);
+    sock.push(ren('', 'Medic5-NEW'));
+    for (let i = 0; i < 3; i++) { sock.push({ type: 'talk', agency: 'ag', channel: 3, user: 'Medic5-NEW' }); await wait(100); }
+    await wait(300);
+    ok(named('Medic5-NEW') === 2 && named('Medic5-SMITH') === 0 && !/SMITH|Jane Smith/.test(document.getElementById('units-list').textContent), 'renamed handset: nothing under the old name');
+    ok([...talkState.values()].map(t => t.user).join() === 'Medic5-NEW', 'renamed handset: one talker: ' + [...talkState.values()].map(t => t.user).join());
     sock.push(window.__UPDATE_FOR_TEST);
     await wait(50);
 
