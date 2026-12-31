@@ -22,15 +22,15 @@ func finishesInTime(t *testing.T, what string, fn func()) {
 	}
 }
 
-func TestLeaveLastAdhocMemberDoesNotDeadlock(t *testing.T) {
+func TestLeaveKeepsAdhocGroup(t *testing.T) {
 	s, _ := groupTestServer(t, "creator")
 	s.activityLog = NewActivityLog(t.TempDir()+"/activity.json", 100)
-	s.groupMgr.CreateAdhoc("ag:0", 0, "Temp", GroupTypePreconfigured, "creator", 0)
+	s.groupMgr.CreateAdhoc("ag:0", 0, "Temp", GroupTypePreconfigured, "creator")
 
 	addr := s.clients[userKey("ag", "creator")].Addr
-	finishesInTime(t, "last member leaving an ad-hoc group", func() { s.handleLeave(addr) })
-	if s.groupMgr.adhocInfo("ag:0") != nil {
-		t.Fatalf("empty ad-hoc group should be dissolved")
+	finishesInTime(t, "the only member of an ad-hoc group signing out", func() { s.handleLeave(addr) })
+	if s.groupMgr.adhocInfo("ag:0") == nil {
+		t.Fatalf("the group ended although nobody removed it")
 	}
 }
 
@@ -65,14 +65,14 @@ func TestTimeoutWhileHoldingFloorDoesNotDeadlock(t *testing.T) {
 	}
 }
 
-func TestTimeoutOfLastAdhocMemberDoesNotDeadlock(t *testing.T) {
+func TestTimeoutKeepsAdhocGroup(t *testing.T) {
 	s, _ := groupTestServer(t, "creator")
 	s.activityLog = NewActivityLog(t.TempDir()+"/activity.json", 100)
-	s.groupMgr.CreateAdhoc("ag:0", 0, "Temp", GroupTypePreconfigured, "creator", 0)
+	s.groupMgr.CreateAdhoc("ag:0", 0, "Temp", GroupTypePreconfigured, "creator")
 	s.clients[userKey("ag", "creator")].LastHeartbeat = time.Now().Add(-time.Minute)
 
-	finishesInTime(t, "last ad-hoc member timing out", s.checkHeartbeats)
-	if s.groupMgr.adhocInfo("ag:0") != nil {
-		t.Fatalf("empty ad-hoc group should be dissolved")
+	finishesInTime(t, "the only ad-hoc member timing out", s.checkHeartbeats)
+	if s.groupMgr.adhocInfo("ag:0") == nil {
+		t.Fatalf("the group ended although nobody removed it")
 	}
 }

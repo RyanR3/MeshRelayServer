@@ -5,12 +5,8 @@ package main
 
 import (
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/gorilla/mux"
 )
 
 func adhocServer(t *testing.T) (*Server, *secSink, *net.UDPAddr) {
@@ -39,29 +35,25 @@ func TestAdhocGroupsHaveAQuota(t *testing.T) {
 	}
 }
 
-// A group nobody joins is dissolved, and the super admin can dissolve any.
+// A group nobody else joined, however old, stays; the super admin can end any.
 func TestAdhocGroupsAreReleased(t *testing.T) {
 	s, _, a := adhocServer(t)
+	s.webSessions = map[string]*WebSession{}
+	addTestSession(s, "super", "root", "super_admin", "")
 	s.handleGroupCreateAdhoc(&GroupCreateAdhoc{Creator: "unit1", GroupName: "lonely"}, a)
 	s.groupMgr.mu.Lock()
 	for _, g := range s.groupMgr.adhoc {
-		g.createdAt = time.Now().Add(-adhocNoJoinExpire - time.Minute)
+		g.createdAt = time.Now().Add(-30 * 24 * time.Hour)
 	}
 	s.groupMgr.mu.Unlock()
-	s.groupMgr.Tick()
-	if n := len(s.groupMgr.adhocGroupList()); n != 0 {
-		t.Fatalf("%d unjoined groups survived", n)
-	}
-	s.handleGroupCreateAdhoc(&GroupCreateAdhoc{Creator: "unit1", GroupName: "x"}, a)
+	s.adhocPrune()
+	s.floor.Tick()
 	list := s.groupMgr.adhocGroupList()
 	if len(list) != 1 {
-		t.Fatal("group not created")
+		t.Fatalf("%d groups: an old group nobody joined must stay", len(list))
 	}
-	r := mux.NewRouter()
-	r.HandleFunc("/adhoc-groups/{agency}/{channel}", s.handleDissolveAdhocGroup).Methods("DELETE")
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest("DELETE", "/adhoc-groups/a1/"+itoa(list[0]["channel"].(int)), nil))
-	if rec.Code != http.StatusOK || len(s.groupMgr.adhocGroupList()) != 0 {
+	rec := doReq(s.webHandler(), "DELETE", "/api/adhoc-groups/a1/"+itoa(list[0]["channel"].(int)), "super", "")
+	if rec.Code != 200 || len(s.groupMgr.adhocGroupList()) != 0 {
 		t.Fatalf("dissolve: %d, %d left", rec.Code, len(s.groupMgr.adhocGroupList()))
 	}
 }
@@ -86,17 +78,11 @@ func TestUninvitedAcceptIsRefused(t *testing.T) {
 	key := channelKey("a1", ch)
 	s.handleGroupInviteResponse(&GroupInviteResponse{Channel: ch, User: "unit3", Accept: true}, u3)
 	s.handleGroupInviteResponse(&GroupInviteResponse{Channel: ch, User: "peer", Accept: true}, peer)
-	for _, m := range s.groupMgr.adhocMembersOf(key) {
-		if m == "unit3" || m == "peer" {
-			t.Fatalf("uninvited %q joined the group", m)
-		}
+	if got := amUnits(s, false); got != "a1:unit1" || s.groupMgr.isMember(key, "a2", "peer", "a2:peer") {
+		t.Fatalf("an uninvited unit joined the group: %s", got)
 	}
 	s.handleGroupInviteResponse(&GroupInviteResponse{Channel: ch, User: "unit2", Accept: true}, u2)
-	found := false
-	for _, m := range s.groupMgr.adhocMembersOf(key) {
-		found = found || m == "unit2"
-	}
-	if !found {
+	if !s.groupMgr.isMember(key, "a1", "unit2", "a1:unit2") {
 		t.Fatal("the invited member could not join")
 	}
 }

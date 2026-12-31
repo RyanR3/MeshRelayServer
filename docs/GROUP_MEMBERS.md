@@ -116,8 +116,7 @@ The server also answers status 1 to an op it does not know.
 **INVITE** sends GROUP_INVITE (0x28) to each unit that can be invited, as making
 the group does: a phone signed in now, of the maker's agency or of one linked to
 it by mutual aid. Radio gateways, dispatch consoles and browser guests cannot be
-invited (result 3). Nothing changes for the other members, and the time at which
-the group ends (at most 4 hours after it was made) does not change.
+invited (result 3). Nothing changes for the other members.
 
 A unit that has not answered can be asked again after 30 seconds (result 0, and
 its phone shows the invite again). A unit that declined is no longer waiting,
@@ -130,7 +129,10 @@ withdrawn: accepting it later does nothing. Its phone is not told. A name that
 fits two units (two partner agencies of the same name) takes nobody out.
 
 To end the whole group the maker sends GROUP_DISBAND (0x2B), as before. The same
-packet from another member takes that member out of the group.
+packet from another member takes that member out of the group; when it was the
+last member, the group ends. A member leaves in no other way: one that signs out,
+loses its connection or is on another channel stays in the list, without the
+ONLINE bit. A group has no time limit.
 
 INVITE and REMOVE are written to the agency's activity log with the maker's
 callsign, like the dashboard's.

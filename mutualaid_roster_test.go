@@ -104,20 +104,12 @@ func TestAdhocGroupAudioReachesPartnerAgencyMember(t *testing.T) {
 	s := linkedServer(t)
 	s.groupMgr = NewGroupManager(s)
 	key := channelKey("a1", 10)
-	s.groupMgr.CreateAdhoc(key, 10, "Task Force", GroupTypePreconfigured, "u1", 0)
+	s.groupMgr.CreateAdhoc(key, 10, "Task Force", GroupTypePreconfigured, "u1")
 	s.groupMgr.addMember(key, "a2", "u2") // u2 is in a2, a linked agency
 
-	got := s.groupMgr.adhocMembersOf(key)
-	found := false
-	for _, m := range got {
-		if m == "u2" {
-			found = true
-		}
+	if !s.groupMgr.isMember(key, "a2", "u2", "") {
+		t.Fatal("u2 not recorded as a member")
 	}
-	if !found {
-		t.Fatalf("u2 not recorded as a member: %v", got)
-	}
-	t.Logf("OK: cross-agency member recorded, members=%v", got)
 }
 
 // Partner users must be labelled with their agency; own-agency users must not.
@@ -170,7 +162,7 @@ func TestFindAdhocForSpeakerBothDirections(t *testing.T) {
 	s := linkedServer(t)
 	s.groupMgr = NewGroupManager(s)
 	key := channelKey("a1", 10) // created by u1 in agency a1
-	s.groupMgr.CreateAdhoc(key, 10, "Task Force", GroupTypePreconfigured, "medic1", 0)
+	s.groupMgr.CreateAdhoc(key, 10, "Task Force", GroupTypePreconfigured, "medic1")
 	s.groupMgr.addMember(key, "a2", "engine7") // invited from partner agency a2
 
 	// Creator speaking, from its own agency.

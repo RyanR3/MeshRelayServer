@@ -205,6 +205,21 @@ func takPosUID(server, agency, user string) string {
 	return takPosUIDPrefix + hex.EncodeToString(sum[:12])
 }
 
+// takPosUIDOfLocked: the uid c's dot has on TAK maps when its agency sends
+// positions of units like c, else "". It has one only while it reports a
+// position, is in service and its own TAK client is not there. Caller holds
+// s.mu.
+func (s *Server) takPosUIDOfLocked(server string, c *Client) string {
+	a := s.agencies[c.AgencyID]
+	if a == nil || a.TakPositions == nil || !a.TakPositions.Enabled || c.Addr == nil || isConsoleAddr(c.Addr) {
+		return ""
+	}
+	if guest := isWebGuestAddr(c.Addr); guest && a.TakPositions.NoGuests || !guest && a.TakPositions.NoApp {
+		return ""
+	}
+	return takPosUID(server, c.AgencyID, c.Username)
+}
+
 // takPosItem is one dot as sent: everything the CoT needs.
 type takPosItem struct {
 	UID, Callsign, Color string

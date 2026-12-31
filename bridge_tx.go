@@ -273,12 +273,22 @@ func (s *Server) bridgeTxAllowed(client *Client, now time.Time) bool {
 // phone has (bridgeTxAllowed), so a stuck console PTT cannot hold a radio
 // keyed either. The console is told once per lockout, as a phone is.
 func (s *Server) consoleRadioTimeOK(src *Client, addr *net.UDPAddr, now time.Time) bool {
+	return s.consoleKeyTimeOK(src, addr, now, "keying a radio")
+}
+
+// consoleTimeOK is the same limit for a console in another web app on a
+// channel that keys no radio: a stuck button there is not in sight.
+func (s *Server) consoleTimeOK(src *Client, addr *net.UDPAddr, now time.Time) bool {
+	return s.consoleKeyTimeOK(src, addr, now, "talking")
+}
+
+func (s *Server) consoleKeyTimeOK(src *Client, addr *net.UDPAddr, now time.Time, doing string) bool {
 	ok, first := s.bridgeTx.allow("console#"+userKey(src.AgencyID, src.Username)+"#"+itoa(src.Channel), now, true)
 	if first {
-		log.Printf("Dispatch %q [%q] ch %d: reached the %s transmit limit on a radio — dropped until it unkeys",
-			src.Username, src.AgencyID, src.Channel, bridgeMaxTx)
+		log.Printf("Dispatch %q [%q] ch %d: reached the %s transmit limit %s — dropped until it unkeys",
+			src.Username, src.AgencyID, src.Channel, bridgeMaxTx, doing)
 		s.addActivity("bridge_tx_limit", src.Username,
-			"Transmit limit reached keying a radio from channel "+itoa(src.Channel)+" (dispatch console)", src.AgencyID)
+			"Transmit limit reached "+doing+" from channel "+itoa(src.Channel)+" (dispatch console)", src.AgencyID)
 		if s.floor != nil {
 			s.floor.Release(channelKey(src.AgencyID, src.Channel), src.Channel, src.Username)
 		}

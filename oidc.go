@@ -513,6 +513,18 @@ func safeNext(next string) string {
 	return next
 }
 
+// signedInPage: where a sign-in ends, the same rule as afterLogin in
+// login.html. Only known pages; dispatch otherwise always lands in Command.
+func signedInPage(next, role string) string {
+	switch {
+	case next == consoleSignedInPath:
+		return next
+	case next == "/command", role == "dispatch":
+		return "/command"
+	}
+	return "/"
+}
+
 func (s *Server) handleOIDCConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if s.oidc == nil {
@@ -875,11 +887,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// at the provider, so land on a tiny page that moves on from our own origin.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	// Same rule as login.html: only known pages; dispatch always lands in Command.
-	next := "/"
-	if pend.next == "/command" || role == "dispatch" {
-		next = "/command"
-	}
+	next := signedInPage(pend.next, role)
 	fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>Signing in…</title><a href="%s">Continue</a>`,
 		htmlAttrEscape(next), htmlAttrEscape(next))
 }

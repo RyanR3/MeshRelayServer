@@ -583,8 +583,8 @@
                 </div>
 
                 <!-- Ad-hoc groups: phones make these; they share the channel
-                     block with mutual-aid patches. An agency admin sees its own
-                     agency's; only a super admin removes a whole group. -->
+                     block with mutual-aid patches. An agency admin sees and
+                     removes its own agency's. -->
                 <section class="adhoc-section admin-only" id="adhoc-section">
                     <div class="adhoc-head">
                         <h3>Ad-hoc groups</h3>
@@ -593,8 +593,10 @@
                     </div>
                     <p class="adhoc-hint">
                         Groups that phones started. <strong>Add members</strong> sends more units the same invite the group's maker sends;
-                        they are in once they accept. Groups end on their own<span class="super-admin-only">, and use the same channel
-                        numbers as mutual-aid patches; remove one to free its number now. Its members are moved off the channel</span>.
+                        they are in once they accept. A group has no time limit: it ends when the phone that made it removes it, when its last member
+                        removes it, or when you remove it here. Members that sign out or go offline stay in it. Remove groups nobody needs any more: a login may have 3 and
+                        an agency 10<span class="super-admin-only">, and they use the same channel numbers as mutual-aid patches</span>.
+                        Its members are moved off the channel.
                     </p>
                     <div id="adhoc-status" class="status-message" style="display: none;"></div>
                     <div class="dir-list" id="adhoc-list"><div class="dir-loading">Loading&hellip;</div></div>
@@ -2120,7 +2122,7 @@
         </div>
     </div>
 
-    <script src="app.js?v=103"></script>
+    <script src="app.js?v=105"></script>
     <script src="notices.js?v=6"></script>
     <script src="directory_sync.js?v=9"></script>
     <script src="enroll-settings.js?v=3"></script>

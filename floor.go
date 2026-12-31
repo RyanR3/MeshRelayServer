@@ -792,7 +792,10 @@ func (s *Server) sendFloorToUserIn(key, username string, data []byte) {
 	if key == "" {
 		client, _ = s.findClientByUsername(username)
 	} else {
-		client = s.clientInAgency(agencyFromKey(key), username)
+		agency := agencyFromKey(key)
+		if client = s.keyedConsoleLocked(agency, username, channelNumFromKey(key)); client == nil {
+			client = s.clientInAgency(agency, username)
+		}
 	}
 	var addr *net.UDPAddr
 	if client != nil {

@@ -106,6 +106,7 @@ func (gm *GroupManager) inviteMore(key, id string, invited map[string]string) bo
 	for k := range invited {
 		a.invitedAt[k] = now
 	}
+	gm.dirty = true
 	return true
 }
 
@@ -120,14 +121,24 @@ func withoutKey(m map[string]string, key string) map[string]string {
 }
 
 // dropUnit takes unit (userKey) out of the group id at key: its membership
-// and its invitation.
-func (gm *GroupManager) dropUnit(key, id, unit string) bool {
+// and its invitation. False when it had neither. ended: the group, when no
+// member is left: it is off the list, the caller tells the phones
+// (dissolveAdhocChannel).
+func (gm *GroupManager) dropUnit(key, id, unit string) (was bool, ended *adhocChannel) {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
 	a := gm.adhoc[key]
-	if a == nil || a.id != id {
-		return false
+	if a == nil || a.id != id || !gm.dropUnitLocked(a, unit) {
+		return false, nil
 	}
+	if len(a.memberKeys) > 0 {
+		return true, nil
+	}
+	delete(gm.adhoc, key)
+	return true, a
+}
+
+func (gm *GroupManager) dropUnitLocked(a *adhocChannel, unit string) bool {
 	_, member := a.memberKeys[unit]
 	_, invited := a.invited[unit]
 	if !member && !invited {
@@ -136,16 +147,6 @@ func (gm *GroupManager) dropUnit(key, id, unit string) bool {
 	delete(a.memberKeys, unit)
 	a.invited = withoutKey(a.invited, unit)
 	delete(a.invitedAt, unit)
-	// members has bare callsigns: another agency's member may have the same.
-	_, name := splitUserKey(unit)
-	still := false
-	for k := range a.memberKeys {
-		_, n := splitUserKey(k)
-		still = still || n == name
-	}
-	if !still {
-		delete(a.members, name)
-	}
 	gm.changed()
 	return true
 }
@@ -324,7 +325,8 @@ func (s *Server) handleAdhocRemoveMember(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusConflict, "this unit made the group: remove the group instead")
 		return
 	}
-	if !s.groupMgr.dropUnit(key, req.ID, unit) {
+	was, ended := s.groupMgr.dropUnit(key, req.ID, unit)
+	if !was {
 		writeJSONError(w, http.StatusNotFound, "this unit is not in the group")
 		return
 	}
@@ -336,6 +338,9 @@ func (s *Server) handleAdhocRemoveMember(w http.ResponseWriter, r *http.Request)
 		s.mu.RUnlock()
 	}
 	s.adhocMembersLog(s.sessionUser(r), agency, a, "group_member_removed", "Taken out of", []string{name})
+	if ended != nil {
+		s.dissolveAdhocChannel(ended)
+	}
 	w.Write([]byte(`{"ok":true}`))
 }
 

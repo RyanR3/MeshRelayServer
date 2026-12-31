@@ -243,6 +243,7 @@ var apiRolePolicy = map[string]int{
 	"GET /api/adhoc-groups/{agency}/{channel}/people":          allowAdmins,
 	"POST /api/adhoc-groups/{agency}/{channel}/members":        allowAdmins,
 	"POST /api/adhoc-groups/{agency}/{channel}/members/remove": allowAdmins,
+	"DELETE /api/adhoc-groups/{agency}/{channel}":              allowAdmins,
 	"POST /api/my-agency/callsign":                             allowAdmins, // custom_callsign.go: scoped to the agency
 	"GET /api/my-agency/tak/groups":                            allowAdmins,
 	"PUT /api/my-agency/tak/groups":                            allowAdmins,

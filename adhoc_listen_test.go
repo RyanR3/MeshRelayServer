@@ -99,7 +99,7 @@ func TestAdhocCountsAndNamesMatchTheRelay(t *testing.T) {
 	// Tuned to the number before there was a group: never in it.
 	add("a1", "early", ch, false, false)
 	add("a2", "early", ch, true, false)
-	s.groupMgr.CreateAdhoc(channelKey("a1", ch), ch, "Group", GroupTypeAdhoc, "maker", 0)
+	s.groupMgr.CreateAdhoc(channelKey("a1", ch), ch, "Group", GroupTypeAdhoc, "maker")
 	add("a1", "maker", 0, false, false)
 	for _, a := range []string{"a1", "a2"} {
 		s.groupMgr.addMember(channelKey("a1", ch), a, "on") // so that it may JOIN

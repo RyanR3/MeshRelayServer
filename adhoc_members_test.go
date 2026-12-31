@@ -156,7 +156,8 @@ func TestAdhocMembersPermissions(t *testing.T) {
 		mustCode(t, doReq(h, r[0], base+r[1], "a2admin", r[2]), 404, "another agency's admin "+r[1])
 		mustCode(t, doReq(h, r[0], base+r[1], "", r[2]), 401, "nobody "+r[1])
 	}
-	mustCode(t, doReq(h, "DELETE", base, "a1admin", ""), 403, "agency admin removes a group")
+	mustCode(t, doReq(h, "DELETE", base, "a2admin", ""), 404, "another agency's admin removes a group")
+	mustCode(t, doReq(h, "DELETE", base, "", ""), 401, "nobody removes a group")
 	// The maker stays; a group that ended and a new one on its number are told apart.
 	mustCode(t, doReq(h, "POST", base+"/members/remove", "a1admin", `{"id":"`+id+`","agency_id":"a1","username":"a1u1"}`), 409, "the maker")
 	mustCode(t, doReq(h, "POST", base+"/members/remove", "a1admin", `{"id":"`+id+`","agency_id":"a1","username":"ghost"}`), 404, "no member")
@@ -171,5 +172,9 @@ func TestAdhocMembersPermissions(t *testing.T) {
 	amAccept(s, p, ch, "a1u3")
 	if amUnits(s, false) != "a1:a1u1,a1:a1u2" {
 		t.Fatal("a withdrawn invite was accepted")
+	}
+	mustCode(t, doReq(h, "DELETE", base, "a1admin", ""), 200, "own agency's admin removes a group")
+	if groupCount(s) != 0 || sink.countType(p["a1u2"], PacketTypeChannelSwitch) != 1 {
+		t.Fatal("the group is not gone, or its member was not told")
 	}
 }

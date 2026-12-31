@@ -478,9 +478,12 @@ func (s *Server) groupRemove(c *Client, key string, a *adhocChannel, names []str
 			results[i] = groupResultIsMaker
 		case gone[u[0]]:
 			results[i] = groupResultDone
-		case !s.groupMgr.dropUnit(key, a.id, u[0]):
-			results[i] = groupResultNotThere
 		default:
+			// The maker stays, so this never empties the group.
+			if was, _ := s.groupMgr.dropUnit(key, a.id, u[0]); !was {
+				results[i] = groupResultNotThere
+				continue
+			}
 			gone[u[0]] = true
 			s.tellTakenOut(a, u[0], members)
 			shown = append(shown, name)

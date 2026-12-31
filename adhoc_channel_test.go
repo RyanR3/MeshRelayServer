@@ -38,7 +38,7 @@ func TestPickZelloChannelAvoidsAdhoc(t *testing.T) {
 		zelloBridges: map[string]*ZelloBridge{},
 	}
 	s.groupMgr = NewGroupManager(s)
-	s.groupMgr.CreateAdhoc(channelKey("default", 10), 10, "Squad", GroupTypePreconfigured, "medic1", 0)
+	s.groupMgr.CreateAdhoc(channelKey("default", 10), 10, "Squad", GroupTypePreconfigured, "medic1")
 
 	ch := s.pickZelloBridgeChannel()
 	if ch == 10 {

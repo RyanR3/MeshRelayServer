@@ -393,6 +393,10 @@ has the firewall rules and the systemd sandbox in full.
   `REPLACE`). The server starts with what it could read and says so in the log
   every hour. A damaged `web_admins.json` leaves the dashboard with no login:
   restore it, or move it away and restart to get a new `admin` account.
+- `adhoc_groups.json` holds the groups phones made (channel number, members,
+  open invites). It has no credentials, but it names units: back it up with
+  `users.json`. A damaged one is copied to `adhoc_groups.json.damaged-<time>`
+  and the server starts without groups.
 - What the server's own copies contain: the dashboard updater keeps the
   previous program and dashboard files in `backups/<date>/` (no credentials;
   the newest five are kept). A user import keeps `*.before-import-<date>`
@@ -489,6 +493,7 @@ has the firewall rules and the systemd sandbox in full.
 | `accepted a new server identity`, `was present: this server now uses identity key` | someone accepted a new identity: in the dashboard (first text) or with the override file `accept-new-identity-key` (second text) |
 | `there was no server identity key, no record of one` | a key was created for a data folder that never had one (an upgrade from a server older than v4.7.0, or a v4.7.0 to v4.14.0 folder with passwords only that lost its key); super admins also see a notice; if this server did have a key, restore it |
 | `could not be saved` ... `held in memory only` | `users.json`, `web_admins.json` or `agencies.json` cannot be written (full disk, permissions): changes since then are lost at a restart |
+| `adhoc_groups.json could not be saved` | the groups phones made cannot be written (full disk, permissions); the server tries again every 15 seconds |
 | `WARNING: TLS: The dashboard's TLS certificate` | the dashboard's certificate or key does not load; a temporary certificate is in use |
 | `could not be loaded` ... `does not write over it` | an account file is damaged; it was kept as `.damaged-<time>` |
 | `before-verifiers` | old credential files still present (or deleted) |

@@ -64,6 +64,7 @@ window.fetch = async (url, opts) => {
   }
   if (String(url).startsWith('/api/session') && window.__session) return window.__session();
   if (String(url).startsWith('/api/session')) return new Response(JSON.stringify({ role: 'dispatch', agency_id: 'ag', username: 'disp' }), { status: 200 });
+  if (window.__recordings && String(url).startsWith('/api/recordings/')) return new Response(window.__recordings[String(url).split('/')[3]], { status: 200 });
   if (url === '/api/header-test') { window.__pageHeader = new Headers(opts.headers || {}).get('X-MeshRelay-Agency'); return new Response('{}', { status: 200 }); }
   if (String(url).startsWith('/api/dispatch/shared-channels')) {
     const q = new URLSearchParams(String(url).split('?')[1] || '');

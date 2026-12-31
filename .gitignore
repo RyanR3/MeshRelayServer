@@ -49,6 +49,7 @@ agencies.json
 tak*.json
 activity_log.json
 last_channels.json
+adhoc_groups.json
 lmr_bridges.json
 map_layers.json
 mutual_aid.json

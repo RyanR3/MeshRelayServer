@@ -556,6 +556,9 @@ func (s *Server) viewerBasesLocked(agency string, u *streamURL) []viewerBase {
 // For whoever may see the unit's position on the console (consoleSeesUnit),
 // only while its camera is on. stream_url is the address as reported (login
 // included, for Copy); display_url is it masked. Never cached.
+//
+// A listed web app (console_embed.go) always gets mode "relay", without
+// stream_url: the login never leaves for another origin.
 func (s *Server) handleDispatchBodycam(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -586,14 +589,25 @@ func (s *Server) handleDispatchBodycam(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "the unit's body cam is not on")
 		return
 	}
-	if read := s.bodycamRelayed(c); read != nil {
+	embedded := s.embeddedConsole(r)
+	if read := s.bodycamRelayedFor(c, embedded); read != nil {
 		out := map[string]interface{}{"agency_id": c.AgencyID, "callsign": c.Username, "cam": c.handsetCam,
 			"protocol": strings.ToUpper(u.Scheme), "mode": "relay", "stream_url": u.Raw, "display_url": u.masked(),
 			"read_protocol": strings.ToUpper(read.Scheme), "read_url": read.masked()}
+		where := ""
+		if embedded {
+			delete(out, "stream_url")
+			where = " (in another web app)"
+		}
 		callsign := c.Username
 		s.mu.RUnlock()
-		log.Printf("Body cam of %q [%s] opened on the console by %q", callsign, agency, session.Username)
+		log.Printf("Body cam of %q [%s] opened on the console by %q%s", callsign, agency, session.Username, where)
 		json.NewEncoder(w).Encode(out)
+		return
+	}
+	if embedded { // no address to read it from (too long): only WebRTC with the login is left
+		s.mu.RUnlock()
+		writeJSONError(w, http.StatusConflict, "this stream can only be played on the Command page")
 		return
 	}
 	p := escapedPath(u.Path)

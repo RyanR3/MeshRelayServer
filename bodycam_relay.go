@@ -846,8 +846,19 @@ func (s *Server) bodycamRelayed(c *Client) *streamURL {
 	return u
 }
 
+// bodycamRelayedFor: bodycamRelayed, but for a console in another web app
+// (embedded) every stream that can be read is played through this server,
+// the agency's viewer address or not: that app then needs neither the media
+// server's address nor the stream login. Caller holds s.mu.
+func (s *Server) bodycamRelayedFor(c *Client, embedded bool) *streamURL {
+	if embedded {
+		return s.bodycamReadLocked(c)
+	}
+	return s.bodycamRelayed(c)
+}
+
 // relayTarget: the unit's relayed stream while the session may watch it.
-func (s *Server) relayTarget(token, agency, unit string) (*WebSession, *Client, *streamURL) {
+func (s *Server) relayTarget(token, agency, unit string, embedded bool) (*WebSession, *Client, *streamURL) {
 	session := s.sessionFor(token)
 	if session == nil || (session.Role != "dispatch" && session.Role != "agency_admin" && session.Role != "super_admin") {
 		return nil, nil, nil
@@ -858,7 +869,7 @@ func (s *Server) relayTarget(token, agency, unit string) (*WebSession, *Client, 
 	if !consoleSeesUnit(session.AgencyID, c) {
 		return session, nil, nil
 	}
-	return session, c, s.bodycamRelayed(c)
+	return session, c, s.bodycamRelayedFor(c, embedded)
 }
 
 // GET /api/dispatch/bodycam/stream?agency=<id>&unit=<callsign>[&audio=0] (WebSocket)
@@ -868,7 +879,8 @@ func (s *Server) relayTarget(token, agency, unit string) (*WebSession, *Client, 
 // segment, then one fragment per frame from the next keyframe, and with
 // sound one per sound packet as it arrives. Text {"error": "..."} before a
 // close for a reason. For whoever may see the unit's position, while its
-// camera is on, re-checked every bodycamRecheck.
+// camera is on, re-checked every bodycamRecheck. From this server's own page
+// or a listed web app (console_embed.go).
 func (s *Server) handleDispatchBodycamStream(w http.ResponseWriter, r *http.Request) {
 	token := sessionToken(r)
 	agency := r.URL.Query().Get("agency")
@@ -881,7 +893,8 @@ func (s *Server) handleDispatchBodycamStream(w http.ResponseWriter, r *http.Requ
 	if agency == "" {
 		agency = session.AgencyID
 	}
-	_, c, u := s.relayTarget(token, agency, unit)
+	embedded := s.embeddedConsole(r) // console_embed.go
+	_, c, u := s.relayTarget(token, agency, unit, embedded)
 	if c == nil {
 		writeJSONError(w, http.StatusNotFound, "unit not found")
 		return
@@ -893,7 +906,13 @@ func (s *Server) handleDispatchBodycamStream(w http.ResponseWriter, r *http.Requ
 	s.mu.RLock()
 	callsign, unitAgency := c.Username, c.AgencyID
 	s.mu.RUnlock()
-	conn, err := upgrader.Upgrade(w, r, nil)
+	up := upgrader
+	where := ""
+	if embedded {
+		up.CheckOrigin = func(*http.Request) bool { return true }
+		where = " (in another web app)"
+	}
+	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -913,7 +932,7 @@ func (s *Server) handleDispatchBodycamStream(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer relay.leave(v)
-	log.Printf("Body cam of %q [%s] watched through this server by %q", callsign, unitAgency, session.Username)
+	log.Printf("Body cam of %q [%s] watched through this server by %q%s", callsign, unitAgency, session.Username, where)
 
 	closed := make(chan struct{})
 	go func() { // the console sends nothing; this notices it leaving
@@ -966,7 +985,7 @@ func (s *Server) handleDispatchBodycamStream(w http.ResponseWriter, r *http.Requ
 			sendErr(bcErrAccess)
 			return
 		case <-check.C:
-			_, c2, u2 := s.relayTarget(token, unitAgency, callsign)
+			_, c2, u2 := s.relayTarget(token, unitAgency, callsign, embedded)
 			switch {
 			case c2 == nil:
 				sendErr(bcErrAccess)

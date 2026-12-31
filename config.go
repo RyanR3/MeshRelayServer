@@ -200,6 +200,12 @@ type Config struct {
 	HandsetVideoFileMaxMB  int    `json:"handset_video_file_max_mb,omitempty"`
 	HandsetVideoSpoolMaxMB int    `json:"handset_video_spool_max_mb,omitempty"`
 	HandsetUploadURL       string `json:"handset_upload_url,omitempty"`
+	// ConsoleOrigins: exact origins of other web apps that may use the
+	// dispatch console as the signed-in user (console_embed.go,
+	// docs/CONSOLE_EMBED.md). This file or the environment only; the
+	// environment's list is kept apart, so that it is never saved here.
+	ConsoleOrigins    []string `json:"console_origins,omitempty"`
+	consoleOriginsEnv []string
 	// DirectorySync: read-only sync of users and agencies from Authentik as
 	// TAK Portal manages them (directory_sync.go, docs/DIRECTORY_SYNC.md).
 	// Off unless "enabled". The API token is never stored here.

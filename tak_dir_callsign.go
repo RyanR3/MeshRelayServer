@@ -132,7 +132,7 @@ func (s *Server) takDirNamesLocked(want func(agency string) bool) takDirNames {
 		}
 	}
 	out := takDirNames{}
-	for key, c := range s.clients {
+	for _, c := range s.clients {
 		if want != nil && !want(c.AgencyID) {
 			continue
 		}
@@ -141,7 +141,7 @@ func (s *Server) takDirNamesLocked(want func(agency string) bool) takDirNames {
 			who = s.authAccounts[c.Addr.String()]
 		}
 		if who == "" {
-			who = "unit\x00" + key // a unit with no account: its own owner
+			who = "unit\x00" + userKey(c.AgencyID, c.Username) // a unit with no account: its own owner
 		}
 		claim(c.AgencyID, c.Username, who)
 	}

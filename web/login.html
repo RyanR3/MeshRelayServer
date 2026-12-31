@@ -164,8 +164,9 @@
         // passes ?next=; only known same-site pages are honoured, never an
         // arbitrary URL (open-redirect).
         function afterLogin(role) {
-            if (role === 'dispatch') return '/command';
             const next = new URLSearchParams(window.location.search).get('next');
+            if (next === '/console-signed-in') return next;   // signing in for a console in another web app
+            if (role === 'dispatch') return '/command';
             const allowed = ['/', '/command'];
             return allowed.includes(next) ? next : '/';
         }

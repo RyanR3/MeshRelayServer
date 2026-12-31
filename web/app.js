@@ -1223,7 +1223,7 @@ function updateClients(clients) {
             <div class="client-item">
                 <div class="client-username">
                     ${escapeHtml(client.username)}${agencyLabel}
-                    <span class="client-channel">Ch ${escapeHtml(client.channel)}</span>${protocolBadge(client)}
+                    <span class="client-channel">${client.channel < 0 ? 'No channel' : 'Ch ' + escapeHtml(client.channel)}</span>${protocolBadge(client)}
                 </div>
                 <div class="client-info">
                     Connected ${escapeHtml(connectedTime)}
@@ -1458,7 +1458,7 @@ function renderOnlineClientsModal() {
         return `
             <div class="client-item">
                 <div class="client-username">${statusDotHtml(true)} ${escapeHtml(c.username)}${agency}
-                    <span class="client-channel">Ch ${escapeHtml(String(c.channel))}</span>${protocolBadge(c)}</div>
+                    <span class="client-channel">${c.channel < 0 ? 'No channel' : 'Ch ' + escapeHtml(String(c.channel))}</span>${protocolBadge(c)}</div>
                 <div class="client-info">${since ? 'Connected ' + escapeHtml(since) : ''}${account}</div>
             </div>`;
     }).join('');
@@ -3365,7 +3365,7 @@ const maBuilders = {};                // builderId -> Set(agencyId)
 
 // --- Ad-hoc groups (Mutual Aid page) ----------------------------------------
 // GET /api/adhoc-groups lists the live ones with their units; DELETE
-// /api/adhoc-groups/{agency}/{channel} dissolves one (super admin); more units
+// /api/adhoc-groups/{agency}/{channel} dissolves one; more units
 // are invited, or one taken out, with adhoc_members.go.
 
 let adhocGroups = [];
@@ -3403,7 +3403,7 @@ function renderAdhocGroups(groups) {
             </div>
             <div class="dir-row-badges"><span class="dir-badge">${escapeHtml(String(g.members || 0))} member${g.members === 1 ? '' : 's'}</span></div>
             <div class="adhoc-actions"><button class="btn-secondary adhoc-add" onclick="showAdhocAdd(${i})">Add members</button>
-            ${currentRole === 'super_admin' ? `<button class="btn-secondary adhoc-remove" onclick="removeAdhocGroup(${jsArg(g.agency_id)}, ${jsArg(g.channel)}, ${jsArg(g.name || '')})">Remove group</button>` : ''}</div>
+            <button class="btn-secondary adhoc-remove" onclick="removeAdhocGroup(${jsArg(g.agency_id)}, ${jsArg(g.channel)}, ${jsArg(g.name || '')})">Remove group</button></div>
         </div>`;
     }).join('');
 }

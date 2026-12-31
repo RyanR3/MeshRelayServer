@@ -112,7 +112,9 @@ func (s *Server) StartWeb() error {
 // session checks and security headers. Split out of StartWeb so tests can
 // drive the real router.
 func (s *Server) webHandler() http.Handler {
-	return s.securityHeaders(noStoreAPI(limitBodies(s.csrfGuard(s.authMiddleware(s.webRouter()))))) // noStoreAPI: web_static.go
+	s.loadConsoleOrigins()
+
+	return s.securityHeaders(noStoreAPI(limitBodies(s.consoleCORS(s.csrfGuard(s.authMiddleware(s.webRouter())))))) // noStoreAPI: web_static.go; consoleCORS: console_embed.go
 }
 
 // webRouter registers every dashboard / console route.
@@ -143,6 +145,7 @@ func (s *Server) webRouter() *mux.Router {
 	r.HandleFunc("/api/managed/tak", s.handleManagedTak).Methods("GET", "POST")
 	r.HandleFunc("/api/login", s.handleLogin).Methods("POST")
 	r.HandleFunc("/api/session", s.handleSession).Methods("GET")
+	r.HandleFunc(consoleWhoamiPath, s.handleConsoleWhoami).Methods("GET") // console_embed.go
 
 	// Authenticated API routes. Every /api route goes through the role
 	// matrix in web_security.go (deny-by-default: unlisted = super_admin).
@@ -162,7 +165,7 @@ func (s *Server) webRouter() *mux.Router {
 	api.HandleFunc("/adhoc-groups/{agency}/{channel}/people", s.requireAdmin(s.handleAdhocPeople)).Methods("GET") // adhoc_members.go
 	api.HandleFunc("/adhoc-groups/{agency}/{channel}/members", s.requireAdmin(s.handleAdhocInvite)).Methods("POST")
 	api.HandleFunc("/adhoc-groups/{agency}/{channel}/members/remove", s.requireAdmin(s.handleAdhocRemoveMember)).Methods("POST")
-	api.HandleFunc("/adhoc-groups/{agency}/{channel}", s.requireSuperAdmin(s.handleDissolveAdhocGroup)).Methods("DELETE")
+	api.HandleFunc("/adhoc-groups/{agency}/{channel}", s.requireAdmin(s.handleDissolveAdhocGroup)).Methods("DELETE")
 	// MCX Step 4: get/set a channel's MCX group type.
 	api.HandleFunc("/channel-group-types", s.handleGetChannelGroupTypes).Methods("GET")
 	api.HandleFunc("/channel-group-types", s.handleSetChannelGroupType).Methods("POST")
@@ -390,6 +393,7 @@ func (s *Server) webRouter() *mux.Router {
 		}
 		http.ServeFile(w, r, filepath.Join(s.config.webDir(), "dispatch.html"))
 	})
+	r.HandleFunc(consoleSignedInPath, s.handleConsoleSignedIn).Methods("GET") // console_embed.go
 	// One relayed body cam in a window of its own, opened by the console
 	// (web/bodycam.html). The page holds nothing; its API calls are checked.
 	r.HandleFunc("/bodycam", func(w http.ResponseWriter, r *http.Request) {
@@ -418,6 +422,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// Allow unauthenticated access to login-related paths
 		if path == "/api/login" || path == "/api/session" || path == "/health" ||
+			path == consoleWhoamiPath || // console_embed.go: says itself who is signed in
 			path == "/api/oidc/config" || path == "/api/oidc/login" || path == "/api/oidc/callback" ||
 			path == "/api/managed/tak" ||
 			selfEnrollPublicPath(path) || // self_enroll.go: its own session, never this one
@@ -453,6 +458,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			target := "/login.html"
 			if path == "/command" || path == "/dispatch" || path == "/dispatch.html" {
 				target += "?next=/command"
+			} else if path == consoleSignedInPath {
+				target += "?next=" + consoleSignedInPath
 			}
 			http.Redirect(w, r, target, http.StatusFound)
 			return
@@ -484,6 +491,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				path == "/api/session" ||
 				// Allow static assets so the dashboard page (with password change modal) can load
 				path == "/" || path == "/index.html" ||
+				path == consoleSignedInPath || // says so itself
 				path == "/app.js" || path == "/style.css" ||
 				path == "/logo.png" || path == "/favicon.ico" ||
 				path == "/dispatch.html" || path == "/dispatch" || path == "/command" || path == "/dispatch.js" || path == "/dispatch.css"
@@ -881,8 +889,8 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAdhocGroups lists the live ad-hoc groups with their units (an agency
-// admin: its own agency's): they share the 50-98 block with mutual aid, so a
-// super admin can clear a full block here.
+// admin: its own agency's): they share the 50-98 block with mutual aid and last
+// until they are removed, so an admin can clear a full block here.
 func (s *Server) handleAdhocGroups(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	agencyID, isSuper := s.callerAgency(r)
@@ -895,21 +903,18 @@ func (s *Server) handleAdhocGroups(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(s.adhocGroupsFor(agencyID))
 }
 
-// handleDissolveAdhocGroup dissolves one ad-hoc group (super admin).
+// handleDissolveAdhocGroup dissolves one ad-hoc group (an agency admin: one of
+// its own agency's).
 func (s *Server) handleDissolveAdhocGroup(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	vars := mux.Vars(r)
-	ch, err := strconv.Atoi(vars["channel"])
-	key := channelKey(vars["agency"], ch)
-	if err != nil || s.groupMgr.adhocInfo(key) == nil {
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error":"ad-hoc group not found"}`))
+	agency, key, ok := s.adhocRequest(w, r) // adhoc_members.go
+	if !ok {
 		return
 	}
-	a := s.groupMgr.removeAdhoc(key)
-	if a != nil {
-		s.dissolveAdhocChannel(key, a.channel, a.name)
-		log.Printf("Ad-hoc group %q (ch %d) [%s] dissolved from the dashboard", a.name, a.channel, vars["agency"])
+	if a := s.groupMgr.removeAdhoc(key); a != nil {
+		s.dissolveAdhocChannel(a)
+		by := s.sessionUser(r)
+		s.activityLog.Add("group_removed", a.createdBy, fmt.Sprintf("Group %s (channel %d) removed by %s", cleanLabelPart(a.name, adhocInviteNoteNameMax), a.channel, by), agency)
+		log.Printf("Ad-hoc group %q (ch %d) [%s] dissolved from the dashboard by %q", a.name, a.channel, agency, by)
 	}
 	w.Write([]byte(`{"ok":true}`))
 }
@@ -2157,6 +2162,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		s.renameHandsetLinksLocked(user, agencyID, username)
 		// Its emergency follows a rename; a move ends it (below).
 		s.renameEmergencyAccountLocked(oldKey, newKey)
+		if newAgency == agencyID {
+			s.groupMgr.accountRenamed(oldKey, newKey) // adhoc_store.go: a move ends its memberships
+		}
 
 		// Re-key its dashboard login. A super admin's keeps no agency and
 		// records the phone account's agency instead (its link).
@@ -3688,7 +3696,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if session.Role != "dispatch" && session.Role != "agency_admin" && session.Role != "super_admin" {
+	if !consoleRole(session.Role) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -3699,14 +3707,23 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	}
 	defer releaseSock()
 
-	conn, err := upgrader.Upgrade(w, r, nil)
+	up := upgrader
+	embedded := s.embeddedConsole(r) // console_embed.go; not our own page
+	if embedded {
+		up.CheckOrigin = func(*http.Request) bool { return true }
+	}
+	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("Dispatch WebSocket upgrade error: %v", err)
 		return
 	}
 	defer conn.Close()
 
-	key := userKey(session.AgencyID, session.Username)
+	key := consoleConnKey(session.AgencyID, session.Username, embedded) // console_slots.go
+	where := ""
+	if embedded {
+		where = " (in another web app)"
+	}
 	dc := &DispatchConn{Send: make(chan []byte, 256), Text: make(chan []byte, 256), token: token, done: make(chan struct{}),
 		scope: session.AgencyID, refresh: make(chan struct{}, 1)}
 	// The largest message a console sends: a "read" list of 300 message
@@ -3714,8 +3731,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 	// an audio frame is at most 1,501 bytes.
 	conn.SetReadLimit(64 << 10)
 
-	// Register virtual PTT client for this dispatch user (channel 0 by
-	// default). Its loopback address routes packets sent "to" it (floor
+	// Register virtual PTT client for this dispatch user (channel 0 of its
+	// agency by default). Its loopback address routes packets sent "to" it (floor
 	// grants, emergency alerts) over this WebSocket — dispatch_audio.go.
 	fakeAddr := newDispatchAddr()
 	dispatchByAddr.Store(fakeAddr.String(), dc)
@@ -3727,8 +3744,13 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		Channel:       0,
 		LastHeartbeat: time.Now(),
 		ConnectedAt:   time.Now(),
+		embedded:      embedded,
 	}
-	// One console per account at a time, the newest: an older tab or window
+	if session.AgencyID == "" {
+		virtualClient.Channel = consoleNoChannel // until it picks one (console_target.go)
+	}
+	// One console per account and slot (the Command page, another web app)
+	// at a time, the newest: an older tab or window
 	// of the same account is closed and told so, instead of acting on this
 	// one's state (they share the client record). A floor it holds is
 	// released now, not at the dead-man timeout (its own clean-up skips
@@ -3753,8 +3775,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 		return s.dispatchConns[key] == dc
 	}
 
-	log.Printf("Dispatch connected: %q [%s]", session.Username, session.AgencyID)
-	s.activityLog.Add("dispatch_connect", session.Username, "Dispatch console connected", session.AgencyID)
+	log.Printf("Dispatch connected: %q [%s]%s", session.Username, session.AgencyID, where)
+	s.activityLog.Add("dispatch_connect", session.Username, "Dispatch console connected"+where, session.AgencyID)
 
 	defer func() {
 		// Only tear down the registration if it still points to THIS connection.
@@ -3769,8 +3791,8 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 			delete(s.dispatchConns, key)
 			s.dropClientLocked(key)
 			s.mu.Unlock()
-			log.Printf("Dispatch disconnected: %q [%s]", session.Username, session.AgencyID)
-			s.activityLog.Add("dispatch_disconnect", session.Username, "Dispatch console disconnected", session.AgencyID)
+			log.Printf("Dispatch disconnected: %q [%s]%s", session.Username, session.AgencyID, where)
+			s.activityLog.Add("dispatch_disconnect", session.Username, "Dispatch console disconnected"+where, session.AgencyID)
 		} else {
 			s.mu.Unlock()
 			log.Printf("Dispatch stale connection closed for %q [%s] (newer connection active)", session.Username, session.AgencyID)
@@ -3841,7 +3863,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 				// push-to-talk (press and release) always goes through. A
 				// refused command is never dropped silently: the console is
 				// told what was not done (retest S-C10).
-				if msg.Type != "ptt" && !consoleCommandAllowed(key, time.Now()) {
+				if msg.Type != "ptt" && !consoleCommandAllowed(consoleAccountKey(key), time.Now()) {
 					if note := consoleRefusedNotice(&lastRefusedNote, msg.Type, msg.Text, time.Now()); note != nil {
 						select {
 						case dc.Text <- note:
@@ -3858,22 +3880,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 					dc.tx.mu.Lock()
 					dc.tx.direct = nil
 					dc.tx.mu.Unlock()
-					s.mu.Lock()
-					if c, ok := s.clients[key]; ok {
-						c.Channel = msg.Channel
-						c.DispatchAllCall = msg.AllCall
-						s.emergencyMembersChanged()
-						s.countsMarkAll()     // the console flag (channel_counts.go)
-						if c.AgencyID == "" { // super admin: which agency's channel
-							if _, known := s.agencies[msg.Agency]; known {
-								c.DispatchTxAgency = msg.Agency
-							} else {
-								c.DispatchTxAgency = ""
-							}
-						}
-					}
-					s.mu.Unlock()
-					log.Printf("Dispatch %q switched to channel %d [%q]", session.Username, msg.Channel, msg.Agency)
+					s.consoleSetChannel(key, session, msg.Agency, msg.Channel, msg.AllCall) // console_target.go
 				case "shared_keep":
 					// The browser's saved list of kept shared channels
 					// (dispatch_shared.go): only those it may see stay.
@@ -3890,6 +3897,9 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 						}
 					}
 				case "ptt":
+					if msg.Down && !s.consoleTargetOK(key, &dc.tx, data) { // console_target.go
+						continue
+					}
 					s.dispatchPTT(key, &dc.tx, msg.Down)
 				case "direct":
 					// Talk to one unit instead of the channel; user "" = back
@@ -3919,14 +3929,15 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 						s.consoleMarkRead(c, msg.IDs)
 					}
 				case "monitor":
-					mon := map[string]bool{}
+					mon, kept := map[string]bool{}, []string{}
 					for _, k := range msg.Keys {
 						a := agencyFromKey(k)
 						if session.AgencyID != "" && a != session.AgencyID {
 							continue // a console only monitors its own agency
 						}
-						if len(mon) < 64 {
+						if len(mon) < consoleMonitorMax && !mon[k] {
 							mon[k] = true
+							kept = append(kept, k)
 						}
 					}
 					s.mu.Lock()
@@ -3936,6 +3947,7 @@ func (s *Server) handleDispatchWebSocket(w http.ResponseWriter, r *http.Request)
 						s.countsMarkAll() // the console flag (channel_counts.go)
 					}
 					s.mu.Unlock()
+					s.consoleText(key, map[string]interface{}{"type": "monitor", "keys": kept, "max": consoleMonitorMax})
 				}
 			}
 		}

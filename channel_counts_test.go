@@ -467,7 +467,7 @@ func TestCountsAdhocGroup(t *testing.T) {
 	r := ccPhone(t, s, sink, "a1", "r", 0, ccFlags)
 	m := ccPhone(t, s, sink, "a2", "m", 0, 0)
 	o := ccPhone(t, s, sink, "a2", "o", 0, 0)
-	s.groupMgr.CreateAdhoc(channelKey("a1", 60), 60, "Group", GroupTypeAdhoc, "r", 0)
+	s.groupMgr.CreateAdhoc(channelKey("a1", 60), 60, "Group", GroupTypeAdhoc, "r")
 	s.groupMgr.addMember(channelKey("a1", 60), "a2", "m")
 	if !containsInt(ccList(s, "a1", "r"), 60) || !containsInt(ccList(s, "a2", "m"), 60) {
 		t.Fatal("the group is missing from a member's list")

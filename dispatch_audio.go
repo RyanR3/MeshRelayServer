@@ -148,12 +148,34 @@ type dispatchTX struct {
 	direct       *directTarget
 	directRateAt time.Time
 	directRateN  int
+	// lastDirect: the unit picked or talked to last (console_slots.go).
+	lastDirect   directTarget
+	lastDirectAt time.Time
 }
 
 // dispatchPTT keys or unkeys a console. With floor control on for its agency
 // the console asks for the floor like a phone (at COMMAND priority); the
 // answer reaches the browser through deliverToDispatch.
+//
+// Of an account's two consoles one is on the air, the newest press
+// (console_slots.go): the other is unkeyed first and told, like anyone who
+// is preempted. A release never ends the other one's transmission.
 func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
+	defer lockConsoleAccount(key)()
+	if otherKey, other, c := s.otherConsoleKeyed(key); other != nil {
+		if !down && !tx.isKeyed() {
+			return // the floor this account holds is the other console's
+		}
+		if down {
+			s.dispatchKey(otherKey, &other.tx, false)
+			deliverToDispatch(buildFloorPreempted(c.Channel, otherConsoleText, PriorityCommand), c.Addr)
+		}
+	}
+	s.dispatchKey(key, tx, down)
+}
+
+// dispatchKey is dispatchPTT for one console, the account's lock held.
+func (s *Server) dispatchKey(key string, tx *dispatchTX, down bool) {
 	if t := tx.directTargetOf(); t != nil {
 		s.directPTT(key, tx, t, down) // talking to one unit (dispatch_direct.go)
 		return
@@ -188,6 +210,12 @@ func (s *Server) dispatchPTT(key string, tx *dispatchTX, down bool) {
 		log.Printf("Dispatch %q [%s] unkeyed ch %d: %d frames in %.1fs", username, agency, channel, frames, since.Seconds())
 	}
 
+	if channel == consoleNoChannel && !c.DispatchAllCall {
+		if down {
+			deliverToDispatch(buildFloorDenied(channel, FloorDenyNoPermission, 0, consoleNoChannelText), c.Addr)
+		}
+		return
+	}
 	if channel == EmergencyChannel && !c.DispatchAllCall {
 		// Listen-only: nobody talks back on the EMERGENCY channel.
 		if down {
@@ -347,11 +375,14 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 		}
 		return
 	}
-	if c == nil || (channel == EmergencyChannel && allCall == nil) {
+	if c == nil || ((channel == EmergencyChannel || channel == consoleNoChannel) && allCall == nil) {
 		return
 	}
 	if allCall != nil {
 		// All-call: every talkgroup, no floor arbitration (dispatcher override).
+		if c.embedded && !s.consoleTimeOK(&Client{Username: username, AgencyID: consoleTalkAgency(c), Channel: channel}, c.Addr, time.Now()) {
+			return
+		}
 		pkt := &AudioPacket{Username: username, AudioData: opus, Codec: CodecOpus}
 		audioData := append([]byte{PacketTypeAudioOpus}, SerializeAudioPacket(pkt)...)
 		for _, t := range allCall {
@@ -375,7 +406,12 @@ func (s *Server) dispatchAudioIn(key string, tx *dispatchTX, opus []byte) {
 		// channel's linked radio): the phones' transmit time limit
 		// (bridge_tx.go), before the floor so a queued recording is never
 		// longer than a live transmission may be.
-		if target != nil && (target.radio() || radio != "") && !s.consoleRadioTimeOK(src, c.Addr, time.Now()) {
+		keysRadio := target != nil && (target.radio() || radio != "")
+		if keysRadio && !s.consoleRadioTimeOK(src, c.Addr, time.Now()) {
+			continue
+		}
+		// A console in another web app: that limit on every channel.
+		if !keysRadio && c.embedded && !s.consoleTimeOK(src, c.Addr, time.Now()) {
 			continue
 		}
 		if len(agencies) == 1 && !multiAgency && s.floor != nil && s.floorEnabledForAgency(a) {

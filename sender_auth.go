@@ -76,9 +76,9 @@ func (s *Server) senderBlocked(claimed string, addr *net.UDPAddr) bool {
 	if agencyID == "" {
 		return false
 	}
-	c := s.clients[userKey(agencyID, stripRosterLabel(claimed))]
+	c := s.clientNamedLocked(agencyID, stripRosterLabel(claimed))
 	if c == nil {
-		c = s.clients[userKey(agencyID, claimed)]
+		c = s.clientNamedLocked(agencyID, claimed)
 	}
 	return c != nil && !s.mayActAs(c, addr)
 }
@@ -174,10 +174,10 @@ func (s *Server) peerClient(senderAgency, name string) *Client {
 // super-admin dispatch console has no agency of its own ("" key) and talks
 // into one agency's channel; it is matched as a fallback. Caller holds s.mu.
 func (s *Server) clientInAgency(agencyID, name string) *Client {
-	if c := s.clients[userKey(agencyID, name)]; c != nil {
+	if c := s.clientNamedLocked(agencyID, name); c != nil {
 		return c
 	}
-	if c := s.clients[userKey("", name)]; c != nil && c.AgencyID == "" {
+	if c := s.clientNamedLocked("", name); c != nil && c.AgencyID == "" {
 		return c
 	}
 	return nil

@@ -89,6 +89,7 @@ type Client struct {
 	DispatchTxAgency string
 	DispatchMonitor  map[string]bool
 	DispatchAllCall  bool // transmit to every talkgroup of the TX agency
+	embedded         bool // a console in another web app (console_slots.go)
 	// DispatchDir: the shared channels the console keeps (number -> channel
 	// id), checked against what it may still see at every use
 	// (dispatch_shared.go).
@@ -595,8 +596,9 @@ type Server struct {
 	authSessions           map[string]authSession // addr string -> how it signed in (account_security.go)
 	bridgeTx               bridgeTxGate           // transmit limits on bridged channels (bridge_tx.go)
 	bridgeGuestGate        noteGate
-	capNotes               capacityNotes // max_clients log lines (config_api.go)
-	webCerts               *certReloader // the dashboard's certificate, when it serves HTTPS
+	capNotes               capacityNotes   // max_clients log lines (config_api.go)
+	webCerts               *certReloader   // the dashboard's certificate, when it serves HTTPS
+	consoleOrigins         map[string]bool // set before the web server starts (console_embed.go)
 	// LMR transmit policy and one talker per radio (lmr_tx_policy.go).
 	lmrTxNote        noteGate         // "told once per burst" for policy refusals
 	lmrTalk          lmrTalkInterlock // current talker per bridge
@@ -623,7 +625,7 @@ type Server struct {
 	enrollmentTokens   map[string]*EnrollmentToken // token string -> enrollment token
 	guestEvents        map[string]*GuestEvent      // eventID -> guest event
 	webAdmins          map[string]*WebAdmin        // "agencyID:username" -> admin account (web dashboard)
-	dispatchConns      map[string]*DispatchConn    // "agencyID:username" -> active dispatch WebSocket
+	dispatchConns      map[string]*DispatchConn    // consoleConnKey -> active dispatch WebSocket (console_slots.go)
 	webSessions        map[string]*WebSession      // session token -> session
 	mutualAidLinks     map[string]*MutualAidLink   // linkID -> link
 	emergMu            sync.Mutex
@@ -988,7 +990,7 @@ func (s *Server) CheckHealth() *HealthReport {
 	// 5. Storage — check all data files accessible and get total size
 	storageHealthy := true
 	var totalSize int64
-	for _, f := range []string{s.config.UsersFile, s.config.WebAdminsFile, s.config.AgenciesFile, s.config.MutualAidFile, s.lmrBridgesFile(), s.mutualAidRequestsFile(), "guest_events.json", "activity_log.json"} {
+	for _, f := range []string{s.config.UsersFile, s.config.WebAdminsFile, s.config.AgenciesFile, s.config.MutualAidFile, s.lmrBridgesFile(), s.mutualAidRequestsFile(), s.adhocGroupsFile(), "guest_events.json", "activity_log.json"} {
 		info, err := os.Stat(f)
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -1168,9 +1170,11 @@ func NewServer(config *Config, configFile string) *Server {
 	}
 
 	// MCX Step 3 floor controller + Step 4 group manager, sharing one periodic
-	// tick (floor dead-man/emergency expiry + ad-hoc group expiry).
+	// tick (floor dead-man/emergency expiry).
 	s.floor = NewFloorController(s)
 	s.groupMgr = NewGroupManager(s)
+	s.loadAdhocGroups() // adhoc_store.go
+	go s.adhocLoop()
 	go func() {
 		t := time.NewTicker(500 * time.Millisecond)
 		defer t.Stop()
@@ -1180,7 +1184,6 @@ func NewServer(config *Config, configFile string) *Server {
 				return
 			case <-t.C:
 				s.floor.Tick()
-				s.groupMgr.Tick()
 				s.emergencyTick()
 				s.catalogTick()
 				s.imagesTick()
@@ -1742,6 +1745,13 @@ func (s *Server) relayDeferred(key string, channelNum int, user string, packet *
 	s.mu.RLock()
 	var client *Client
 	if c := s.clientInAgency(agency, user); c != nil {
+		if isDirChannel(channelNum) && isConsoleAddr(c.Addr) && s.consoleDirLocked(c, channelNum) == nil {
+			// The operator's other console may be the one that keeps the
+			// shared channel, and talked (console_slots.go).
+			if o := s.clients[otherConsoleKey(clientRecordKey(c))]; o != nil {
+				c = o
+			}
+		}
 		cp := *c
 		client = &cp
 	}
@@ -2436,6 +2446,11 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	// Check if client already exists
 	ck := userKey(agencyID, packet.Username)
 	client, exists := s.clients[ck]
+	if !exists {
+		// Held by a console in another web app (console_slots.go).
+		client = s.clientNamedLocked(agencyID, packet.Username)
+		exists = client != nil
+	}
 	if exists && !s.mayActAs(client, addr) {
 		// The callsign is online under a different login account (or is a
 		// dispatch console). Taking it over would steal its audio, its queued
@@ -2606,6 +2621,7 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 		channel = s.channels[key]
 	}
 	adhocRefused := false
+	s.adhocFollowLocked(client) // adhoc_store.go: under a new callsign, still in its groups
 	if channel != nil && s.adhocClosedToLocked(client) {
 		// A private ad-hoc group this unit is not in (adhoc_access.go).
 		adhocRefused = true
@@ -2688,7 +2704,6 @@ func (s *Server) handleJoin(packet *JoinPacket, addr *net.UDPAddr) {
 	// keeps what a JOIN's reply announces, and takes a kept row away again
 	// when a later reply leaves it out.
 	if s.groupMgr.anyAdhoc() && s.adhocInvitableLocked(client) {
-		s.groupMgr.rejoined(agencyID, packet.Username, client.Account)
 		for _, a := range s.adhocGroupsOfLocked(client) {
 			pkt := SerializeChannelSwitch(&ChannelSwitchPacket{Channel: a.channel, ChannelName: a.name, Active: true})
 			toSend = append(toSend, pendingPacket{pkt, addr, fmt.Sprintf("Sent ad-hoc group channel %d (%q) to %q [%s], a member", a.channel, a.name, packet.Username, agencyID)})
@@ -2778,7 +2793,7 @@ func (s *Server) handleLeave(addr *net.UDPAddr) {
 }
 
 func (s *Server) removeClient(client *Client) {
-	ck := userKey(client.AgencyID, client.Username)
+	ck := clientRecordKey(client)
 
 	// Remove from agency-scoped channel
 	key := channelKey(client.AgencyID, client.Channel)
@@ -2801,8 +2816,7 @@ func (s *Server) removeClient(client *Client) {
 }
 
 // clientRemovedCleanup finishes a removeClient. Call it AFTER releasing s.mu:
-// handing the floor on and dissolving an ad-hoc group both take s.mu to reach
-// the channel's clients, and sync.RWMutex is not reentrant. Run under the lock
+// handing the floor on takes s.mu to reach the channel's clients, and sync.RWMutex is not reentrant. Run under the lock
 // they froze the whole server (AWS, 2026-11-06 04:27 UTC: the last member left
 // an ad-hoc group; logins, audio and heartbeats all hung until a restart).
 func (s *Server) clientRemovedCleanup(client *Client) {
@@ -2810,10 +2824,7 @@ func (s *Server) clientRemovedCleanup(client *Client) {
 	if s.floor != nil {
 		s.floor.DropUser(client.AgencyID, client.Username)
 	}
-	// MCX Step 4: leaving an ad-hoc group channel dissolves it when empty.
-	if s.groupMgr != nil {
-		s.adhocMemberLeft(client.AgencyID, client.Channel, client.Username)
-	}
+	// It stays a member of its ad-hoc groups (handleGroupDisband).
 }
 
 // broadcastRoster sends the authoritative list of connected usernames in an
@@ -3159,6 +3170,9 @@ func (s *Server) Shutdown() {
 	if err := s.flushUsers(); err != nil {
 		log.Printf("Failed to save users: %v", err)
 	}
+	if s.groupMgr != nil {
+		s.groupMgr.save(time.Now().Add(adhocSaveRetry)) // adhoc_store.go; not held back by a failed write
+	}
 	if s.sipGateway != nil {
 		s.sipGateway.Stop()
 	}
@@ -3167,6 +3181,9 @@ func (s *Server) Shutdown() {
 	}
 	if s.conn != nil {
 		s.conn.Close()
+	}
+	if s.groupMgr != nil {
+		s.groupMgr.save(time.Now().Add(adhocSaveRetry)) // a phone's last packets, handled during the above
 	}
 }
 
@@ -3212,6 +3229,7 @@ func (s *Server) GetStats(agencyFilter string) map[string]interface{} {
 
 // GetClients returns list of connected clients, optionally filtered by agency.
 func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
+	serverID := s.lmrServerID() // before s.mu
 	s.mu.RLock()
 	type known struct {
 		entry        map[string]interface{}
@@ -3223,7 +3241,7 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 
 	clients := make([]map[string]interface{}, 0, len(s.clients))
 	for _, client := range s.clients {
-		if !consoleSeesUnit(agencyFilter, client) {
+		if !consoleSeesUnit(agencyFilter, client) || s.consoleListedTwiceLocked(client) {
 			continue
 		}
 		// The login account can differ from the callsign shown on the air.
@@ -3247,6 +3265,9 @@ func (s *Server) GetClients(agencyFilter string) []map[string]interface{} {
 		})
 		if client.Loc != nil {
 			clients[len(clients)-1]["location"] = client.Loc.json()
+		}
+		if uid := s.takPosUIDOfLocked(serverID, client); uid != "" {
+			clients[len(clients)-1]["map_uid"] = uid // its dot on TAK maps, if it has one (tak_positions.go)
 		}
 		if client.Addr != nil && client.Addr.IP.Equal(net.IPv4(127, 0, 0, 2)) {
 			clients[len(clients)-1]["console"] = true // a dispatch console, not a unit

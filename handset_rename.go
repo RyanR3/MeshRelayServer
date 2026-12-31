@@ -69,7 +69,7 @@ func (s *Server) handsetOldNameLocked(agency, claimed string, addr *net.UDPAddr)
 	acct := s.authAccounts[addr.String()]
 	u := s.users[acct]
 	if !givenNames(u) ||
-		s.clients[userKey(agency, claimed)] != nil || !s.handsetOwnNameLocked(u, acct, claimed) {
+		s.clientNamedLocked(agency, claimed) != nil || !s.handsetOwnNameLocked(u, acct, claimed) {
 		return nil
 	}
 	if c, _ := s.findClientByAddr(addr); c != nil && c.Account == acct && s.handsetOwnNameLocked(u, acct, c.Username) {

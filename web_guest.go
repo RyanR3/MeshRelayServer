@@ -551,7 +551,7 @@ func (s *Server) webGuestNameRefusalLocked(agency, name string) string {
 	if why := s.reservedCallsignLocked(name, ""); why != "" {
 		return why
 	}
-	if s.callsignOwnerLocked(agency, name) != "" || s.clients[userKey(agency, name)] != nil {
+	if s.callsignOwnerLocked(agency, name) != "" || s.clientNamedLocked(agency, name) != nil {
 		return "it is the name of a unit here"
 	}
 	if other := s.lookalikeOfLocked(agency, name, "", false); other != "" {

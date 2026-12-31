@@ -277,7 +277,7 @@ func (s *Server) callsignRefusalLocked(agencyID, name, account string) string {
 	if why := s.reservedCallsignLocked(name, account); why != "" {
 		return why
 	}
-	if c, ok := s.clients[k]; ok && (account == "" || c.Account == account || c.Account == "") {
+	if c := s.clientNamedLocked(agencyID, name); c != nil && (account == "" || c.Account == account || c.Account == "") {
 		return "" // online already under this account (or a console)
 	}
 	if _, ok := s.lastChannel[k]; ok {

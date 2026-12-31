@@ -174,6 +174,9 @@ func (s *Server) consoleSetDirect(key string, tx *dispatchTX, agency, user strin
 		tx.direct = nil
 	}
 	tx.mu.Unlock()
+	if why == "" {
+		tx.noteDirect(directTarget{agency: agency, user: user})
+	}
 	if why != "" {
 		log.Printf("Dispatch %q [%s]: direct talk to %q [%s] refused: %s", c.Username, c.AgencyID, user, agency, why)
 	} else {
@@ -183,7 +186,12 @@ func (s *Server) consoleSetDirect(key string, tx *dispatchTX, agency, user strin
 }
 
 // logConsoleKey names a console in the log by its key.
-func logConsoleKey(key string) string { return "console " + key }
+func logConsoleKey(key string) string {
+	if a := consoleAccountKey(key); a != key {
+		return "console " + a + " (in another web app)"
+	}
+	return "console " + key
+}
 
 // directTargetOf returns the console's direct target (nil: its channel).
 func (tx *dispatchTX) directTargetOf() *directTarget {
@@ -245,6 +253,7 @@ func (s *Server) directPTT(key string, tx *dispatchTX, t *directTarget, down boo
 		}
 		return
 	}
+	tx.noteDirect(*t)
 	deliverToDispatch(buildFloorGranted(channel, username, 0, 0), c.Addr)
 }
 
@@ -349,6 +358,14 @@ func (s *Server) consolesAddressedLocked(sender *Client, recipient string) []*Di
 		}
 		if s.consoleDirectRefusalLocked(c, sender) != "" {
 			continue
+		}
+		// The operator's other console talked to this unit after this one
+		// did: the reply is for that one only (console_slots.go).
+		if o := s.dispatchConns[otherConsoleKey(key)]; o != nil {
+			unit := directTarget{agency: sender.AgencyID, user: sender.Username}
+			if o.tx.directAt(unit).After(dc.tx.directAt(unit)) {
+				continue
+			}
 		}
 		out = append(out, dc)
 	}

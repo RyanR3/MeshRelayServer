@@ -161,12 +161,14 @@ type dispatchChannel struct {
 	Name       string `json:"name"`
 	Kind       string `json:"kind"` // talkgroup | mutual_aid | lmr | zello | adhoc | shared
 	Units      int    `json:"units"`
+	// CanTalk: may this console talk here (what its agency may do, tx_rule.go);
+	// on bridge, mutual aid and shared rows only.
+	CanTalk *bool `json:"can_talk,omitempty"`
 	// Shared channels only (dispatch_shared.go).
 	ID      string `json:"id,omitempty"`
 	Area    string `json:"area,omitempty"`
 	Service string `json:"service,omitempty"`
 	Owner   string `json:"owner,omitempty"`
-	CanTalk *bool  `json:"can_talk,omitempty"`
 	// Image: the effective channel image id (32 hex), for the row's icon
 	// (channel_images.go).
 	Image string `json:"image,omitempty"`
@@ -244,8 +246,14 @@ func (s *Server) dispatchDirectory(agencyFilter string) ([]map[string]string, []
 			}
 			seen[ch] = true
 			listening, radio := lp.consoleListening(id, ch)
-			out = append(out, dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: name, Kind: kind, Units: units(id, ch), Image: imageIDHex(img),
-				Listening: listening, ListenRadio: radio})
+			row := dispatchChannel{Agency: id, AgencyName: a.Name, Channel: ch, Name: name, Kind: kind, Units: units(id, ch), Image: imageIDHex(img),
+				Listening: listening, ListenRadio: radio}
+			if kind != "adhoc" {
+				t := s.txTargetLocked(id, ch)
+				may := t == nil || consoleMayTalkAs(t, id)
+				row.CanTalk = &may
+			}
+			out = append(out, row)
 		}
 		for _, l := range s.mutualAidLinks {
 			if l.Active && containsString(l.Agencies, id) {

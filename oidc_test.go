@@ -173,8 +173,13 @@ func TestOIDCVerifyIDToken(t *testing.T) {
 // IdP will put in the ID token; returns the callback response.
 func ssoLogin(t *testing.T, s *Server, f *fakeIdP, groups ...string) *httptest.ResponseRecorder {
 	t.Helper()
+	return ssoLoginNext(t, s, f, "/command", groups...)
+}
+
+func ssoLoginNext(t *testing.T, s *Server, f *fakeIdP, next string, groups ...string) *httptest.ResponseRecorder {
+	t.Helper()
 	h := s.webHandler()
-	rec := doReq(h, "GET", "/api/oidc/login?next=/command", "", "")
+	rec := doReq(h, "GET", "/api/oidc/login?next="+url.QueryEscape(next), "", "")
 	if rec.Code != http.StatusFound {
 		t.Fatalf("login = %d %s", rec.Code, rec.Body)
 	}
@@ -534,5 +539,19 @@ func TestOIDCExtraGroupSignsInOnEmptyServer(t *testing.T) {
 	rec = ssoLogin(t, s, f, "authentik Admins Readonly")
 	if sessionCookie(rec) != "" {
 		t.Fatal("a look-alike group signed in")
+	}
+}
+
+// A sign-in from a console in another web app ends on the page that only
+// says so, a dispatcher's too; nothing else gets past the list.
+func TestOIDCSignInEndsOnSignedInPage(t *testing.T) {
+	f := newFakeIdP(t)
+	s := newWebTestServer(t)
+	s.oidc = f.provider()
+	for next, want := range map[string]string{"/console-signed-in": "/console-signed-in", "/console-signed-in/x": "/command", "/api/logout": "/command"} {
+		rec := ssoLoginNext(t, s, f, next, "meshrelay-fire-dispatch")
+		if rec.Code != 200 || sessionCookie(rec) == "" || !strings.Contains(rec.Body.String(), `content="0;url=`+want+`"`) {
+			t.Errorf("next %q: %d %s", next, rec.Code, rec.Body)
+		}
 	}
 }

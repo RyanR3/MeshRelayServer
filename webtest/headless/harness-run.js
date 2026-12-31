@@ -832,6 +832,71 @@
     sock.push(window.__UPDATE_FOR_TEST);
     await wait(50);
 
+    // A recording's pauses (placeSound): where they were, in Replay, in the
+    // WAV download and in the copy of a transmission that was heard here.
+    {
+      // A stand-in decoder (the real one does not keep to the page's virtual
+      // time): as browsers do, it numbers what comes out without the pauses.
+      const realDec = window.AudioDecoder;
+      window.AudioDecoder = class {
+        constructor(o) { this.o = o; this.q = []; this.n = 0; }
+        configure() {} close() {}
+        decode() { this.q.push(this.n++ * 20000); }
+        async flush() {
+          await wait(1);
+          for (const timestamp of this.q.splice(0)) this.o.output({ timestamp, numberOfFrames: 320, sampleRate: 16000, close() {}, copyTo: (b) => b.fill(0.4) });
+        }
+      };
+      const pk = Array.from({ length: 100 }, () => new Uint8Array(40).fill(7));
+      const file = (at) => { const out = []; for (let i = 0; i < 100; i++) { const h = new DataView(new ArrayBuffer(6)); h.setUint32(0, at(i)); h.setUint16(4, pk[i].length); out.push(...new Uint8Array(h.buffer), ...pk[i]); } return new Uint8Array(out); };
+      // "length: from-to from-to" of the sound, in ms, to the nearest 10.
+      const where = (s, rate) => { const w = rate / 100, on = []; let from = -1;
+        for (let i = 0; i <= s.length; i += w) { let e = 0; for (let k = 0; k < w && i + w <= s.length; k++) e += s[i + k] ** 2;
+          const loud = e / w > 0.005; if (loud && from < 0) from = i; if (!loud && from >= 0) { on.push(from / w * 10 + '-' + i / w * 10); from = -1; } }
+        return Math.round(s.length / w) * 10 + ': ' + on.join(' '); };
+      const wobble = [0, 7, -6, 15, 3, -9, 12, 0, 18, -4];
+      const cases = {
+        pause: [(i) => i < 50 ? i * 20 : 1000 + i * 20, '3000: 0-1000 2000-3000'],
+        lost: [(i) => i < 50 ? i * 20 : 200 + i * 20, '2200: 0-1000 1200-2200'],
+        steady: [(i) => i * 20, '2000: 0-2000'],
+        wobble: [(i) => i ? i * 20 + wobble[i % 10] : 0, '2000: 0-2000'],
+        stall: [(i) => i >= 25 && i < 45 ? 900 : i * 20, '2000: 0-2000'],
+        'damaged time': [(i) => i === 50 ? 0xFFFFFFF0 : i * 20, '2000: 0-2000'],
+        'damaged last time': [(i) => i === 99 ? 0xFFFFFFF0 : i * 20, '2000: 0-2000'],
+        'last time 9 minutes on': [(i) => i === 99 ? 540000 : i * 20, '2000: 0-2000'],
+        'time gone back': [(i) => i === 50 ? 0 : i < 70 ? i * 20 : 500 + i * 20, '2500: 0-1400 1900-2500'],
+      };
+      window.__recordings = {};
+      for (const [name, [at, want]] of Object.entries(cases)) {
+        window.__recordings.r1 = file(at);
+        const got = where(await decodeRecording(await fetchRecording('r1'), 16000), 16000);
+        ok(got === want, 'recording, ' + name + ': ' + got);
+      }
+      window.__recordings.r1 = file(cases.pause[0]);
+      const real = { startPlayback, audioCtx, ensureAudio }, played = [];
+      startPlayback = (key, pcm) => played.push(where(pcm, 48000));
+      audioCtx = { sampleRate: 48000 }; ensureAudio = async () => {};
+      await playRecording('r1');
+      const entry = { pcm: [], pcmLen: 0 };
+      for (let i = 0; i < 50; i++) { entry.pcm.push({ at: 5000 + i * 20 + (i < 25 ? 0 : 700), pcm: new Float32Array(960).fill(0.4) }); entry.pcmLen += 960; }
+      replayEntry(entry, 'log:t');
+      ({ startPlayback, audioCtx, ensureAudio } = real);
+      stopPlayback();
+      ok(played[0] === cases.pause[1], 'recording, Replay: ' + played[0]);
+      ok(played[1] === '1700: 0-500 1200-1700', 'heard here, Replay: ' + played[1]);
+      const realRows = historyRows, realUrl = URL.createObjectURL, realClick = HTMLAnchorElement.prototype.click;
+      let zip = null;
+      URL.createObjectURL = (b) => { zip = b; return 'blob:x'; }; HTMLAnchorElement.prototype.click = () => {};
+      historyRows = [{ id: 'r1', agency: 'ag', channel: 2, user: 'Medic5', start: Date.now(), duration_ms: 3000 }];
+      histSelected.clear(); histSelected.add('r1');
+      await downloadSelectedRecordings();
+      URL.createObjectURL = realUrl; HTMLAnchorElement.prototype.click = realClick;
+      historyRows = realRows; histSelected.clear(); window.__recordings = null; window.AudioDecoder = realDec;
+      const z = new DataView(await zip.arrayBuffer()), wav = 30 + z.getUint16(26, true);
+      const s = new Float32Array(z.getUint32(wav + 40, true) / 2).map((_, i) => z.getInt16(wav + 44 + i * 2, true) / 32768);
+      ok(where(s, z.getUint32(wav + 24, true)) === cases.pause[1], 'recording, WAV download: ' + where(s, 16000));
+    }
+
     // The admin changed the agency on the dashboard (agency_switch.go): this
     // console loads again, once the new cookie is there, never the sign-in.
     await fetch('/api/header-test');

@@ -134,7 +134,7 @@ func TestMembersAdhocGroup(t *testing.T) {
 	out := ccPhone(t, s, sink, "a1", "out", 0, 0)
 	cmMon(s, out, 60)
 	ccPhone(t, s, sink, "a2", "r", 60, 0) // a partner's unit with the creator's callsign
-	s.groupMgr.CreateAdhoc(channelKey("a1", 60), 60, "Group", GroupTypeAdhoc, "r", 0)
+	s.groupMgr.CreateAdhoc(channelKey("a1", 60), 60, "Group", GroupTypeAdhoc, "r")
 	s.groupMgr.addMember(channelKey("a1", 60), "a2", "m")
 	s.mu.RLock()
 	n1, n2 := " ("+s.agencyNameLocked("a1")+")", " ("+s.agencyNameLocked("a2")+")"

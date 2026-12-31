@@ -5,7 +5,6 @@ package main
 
 import (
 	"testing"
-	"time"
 )
 
 // broadcastTestServer builds on the floor test server with group-type config.
@@ -53,20 +52,19 @@ func TestPreconfiguredUsesUserPriority(t *testing.T) {
 	}
 }
 
-func TestAdhocCreateAndExpire(t *testing.T) {
+func TestAdhocCreateBroadcast(t *testing.T) {
 	s, _ := groupTestServer(t, "creator")
-	s.groupMgr.CreateAdhoc("ag:15", 15, "TestGroup", GroupTypeBroadcast, "creator", 50*time.Millisecond)
+	s.groupMgr.CreateAdhoc("ag:15", 15, "TestGroup", GroupTypeBroadcast, "creator")
 	if s.GroupType("ag:15") != GroupTypeBroadcast {
 		t.Fatalf("ad-hoc channel should report broadcast type")
 	}
 	if s.BroadcastUser("ag:15") != "creator" {
 		t.Fatalf("ad-hoc broadcast transmitter should be the creator")
 	}
-	// After expiry + tick, it reverts to default.
-	time.Sleep(70 * time.Millisecond)
-	s.groupMgr.Tick()
+	// Removed, it reverts to default.
+	s.groupMgr.removeAdhoc("ag:15")
 	if s.GroupType("ag:15") != GroupTypePreconfigured {
-		t.Fatalf("ad-hoc channel should have expired back to preconfigured")
+		t.Fatalf("a removed group's channel should be preconfigured again")
 	}
 }
 
@@ -106,11 +104,10 @@ func TestAdhocInviteAcceptFlow(t *testing.T) {
 	}
 }
 
-func TestAdhocDissolveWhenEmpty(t *testing.T) {
+func TestAdhocDissolveByMaker(t *testing.T) {
 	s, _ := groupTestServer(t, "creator")
-	s.groupMgr.CreateAdhoc("ag:12", 12, "Temp", GroupTypePreconfigured, "creator", 0)
-	// Creator leaves -> group empty -> dissolved.
-	s.adhocMemberLeft("ag", 12, "creator")
+	s.groupMgr.CreateAdhoc("ag:12", 12, "Temp", GroupTypePreconfigured, "creator")
+	s.handleGroupDisband(&GroupDisband{Channel: 12, User: "creator"}, s.clients[userKey("ag", "creator")].Addr)
 	if s.groupMgr.adhocInfo("ag:12") != nil {
 		t.Fatalf("empty ad-hoc group should be dissolved")
 	}

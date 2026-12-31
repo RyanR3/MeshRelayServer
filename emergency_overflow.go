@@ -152,7 +152,7 @@ func (s *Server) emergencyUnitForSession(alert *EmergencyAlert, addr *net.UDPAdd
 		if owner := s.callsignOwnerLocked(agencyID, n); owner != "" && owner != account {
 			continue
 		}
-		if s.clients[userKey(agencyID, n)] != nil {
+		if s.clientNamedLocked(agencyID, n) != nil {
 			continue // in use by another session (of another account, or a colleague's)
 		}
 		if s.callsignRefusalLocked(agencyID, n, account) != "" {

@@ -227,6 +227,17 @@ Every setting can come from `MESHRELAY_*` environment variables (see `infratak.g
   published over SRT or RTMP is read back over RTSP from the same media server (read port and TLS set in the
   profile), in a panel or popped out into a window of its own. A set viewer address plays over WebRTC from the media server instead. The unit's TAK position carries
   the RTSP video link and a cone showing where the camera points.
+- **Groups made on the phones (Ad-hoc groups, below)**: a user makes a group in the app from units
+  of the agency and its mutual-aid partners. It has no time limit and is kept across a restart; a
+  member leaves only by choosing "Remove group" in the app. Admins see their agency's groups on the
+  **Mutual Aid** page, where they can add members, take one out or remove the group.
+- **Recordings on the Command console**: the radio log and the History tab replay a transmission
+  and download recordings as WAV files, with the pauses where they were.
+- **The dispatch console inside another web app (docs/CONSOLE_EMBED.md, docs/CONSOLE_PROTOCOL.md)**,
+  off by default: a web app at an address you list (`console_origins`), a map for example, can offer
+  the console of the person who is signed in to the dashboard: talk and listen, units, messages,
+  emergencies, body cams and the recordings that person can play. It works beside the Command page;
+  each account can have one of each open.
 
 - **Accounts (docs/IDENTITY.md)**: renaming a login (or moving it to another agency) keeps the
   phones enrolled by QR code signing in with their old name, with their device key only; the old
@@ -514,6 +525,13 @@ server's work. Older apps keep the old roster (the whole list in one packet, on 
 and leave and every 10 seconds); in an agency too big for one packet they see the first
 part of the list (own agency first, alphabetical), and the log says so once every 10
 minutes. Protocol for app developers: `docs/ROSTER.md`.
+
+## Dispatch console: the channel it talks on
+
+The Command page opens on the channel that browser used last. A super admin's console that has none
+yet is on **no channel**: it hears only the EMERGENCY channels and what it monitors, and a press of
+the talk button is refused with "Choose a channel first". An agency's console starts on channel 0 of
+its agency.
 
 ## Dispatch console: talk to one unit
 
@@ -1096,6 +1114,19 @@ See docs/SETUP_INVITES.md.
 |---|---|---|
 | `setup_invite_max_hours` (`config.json`, Settings API) | `72` | The longest a setup invite may last, in hours (1-720). `MESHRELAY_SETUP_INVITE_MAX_HOURS` overrides it. |
 
+### The dispatch console inside another web app
+
+Off by default. Read docs/CONSOLE_EMBED.md before turning it on: a listed app can act as the
+dispatcher who is signed in. It must be at a sibling name under the same registered domain, on
+HTTPS. A reverse proxy in front of MeshRelay has to let its requests through as it does the
+dashboard's own, the WebSockets and the `Origin` header included; a proxy with single sign-on
+needs the person's own sign-on there too. What an app does on the socket is in
+docs/CONSOLE_PROTOCOL.md. A transmission from such a console ends after 60 seconds.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `console_origins` (`config.json`) | none | Exact origins, `["https://map.example.org"]`, at most 8. `MESHRELAY_CONSOLE_ORIGINS` (comma-separated) is used instead when it is set. File or environment only; restart after a change. |
+
 ### Body cam videos from handsets
 
 See docs/HANDSET_VIDEO.md. Handsets upload over HTTPS to the dashboard's address, so they
@@ -1186,8 +1217,8 @@ monitoring alone. If no number is free, the creator is told why in a text
 and the server logs it. When some of the units the creator invited are not
 signed in to this server (or belong to an agency with no mutual-aid link,
 which is told the same way), the group is still made and the creator gets a
-text naming up to 5 of them. One login account may have 3 live groups and one agency 10; a group
-that nobody but its creator has joined within 15 minutes is dissolved. Only
+text naming up to 5 of them. One login account may have 3 live groups and one agency 10; a phone that asks for
+more is told which groups to remove, or to ask an admin. Only
 someone who was invited can join a group (the unit that made it or an admin can invite more, below), matched by exact agency and
 callsign (a partner unit using the creator's callsign, or another letter case
 of an invited name, is not a member). A group is private: on its channel a
@@ -1204,27 +1235,56 @@ heard the group wherever it was tuned, as if it were on the member's own
 channel, and turning always-listen off did not stop it.) The listener counts
 and the "who's on this channel" list follow the same rule.
 
-A member stays in the group when its phone restarts or loses its connection:
-every JOIN's reply names the unit's live groups again, so the group is back in
-its channel list without a new invite. "Remove group" on the phone of the unit
-that made the group ends it for everyone; on another member's phone it takes
-that unit out, and it comes back only with a new invite. A group ends at once
-when the last member on its channel signs out and nobody else is in it.
+**A member leaves a group only by choosing "Remove group" in the app**, on its own
+phone. On the phone of the unit that made the group it ends the group for
+everyone; on another member's phone it takes that unit out, and it comes back only
+with a new invite. The phone must be connected when it does this, since the server
+has to be told.
+
+Nothing else is leaving: not signing out, a lost connection, a phone that is off
+or without the app, another channel, a server restart, or an admin signing the
+phone out or disabling the account. The unit stays a member, and every JOIN's reply
+names its live groups, so the group is back in its channel list at the next
+sign-in, on another phone too, without a new invite. A member that is offline is
+in the group's member count and not in the listener counts.
+
+Membership goes with the login and the callsign. A renamed login or a handset with
+a new callsign stays in its groups, and so does a user who changes the callsign in
+the app when it is the only phone enrolled for that login. Phones that share a login under
+different callsigns are separate members.
+
+**A group has no time limit.** It ends when:
+
+- the unit that made it removes it, or an admin does on the dashboard;
+- its last member has left;
+- the accounts of all its members, or its agency, are deleted. A deleted account
+  (an expired guest's too), or one moved to another agency, is taken out of its groups.
+
+So a group whose members have all stopped using it stays, and counts against the
+limits above, until its maker or an admin removes it.
+
+The groups are kept in `adhoc_groups.json`, next to `users.json`, written within a
+second of a change. After a restart they are there before the first phone signs in,
+with the same members and open invites, so phones keep their rows. If a
+mutual-aid link or Zello channel has taken a group's number in the meantime (a
+file restored from a backup, say), the group gets another one. A file that cannot
+be read is copied to `adhoc_groups.json.damaged-<time>` and the server starts
+without groups. The user export does not include groups: they are channel numbers
+and sign-ins of this server.
 
 The dashboard's **Mutual Aid** page lists the live groups with their units
 (an agency admin: those its agency's units made; a super admin: all).
 **Add members** invites more units to a group that is on: phones signed in
 now, of the group's agency and its mutual-aid partners. It is the invite the
 phones send when a group is made (0x28), so every app that knows groups shows
-it, and the unit is in once its user accepts. The others notice nothing, and
-the 4 hours a group lives at most are not extended. **Remove** next to a unit takes it out: the
+it, and the unit is in once its user accepts. The others notice nothing. **Remove** next to a unit takes it out: the
 channel goes from its phone, and it can come back only with a new invite. The
-unit that made the group stays; only a super admin can remove a whole group.
-Both are in the agency's activity log. Browser guests, dispatch consoles and
+unit that made the group stays: **Remove group** ends the whole group (an agency
+admin: its own agency's groups). All are in the agency's activity log. Browser guests, dispatch consoles and
 radio gateways can't be invited here. The routes: `GET /api/adhoc-groups`,
 `GET .../{agency}/{channel}/people`, `POST .../{agency}/{channel}/members`
 (`{id, members: [{agency_id, username}]}`), `POST .../members/remove`
-(`{id, agency_id, username}`) and, super admin only,
+(`{id, agency_id, username}`) and
 `DELETE /api/adhoc-groups/{agency}/{channel}`.
 
 The phone that made a group can do the same from the app (Android V4.4.67 or
@@ -1468,6 +1528,15 @@ otherwise unaffected.
 - `PUT /api/users/{username}/external-id?agency=ID` and `PUT /api/agencies/{id}/external-id`
   (`{"external_source": "...", "external_id": "..."}`) - link to an outside directory (super admin).
   Details and examples: `docs/IDENTITY.md`.
+- `GET /api/adhoc-groups` and, below it, the people of a group, adding and taking out members;
+  `DELETE /api/adhoc-groups/{agency}/{channel}` removes a group (admins, for their agency's groups).
+  Details: Ad-hoc groups, above.
+- `GET /api/recordings?date=YYYY-MM-DD` (also `agency`, `channel`, `user`, `text`, `limit`) and
+  `GET /api/recordings/{id}/audio` - list and fetch recordings (dispatchers and admins, what their
+  agency may hear). Shapes and the audio format: `docs/CONSOLE_PROTOCOL.md`, section 10.
+- `GET /api/console/whoami` - who is signed in in this browser, and may they use the console: 200, or
+  401 with `"signed_in": false`. This, the two recordings requests and `GET /api/dispatch/bodycam`
+  are the only ones a web app on `console_origins` can read. Details: `docs/CONSOLE_EMBED.md`.
 - `GET /api/directory-sync`, `PUT /api/directory-sync/settings`, `POST /api/directory-sync/test`,
   `POST /api/directory-sync/run`, `GET /api/directory-sync/skipped`,
   `POST /api/directory-sync/agencies/{id}/approve|link|ignore|restore`,
@@ -1479,6 +1548,7 @@ otherwise unaffected.
 ### WebSocket
 
 - `WS /ws` - Real-time updates (sends stats, clients, channels every 2 seconds)
+- `WS /ws/dispatch` - the dispatch console: `docs/CONSOLE_PROTOCOL.md`
 
 ## Packet Protocol
 

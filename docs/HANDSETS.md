@@ -633,6 +633,10 @@ A stream played by WebRTC (the agency's viewer address is
 viewer address); `whep_url` and `page_url` repeat its first entry. In relay
 mode the WebRTC fields and the login are left out.
 
+A console in another web app ([CONSOLE_EMBED.md](CONSOLE_EMBED.md)) always gets
+`relay`, a viewer address set or not, and no `stream_url`; 409 for a stream
+that can only be played by WebRTC.
+
 `user` and `pass` are decoded (for the Authorization header); `pass` is left
 out when there is none. 404 when the caller may not see the unit, or its
 body cam is not on. Each opening is logged with the callsign and who opened

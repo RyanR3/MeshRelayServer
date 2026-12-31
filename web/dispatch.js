@@ -989,7 +989,7 @@ function noteTalk(agency, channel, user, heard) {
 function recordAudio(agency, channel, user, samples) {
     const t = talkState.get(`${agency}|${channel}|${user}`);
     if (!t || t.entry.pcmLen > 120 * audioCtx.sampleRate) return;   // cap 2 min per entry
-    t.entry.pcm.push(samples.slice());
+    t.entry.pcm.push({ at: performance.now(), pcm: samples.slice() });
     t.entry.pcmLen += samples.length;
 }
 
@@ -1085,10 +1085,8 @@ function replayEntry(e, key) {
     if (!e.pcmLen || !audioCtx) return;
     ensureAudio();
     stopPlayback();
-    const pcm = new Float32Array(e.pcmLen);
-    let o = 0;
-    for (const p of e.pcm) { pcm.set(p, o); o += p.length; }
-    startPlayback(key, pcm);
+    const t0 = e.pcm[0].at;
+    startPlayback(key, placeSound(e.pcm.map(p => ({ at: p.at - t0, pcm: p.pcm })), audioCtx.sampleRate));
 }
 
 function clearLog() { radioLog.length = 0; renderLog(); }
@@ -2304,6 +2302,51 @@ async function fetchRecording(id) {
     return r.arrayBuffer();
 }
 
+// Put decoded packets ({ at: ms when it came, pcm }) on one track, the pauses
+// between them kept. A packet's time is when it reached the server (or this
+// console), so it wobbles, and after a stall the late ones come all at once:
+// only a hole that nothing fills is a pause.
+const PAUSE_MIN_MS = 100;             // a shorter hole is wobble: played on without a break
+const PAUSE_MAX_MS = 10 * 1000;       // a longer one is a damaged time (the server splits at 1.5 s): left out
+const REC_MAX_MS = 11 * 60 * 1000;    // the server ends a recording at 10 minutes
+function placeSound(parts, rate) {
+    const n = parts.length, ms = (i) => parts[i].pcm.length / rate * 1000;
+    // A time that is past the end, goes back, or that the next one goes back
+    // from is damaged: the packet follows the one before.
+    const at = [];
+    for (let i = 0, last = 0; i < n; i++) {
+        const t = parts[i].at, next = i + 1 < n ? parts[i + 1].at : Infinity;
+        if (t <= REC_MAX_MS && t >= last && !(t > next && next >= last)) last = t;
+        at.push(last);
+    }
+    // When each was spoken: early enough for all that came after it.
+    for (let i = n - 2; i >= 0; i--) at[i] = Math.min(at[i], at[i + 1] - ms(i));
+    const place = [];
+    let end = 0, skip = 0;            // samples; ms left out for damage
+    for (let i = 0; i < n; i++) {
+        let from = end;
+        if (i && at[i] - at[i - 1] - ms(i - 1) > PAUSE_MIN_MS) {
+            from = Math.max(end, Math.round((at[i] - skip) / 1000 * rate));
+            if (from - end > PAUSE_MAX_MS / 1000 * rate) { skip += (from - end) / rate * 1000; from = end; }
+        }
+        place.push(from);
+        end = from + parts[i].pcm.length;
+    }
+    const out = new Float32Array(end);
+    parts.forEach((p, i) => out.set(p.pcm, place[i]));
+    // No click where the sound breaks off and comes back: 2 ms fades.
+    const fade = Math.round(rate / 500);
+    for (let i = 1; i < n; i++) {
+        const stop = place[i - 1] + parts[i - 1].pcm.length;
+        if (place[i] === stop) continue;
+        for (let k = 0; k < fade; k++) {
+            if (k < parts[i - 1].pcm.length) out[stop - 1 - k] *= k / fade;
+            if (k < parts[i].pcm.length) out[place[i] + k] *= k / fade;
+        }
+    }
+    return out;
+}
+
 // Decode a recording to mono PCM at `rate`, pauses preserved.
 async function decodeRecording(buf, rate) {
     const v = new DataView(buf);
@@ -2312,32 +2355,31 @@ async function decodeRecording(buf, rate) {
         const at = v.getUint32(o), n = v.getUint16(o + 4);
         o += 6;
         if (o + n > buf.byteLength) break;
-        frames.push({ at, data: new Uint8Array(buf, o, n) });
+        if (n) frames.push({ at, data: new Uint8Array(buf, o, n) });
         o += n;
     }
-    if (!frames.length) return new Float32Array(0);
-    const total = Math.ceil((frames[frames.length - 1].at + 40) / 1000 * rate);
-    const out = new Float32Array(total);
+    // One packet gives one piece of sound, in order. Its time is taken from
+    // the file: browsers number what comes out without the pauses.
+    const parts = [];
     await new Promise((resolve) => {
         const dec = new AudioDecoder({
             output: (d) => {
                 try {
                     const pcm = new Float32Array(d.numberOfFrames);
                     d.copyTo(pcm, { planeIndex: 0, format: 'f32-planar' });
-                    const res = resample(pcm, d.sampleRate, rate);
-                    const at = Math.round(d.timestamp / 1e6 * rate);
-                    out.set(res.subarray(0, Math.max(0, Math.min(res.length, total - at))), at);
+                    const f = frames[parts.length];
+                    if (f) parts.push({ at: f.at, pcm: resample(pcm, d.sampleRate, rate) });
                 } finally { d.close(); }
             },
             error: () => resolve(),
         });
         dec.configure({ codec: 'opus', sampleRate: OPUS_RATE, numberOfChannels: 1 });
-        for (const f of frames) {
-            try { dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: f.at * 1000, data: f.data })); } catch (_) {}
-        }
+        frames.forEach((f, i) => {
+            try { dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: i * 20000, data: f.data })); } catch (_) {}
+        });
         dec.flush().then(() => { dec.close(); resolve(); }).catch(() => resolve());
     });
-    return out;
+    return placeSound(parts, rate);
 }
 
 // Fetch a recording, decode its Opus frames, and play it (gaps preserved).

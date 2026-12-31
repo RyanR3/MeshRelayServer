@@ -241,7 +241,7 @@ func (s *Server) crossAgencyLabelLocked(agency string) string {
 // nameTakenLocked: is name a callsign online or an account name in agency?
 // Caller holds s.mu.
 func (s *Server) nameTakenLocked(agency, name string) bool {
-	if s.clients[userKey(agency, name)] != nil || s.users[userKey(agency, name)] != nil {
+	if s.clientNamedLocked(agency, name) != nil || s.users[userKey(agency, name)] != nil {
 		return true
 	}
 	return s.callsignOwnerLocked(agency, name) != ""

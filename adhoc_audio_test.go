@@ -58,7 +58,7 @@ func TestAdhocGroupAudioOnlyForMembersThatListen(t *testing.T) {
 					}
 					next(a, data)
 				}
-				s.groupMgr.CreateAdhoc(channelKey("ag", groupCh), groupCh, "Team", GroupTypePreconfigured, "talker", 0)
+				s.groupMgr.CreateAdhoc(channelKey("ag", groupCh), groupCh, "Team", GroupTypePreconfigured, "talker")
 				for _, m := range []string{"ag:onch", "ag:away", "pa:pon", "pa:paway", "pa:pmonaway", "ag:monaway"} {
 					ag, name := splitUserKey(m)
 					s.groupMgr.addMember(channelKey("ag", groupCh), ag, name)
